@@ -5985,7 +5985,10 @@ def test_playbooks_prepare_in_separate_tasks_and_keep_one_model_session_task():
             report = tasks.pop("12")
             assert report["task"]["script"] == "GuardianReportBuild" and tasks["8"]["nexttasks"] == {"#none#": ["12"]}
             tasks["8"]["nexttasks"] = report["nexttasks"]
-        graphs.append({tid: {k: v for k, v in t.items() if k != "view"} for tid, t in tasks.items()})  # positions are the operator's
+        # compared by task key, name and script: positions are the operator's, and the two playbooks each have task ids (uuids) of
+        # their own on purpose (the server keeps one task per id)
+        graphs.append({tid: {k: ({tk: tv for tk, tv in v.items() if tk not in ("id", "taskid")} if k == "task" else v)
+                             for k, v in t.items() if k not in ("view", "taskid")} for tid, t in tasks.items()})
     assert graphs[0] == graphs[1]  # the two playbooks differ only in their prompt inputs (and the report task)
 
 
