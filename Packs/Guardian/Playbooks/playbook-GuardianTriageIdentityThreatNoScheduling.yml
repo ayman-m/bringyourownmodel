@@ -4,15 +4,15 @@ name: GuardianTriageIdentityThreat (no scheduling)
 description: |-
   (No scheduling variant.) Triage branch for a sign-in anomaly, credential use, brute force or session abuse by a person or service account. Collects read-only enrichment for it (the user record from the identity integrations (UserData), the source address reputation (IP, DBotScore) and other incidents from the same address (foundIncidents)), adds it to the evidence packet, then runs a full investigation. Every lookup is skipped when its input is empty and continues on error; nothing here changes the incident, and the model session proposes actions and takes none.
 
-  This copy is identical to GuardianTriageIdentityThreat except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
+  This copy has the same tasks as GuardianTriageIdentityThreat except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
 starttaskid: '0'
 tasks:
   '0':
     id: '0'
-    taskid: c70adaba-b37b-5fb9-abcd-ec7600b01066
+    taskid: 8bfb50a4-5a1f-5e3f-9327-ee82e2eb7af0
     type: start
     task:
-      id: c70adaba-b37b-5fb9-abcd-ec7600b01066
+      id: 8bfb50a4-5a1f-5e3f-9327-ee82e2eb7af0
       version: -1
       name: ''
       description: ''
@@ -32,10 +32,10 @@ tasks:
       }
   '1':
     id: '1'
-    taskid: c346bbfe-e3db-5f0d-934e-3c7bda3a816c
+    taskid: 33fc11ff-0687-5bbc-b118-f02fa4eacb0d
     type: regular
     task:
-      id: c346bbfe-e3db-5f0d-934e-3c7bda3a816c
+      id: 33fc11ff-0687-5bbc-b118-f02fa4eacb0d
       version: -1
       name: Clear the earlier incident search
       description: 'Deletes foundIncidents, the transient result of an earlier incident search, so the packet gets only this
@@ -64,10 +64,10 @@ tasks:
       }
   '2':
     id: '2'
-    taskid: 472c87ff-7b3d-575c-9217-b8b5f2b030c3
+    taskid: 276c1c22-a851-56d8-8b11-ed200f104590
     type: condition
     task:
-      id: 472c87ff-7b3d-575c-9217-b8b5f2b030c3
+      id: 276c1c22-a851-56d8-8b11-ed200f104590
       version: -1
       name: Has an identity?
       description: Runs the next lookups only when the triage input `identity` is not empty; an empty value skips them quietly
@@ -98,10 +98,10 @@ tasks:
       }
   '3':
     id: '3'
-    taskid: a104d88c-8385-54d2-893b-038d95b2b03a
+    taskid: 657360ef-5ef6-58d5-972b-53a8aa251640
     type: regular
     task:
-      id: a104d88c-8385-54d2-893b-038d95b2b03a
+      id: 657360ef-5ef6-58d5-972b-53a8aa251640
       version: -1
       name: User record
       description: 'Reads the account from every enabled identity integration with GetUserData (Aggregated Scripts pack):
@@ -130,10 +130,10 @@ tasks:
       }
   '4':
     id: '4'
-    taskid: 65c7d501-a679-5a5b-8809-dc0d5a66a380
+    taskid: 9bbe8e2e-7478-5dc7-bba5-251085e0ba70
     type: condition
     task:
-      id: 65c7d501-a679-5a5b-8809-dc0d5a66a380
+      id: 9bbe8e2e-7478-5dc7-bba5-251085e0ba70
       version: -1
       name: Has an IP address?
       description: Runs the next lookups only when the triage input `ip` is not empty; an empty value skips them quietly instead
@@ -164,10 +164,10 @@ tasks:
       }
   '5':
     id: '5'
-    taskid: 21c38e28-ed55-55d6-a61e-7fb866e008df
+    taskid: d7d37591-8455-5331-8e4f-2e571d37cbd5
     type: regular
     task:
-      id: 21c38e28-ed55-55d6-a61e-7fb866e008df
+      id: d7d37591-8455-5331-8e4f-2e571d37cbd5
       version: -1
       name: IP reputation
       description: Reputation of the source address from every enabled threat-intelligence integration (`ip`). Read-only.
@@ -195,10 +195,10 @@ tasks:
       }
   '6':
     id: '6'
-    taskid: fbaf54b8-3a62-5ebd-b988-d48cee75109b
+    taskid: ea54e8ea-6d14-5c68-aa7f-01f362f78aa0
     type: regular
     task:
-      id: fbaf54b8-3a62-5ebd-b988-d48cee75109b
+      id: ea54e8ea-6d14-5c68-aa7f-01f362f78aa0
       version: -1
       name: Other incidents about it
       description: Searches other incidents from the same source address (SearchIncidentsV2 on sourceip, at most 10). Read-only.
@@ -226,10 +226,10 @@ tasks:
       }
   '7':
     id: '7'
-    taskid: 34964053-9f38-5504-b542-a7f38fdb4f52
+    taskid: b14e798b-0cda-5480-b725-3b734adc7319
     type: regular
     task:
-      id: 34964053-9f38-5504-b542-a7f38fdb4f52
+      id: b14e798b-0cda-5480-b725-3b734adc7319
       version: -1
       name: Add enrichment to the evidence packet
       description: Adds the lookups above to the pinned evidence packet (GuardianIncidentEvidence mode=append), so the investigation
@@ -258,10 +258,10 @@ tasks:
       }
   '8':
     id: '8'
-    taskid: 62dbad78-c5cc-5e4f-87a8-8cc02ea25516
+    taskid: 90ffa062-6494-5536-a035-c65a64abfd5b
     type: regular
     task:
-      id: 62dbad78-c5cc-5e4f-87a8-8cc02ea25516
+      id: 90ffa062-6494-5536-a035-c65a64abfd5b
       version: -1
       name: Clear the triage session state
       description: Deletes Guardian.Loop, the finished triage session, so the investigation session starts its own loop.
@@ -289,10 +289,10 @@ tasks:
       }
   '9':
     id: '9'
-    taskid: 53ec3202-d24e-581d-b94e-802536aaab0c
+    taskid: 7a3183fb-a335-576c-813c-358ced68a4f7
     type: regular
     task:
-      id: 53ec3202-d24e-581d-b94e-802536aaab0c
+      id: 7a3183fb-a335-576c-813c-358ced68a4f7
       version: -1
       name: Load the skill for this type
       description: Loads the skill the taxonomy names for this type (Guardian.Triage.skill).
@@ -320,10 +320,10 @@ tasks:
       }
   '10':
     id: '10'
-    taskid: fae3b87e-f03f-5e1b-b6f7-c15723457993
+    taskid: ef569569-ed8a-5f45-b364-057732a2c5ce
     type: playbook
     task:
-      id: fae3b87e-f03f-5e1b-b6f7-c15723457993
+      id: ef569569-ed8a-5f45-b364-057732a2c5ce
       version: -1
       name: Run the investigation session
       description: 'A full investigation of this incident, with the same judging rules, calibration and memory rule as an
@@ -365,10 +365,10 @@ tasks:
       }
   '11':
     id: '11'
-    taskid: cb1b739a-42d3-5143-8ca8-0de502dafc44
+    taskid: 30df4399-bd2e-5388-ba75-cc1a22cce6e3
     type: regular
     task:
-      id: cb1b739a-42d3-5143-8ca8-0de502dafc44
+      id: 30df4399-bd2e-5388-ba75-cc1a22cce6e3
       version: -1
       name: Remember the outcome
       description: Stores one memory row for this run (GuardianRunCapture), so later incidents of the same alert or entity
@@ -392,10 +392,10 @@ tasks:
       }
   '12':
     id: '12'
-    taskid: fd9649c8-bc3d-5f94-a8a6-d1ffe9a48531
+    taskid: be7f6ee3-38ed-5a9a-9079-6f771fc50cca
     type: title
     task:
-      id: fd9649c8-bc3d-5f94-a8a6-d1ffe9a48531
+      id: be7f6ee3-38ed-5a9a-9079-6f771fc50cca
       version: -1
       name: Done
       description: ''

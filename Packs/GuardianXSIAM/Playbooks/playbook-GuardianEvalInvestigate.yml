@@ -14,10 +14,10 @@ starttaskid: "0"
 tasks:
   "0":
     id: "0"
-    taskid: 2ae40b88-0453-4320-8458-c47f754776c7
+    taskid: 785243d9-706c-4264-a187-e4d0b780d547
     type: start
     task:
-      id: 2ae40b88-0453-4320-8458-c47f754776c7
+      id: 785243d9-706c-4264-a187-e4d0b780d547
       version: -1
       name: ""
       iscommand: false
@@ -36,10 +36,10 @@ tasks:
       }
   "1":
     id: "1"
-    taskid: 6c546c59-9cec-5d08-9e25-b1706c088a00
+    taskid: 2f191d8a-42c5-47eb-b484-b19d6971eb12
     type: regular
     task:
-      id: 6c546c59-9cec-5d08-9e25-b1706c088a00
+      id: 2f191d8a-42c5-47eb-b484-b19d6971eb12
       version: -1
       name: Check kill switch
       description: >-
@@ -64,10 +64,10 @@ tasks:
       }
   "2":
     id: "2"
-    taskid: 6b87a8e6-2b0c-5a7b-9717-a95c1fa2658d
+    taskid: 718e5dd8-e0c4-4ba9-b35f-8f44ceb75928
     type: condition
     task:
-      id: 6b87a8e6-2b0c-5a7b-9717-a95c1fa2658d
+      id: 718e5dd8-e0c4-4ba9-b35f-8f44ceb75928
       version: -1
       name: Kill switch on?
       description: >-
@@ -102,10 +102,10 @@ tasks:
       }
   "3":
     id: "3"
-    taskid: e98e351a-4f25-508e-bb73-474c4e990ff8
+    taskid: 3e5c9092-4b95-4583-8020-207dd004a4be
     type: regular
     task:
-      id: e98e351a-4f25-508e-bb73-474c4e990ff8
+      id: 3e5c9092-4b95-4583-8020-207dd004a4be
       version: -1
       name: Check job guard
       description: >-
@@ -130,10 +130,10 @@ tasks:
       }
   "4":
     id: "4"
-    taskid: f56858e3-1425-548a-83f8-cce99384f5fa
+    taskid: 13c4cb0e-68e5-4fcc-b12f-387dc39a8341
     type: condition
     task:
-      id: f56858e3-1425-548a-83f8-cce99384f5fa
+      id: 13c4cb0e-68e5-4fcc-b12f-387dc39a8341
       version: -1
       name: Job disabled?
       description: >-
@@ -168,10 +168,10 @@ tasks:
       }
   "5":
     id: "5"
-    taskid: 6d0f9539-ed36-5ee2-9d8f-e94c7cf11810
+    taskid: a4a25ddc-70c6-4a91-b25c-a52862df5224
     type: regular
     task:
-      id: 6d0f9539-ed36-5ee2-9d8f-e94c7cf11810
+      id: a4a25ddc-70c6-4a91-b25c-a52862df5224
       version: -1
       name: Resolve model profile
       description: >-
@@ -200,10 +200,10 @@ tasks:
       }
   "6":
     id: "6"
-    taskid: fbddce87-b3c7-54b3-b5b7-bfb935ad6e25
+    taskid: f57cf829-ab8f-4e60-bbc3-87cd9b7566e8
     type: regular
     task:
-      id: fbddce87-b3c7-54b3-b5b7-bfb935ad6e25
+      id: f57cf829-ab8f-4e60-bbc3-87cd9b7566e8
       version: -1
       name: Build system prompt
       description: >-
@@ -229,10 +229,10 @@ tasks:
       }
   "7":
     id: "7"
-    taskid: b1210df7-bde8-564f-bff0-7f202639ce92
+    taskid: 72672bd6-0b7f-4c48-83c9-e303f7225912
     type: regular
     task:
-      id: b1210df7-bde8-564f-bff0-7f202639ce92
+      id: 72672bd6-0b7f-4c48-83c9-e303f7225912
       version: -1
       name: Build tool list
       description: >-
@@ -259,10 +259,10 @@ tasks:
       }
   "10":
     id: "10"
-    taskid: 80a53062-01cb-5fcc-aa83-dd99b14c2559
+    taskid: e77895ac-eae4-4a01-aacf-59d44a818598
     type: condition
     task:
-      id: 80a53062-01cb-5fcc-aa83-dd99b14c2559
+      id: e77895ac-eae4-4a01-aacf-59d44a818598
       version: -1
       name: Preload skill?
       description: >-
@@ -297,10 +297,10 @@ tasks:
       }
   "11":
     id: "11"
-    taskid: 63075ab9-934d-512a-b77c-b3b1c7124eab
+    taskid: e85d380c-e04c-427d-bea4-9c67a0f620d9
     type: regular
     task:
-      id: 63075ab9-934d-512a-b77c-b3b1c7124eab
+      id: e85d380c-e04c-427d-bea4-9c67a0f620d9
       version: -1
       name: Load skill
       description: >-
@@ -332,10 +332,10 @@ tasks:
       }
   "8":
     id: "8"
-    taskid: 45d685e0-703d-467f-8397-bad11167811c
+    taskid: 08bd3d2d-538f-466f-a9e2-5fd3f2de41c3
     type: regular
     task:
-      id: 45d685e0-703d-467f-8397-bad11167811c
+      id: 08bd3d2d-538f-466f-a9e2-5fd3f2de41c3
       version: -1
       name: Run Guardian model session
       description: >-
@@ -367,10 +367,10 @@ tasks:
       }
   "9":
     id: "9"
-    taskid: d98c531a-5670-4651-adc6-bfc49b1c330d
+    taskid: 18e02f5e-5ae0-4433-899b-7bee28f40da2
     type: title
     task:
-      id: d98c531a-5670-4651-adc6-bfc49b1c330d
+      id: 18e02f5e-5ae0-4433-899b-7bee28f40da2
       version: -1
       name: Done
       type: title
@@ -386,10 +386,10 @@ tasks:
       }
   "90":
     id: "90"
-    taskid: 12f5dbcf-be17-5c2c-9b0a-f13ebaaa4c38
+    taskid: 7001cd73-5ed8-4c87-bec4-fb99cb2240d3
     type: title
     task:
-      id: 12f5dbcf-be17-5c2c-9b0a-f13ebaaa4c38
+      id: 7001cd73-5ed8-4c87-bec4-fb99cb2240d3
       version: -1
       name: "Halted - kill switch is on or could not be checked"
       type: title
@@ -410,10 +410,10 @@ tasks:
       }
   "91":
     id: "91"
-    taskid: 6071fc4c-b55b-51af-a83c-6a3df28e2f34
+    taskid: e7299447-e442-4cc4-8b41-535608edd116
     type: title
     task:
-      id: 6071fc4c-b55b-51af-a83c-6a3df28e2f34
+      id: e7299447-e442-4cc4-8b41-535608edd116
       version: -1
       name: "Halted - Job is auto-disabled or could not be checked"
       type: title

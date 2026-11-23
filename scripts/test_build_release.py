@@ -380,3 +380,48 @@ def test_the_xsoar_pack_holds_the_turn_automation_and_the_eleven_new_playbooks()
     assert len([n for n in names["playbooks"] if n.endswith("(no scheduling)")]) == 11
     assert {"Guardian Session Turn (no scheduling)", "Guardian Session (no scheduling)", "Guardian Investigate This Incident (no scheduling)",
             "GuardianTriageAndInvestigateIncident (no scheduling)"} <= names["playbooks"]
+
+
+# --- no two playbooks of a package share a task id ---------------------------------------------------------------------------
+
+def _task(key, taskid, inner=None):
+    return {"id": key, "taskid": taskid, "task": {"id": inner or taskid, "name": "t"}}
+
+
+def _id_playbook(name, *tasks):
+    return yaml.safe_dump({"id": name, "name": name, "tasks": {t["id"]: t for t in tasks}})
+
+
+def test_two_playbooks_that_share_a_taskid_are_named_with_the_id(tmp_path):
+    one, two = "7f1b0c1e-0000-4000-8000-000000000001", "7f1b0c1e-0000-4000-8000-000000000002"
+    path = _write(tmp_path, {"Playbooks/playbook-A.yml": _id_playbook("A", _task("0", one), _task("1", two)),
+                             "Playbooks/playbook-B.yml": _id_playbook("B", _task("0", one), _task("5", "7f1b0c1e-0000-4000-8000-000000000003"))})
+    problems = br.shared_task_id_problems(zipfile.ZipFile(path))
+    assert problems == [f"playbooks 'A' and 'B' share the task.id {one}", f"playbooks 'A' and 'B' share the taskid {one}"]
+
+
+def test_two_playbooks_that_share_only_an_inner_task_id_are_named_too(tmp_path):
+    shared = "7f1b0c1e-0000-4000-8000-000000000009"
+    path = _write(tmp_path, {"Playbooks/playbook-A.yml": _id_playbook("A", _task("0", "7f1b0c1e-0000-4000-8000-00000000000a", shared)),
+                             "Playbooks/playbook-B.yml": _id_playbook("B", _task("0", "7f1b0c1e-0000-4000-8000-00000000000b", shared))})
+    assert br.shared_task_id_problems(zipfile.ZipFile(path)) == [f"playbooks 'A' and 'B' share the task.id {shared}"]
+
+
+def test_a_task_id_used_twice_inside_one_playbook_is_not_a_shared_id_and_distinct_ids_pass(tmp_path):
+    ident = "7f1b0c1e-0000-4000-8000-000000000010"
+    path = _write(tmp_path, {"Playbooks/playbook-A.yml": _id_playbook("A", _task("0", ident), _task("1", ident)),
+                             "Playbooks/playbook-B.yml": _id_playbook("B", _task("0", "7f1b0c1e-0000-4000-8000-000000000011")),
+                             "Scripts/script-S.yml": _script("S")})
+    assert br.shared_task_id_problems(zipfile.ZipFile(path)) == []
+
+
+def test_the_verification_of_a_package_fails_on_a_shared_task_id(tmp_path, monkeypatch, capsys):
+    ident = "7f1b0c1e-0000-4000-8000-000000000020"
+    monkeypatch.setattr(br, "expected_counts", lambda pack, edition=None: {
+        "Integrations": 0, "Scripts": 0, "Playbooks": 2, "Lists": 0, "Jobs": 0, "Layouts": 0, "IndicatorTypes": 0, "IndicatorFields": 0})
+    files = {"Playbooks/playbook-A.yml": _id_playbook("A", _task("0", ident)), "Playbooks/playbook-B.yml": _id_playbook("B", _task("0", ident))}
+    with pytest.raises(SystemExit):
+        br.verify_zip("Guardian", "xsoar", _write(tmp_path, files), [])
+    assert f"playbooks 'A' and 'B' share the taskid {ident}" in capsys.readouterr().err
+    files["Playbooks/playbook-B.yml"] = _id_playbook("B", _task("0", "7f1b0c1e-0000-4000-8000-000000000021"))
+    assert br.verify_zip("Guardian", "xsoar", _write(tmp_path, files, "ok.zip"), [])["Playbooks"] == 2

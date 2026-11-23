@@ -4,15 +4,15 @@ name: GuardianTriagePhishing (no scheduling)
 description: |-
   (No scheduling variant.) Triage branch for a reported or detected email: phishing, a malicious attachment or link, or business email compromise. Collects read-only enrichment for it (the URL, domain and attachment reputation from the threat- intelligence integrations (DBotScore, URL, Domain, File) and other incidents from the same sender (foundIncidents)), adds it to the evidence packet, then runs a full investigation. Every lookup is skipped when its input is empty and continues on error; nothing here changes the incident, and the model session proposes actions and takes none.
 
-  This copy is identical to GuardianTriagePhishing except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
+  This copy has the same tasks as GuardianTriagePhishing except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
 starttaskid: '0'
 tasks:
   '0':
     id: '0'
-    taskid: bbad2f44-3dec-5abe-ace9-ea92f804bf6f
+    taskid: 6b12da48-7ce7-5467-82da-1ded1a316297
     type: start
     task:
-      id: bbad2f44-3dec-5abe-ace9-ea92f804bf6f
+      id: 6b12da48-7ce7-5467-82da-1ded1a316297
       version: -1
       name: ''
       description: ''
@@ -32,10 +32,10 @@ tasks:
       }
   '1':
     id: '1'
-    taskid: 947df12c-53bd-52f3-ae72-4b5b659b7209
+    taskid: 508b5260-9ad7-5df6-9b7b-8ca2215f970b
     type: regular
     task:
-      id: 947df12c-53bd-52f3-ae72-4b5b659b7209
+      id: 508b5260-9ad7-5df6-9b7b-8ca2215f970b
       version: -1
       name: Clear the earlier incident search
       description: 'Deletes foundIncidents, the transient result of an earlier incident search, so the packet gets only this
@@ -64,10 +64,10 @@ tasks:
       }
   '2':
     id: '2'
-    taskid: 306a0e19-0688-5388-96ab-49f81d14a334
+    taskid: c7c948bf-92fd-5d3a-91fc-437a2fc0d49d
     type: condition
     task:
-      id: 306a0e19-0688-5388-96ab-49f81d14a334
+      id: c7c948bf-92fd-5d3a-91fc-437a2fc0d49d
       version: -1
       name: Has a URL?
       description: Runs the next lookups only when the triage input `url` is not empty; an empty value skips them quietly
@@ -98,10 +98,10 @@ tasks:
       }
   '3':
     id: '3'
-    taskid: 6912e8bd-195a-569c-a1b3-4b9b46237088
+    taskid: 2f21b756-8cc3-5716-91f7-97fc999a23bd
     type: regular
     task:
-      id: 6912e8bd-195a-569c-a1b3-4b9b46237088
+      id: 2f21b756-8cc3-5716-91f7-97fc999a23bd
       version: -1
       name: URL reputation
       description: Reputation of the URL in the email from every enabled threat-intelligence integration (`url`). Read- only.
@@ -129,10 +129,10 @@ tasks:
       }
   '4':
     id: '4'
-    taskid: ff441bd8-3bb3-5a6f-a650-ab65cd2450b2
+    taskid: 6bf4391d-736b-5088-bbde-fd5c0f828d2b
     type: condition
     task:
-      id: ff441bd8-3bb3-5a6f-a650-ab65cd2450b2
+      id: 6bf4391d-736b-5088-bbde-fd5c0f828d2b
       version: -1
       name: Has a domain?
       description: Runs the next lookups only when the triage input `domain` is not empty; an empty value skips them quietly
@@ -163,10 +163,10 @@ tasks:
       }
   '5':
     id: '5'
-    taskid: df08782d-593b-5ee3-aa48-a128f64a623d
+    taskid: 309d1080-b136-5182-9315-9424a7af6e03
     type: regular
     task:
-      id: df08782d-593b-5ee3-aa48-a128f64a623d
+      id: 309d1080-b136-5182-9315-9424a7af6e03
       version: -1
       name: Domain reputation
       description: Reputation of the sender or link domain (`domain`). Read-only.
@@ -194,10 +194,10 @@ tasks:
       }
   '6':
     id: '6'
-    taskid: 302af4c5-60d3-58ce-8ece-2ed26658d1af
+    taskid: 98e95e9d-026a-5914-b4d2-a3ca4ba5a241
     type: condition
     task:
-      id: 302af4c5-60d3-58ce-8ece-2ed26658d1af
+      id: 98e95e9d-026a-5914-b4d2-a3ca4ba5a241
       version: -1
       name: Has a file hash?
       description: Runs the next lookups only when the triage input `hash` is not empty; an empty value skips them quietly
@@ -228,10 +228,10 @@ tasks:
       }
   '7':
     id: '7'
-    taskid: ca63bdd6-c6dc-56f1-b8ed-f2e0f3550c80
+    taskid: 301d64f6-f4e7-5b38-a65e-f358efc2765c
     type: regular
     task:
-      id: ca63bdd6-c6dc-56f1-b8ed-f2e0f3550c80
+      id: 301d64f6-f4e7-5b38-a65e-f358efc2765c
       version: -1
       name: File reputation
       description: Reputation of the attachment hash (`file`). Read-only.
@@ -259,10 +259,10 @@ tasks:
       }
   '8':
     id: '8'
-    taskid: a7f10b99-59b2-5db8-bd42-9b5b2e2ff247
+    taskid: 9583dd74-6703-5309-a435-bccbf8950825
     type: condition
     task:
-      id: a7f10b99-59b2-5db8-bd42-9b5b2e2ff247
+      id: 9583dd74-6703-5309-a435-bccbf8950825
       version: -1
       name: Has a sender address?
       description: Runs the next lookups only when the triage input `email` is not empty; an empty value skips them quietly
@@ -293,10 +293,10 @@ tasks:
       }
   '9':
     id: '9'
-    taskid: ffd34bbb-400f-59fe-9ae9-2ed2ac15c23d
+    taskid: 52d0a18b-479f-5f85-b1be-5bf75f3f1359
     type: regular
     task:
-      id: ffd34bbb-400f-59fe-9ae9-2ed2ac15c23d
+      id: 52d0a18b-479f-5f85-b1be-5bf75f3f1359
       version: -1
       name: Other incidents about it
       description: Searches other incidents from the same sender (SearchIncidentsV2, query on the emailfrom field, at most
@@ -325,10 +325,10 @@ tasks:
       }
   '10':
     id: '10'
-    taskid: 1661ead5-c84f-5419-97f3-1c23809f97d1
+    taskid: 45f1bb04-27f6-509b-a175-be181f2b639b
     type: regular
     task:
-      id: 1661ead5-c84f-5419-97f3-1c23809f97d1
+      id: 45f1bb04-27f6-509b-a175-be181f2b639b
       version: -1
       name: Add enrichment to the evidence packet
       description: Adds the lookups above to the pinned evidence packet (GuardianIncidentEvidence mode=append), so the investigation
@@ -357,10 +357,10 @@ tasks:
       }
   '11':
     id: '11'
-    taskid: b0dd23a4-a62f-552b-97fd-beb885f3fa61
+    taskid: 5f03ecbe-3171-5100-b48c-ab6818c6eb13
     type: regular
     task:
-      id: b0dd23a4-a62f-552b-97fd-beb885f3fa61
+      id: 5f03ecbe-3171-5100-b48c-ab6818c6eb13
       version: -1
       name: Clear the triage session state
       description: Deletes Guardian.Loop, the finished triage session, so the investigation session starts its own loop.
@@ -388,10 +388,10 @@ tasks:
       }
   '12':
     id: '12'
-    taskid: d7e98ff6-87ad-51d7-bf8a-42cb74044010
+    taskid: ccb8e984-cd4e-50d3-9d52-8ef2169713fa
     type: regular
     task:
-      id: d7e98ff6-87ad-51d7-bf8a-42cb74044010
+      id: ccb8e984-cd4e-50d3-9d52-8ef2169713fa
       version: -1
       name: Load the skill for this type
       description: Loads the skill the taxonomy names for this type (Guardian.Triage.skill).
@@ -419,10 +419,10 @@ tasks:
       }
   '13':
     id: '13'
-    taskid: e1446cf5-cf8d-5780-858d-c9607053eabf
+    taskid: efc8bc99-b95f-517a-a4d8-9481c78a3bd9
     type: playbook
     task:
-      id: e1446cf5-cf8d-5780-858d-c9607053eabf
+      id: efc8bc99-b95f-517a-a4d8-9481c78a3bd9
       version: -1
       name: Run the investigation session
       description: 'A full investigation of this incident, with the same judging rules, calibration and memory rule as an
@@ -464,10 +464,10 @@ tasks:
       }
   '14':
     id: '14'
-    taskid: 9c0d45c8-3f2c-5d52-a7c7-f826c1aa9c82
+    taskid: cdd8747a-d678-500f-93a0-86929ea3aa71
     type: regular
     task:
-      id: 9c0d45c8-3f2c-5d52-a7c7-f826c1aa9c82
+      id: cdd8747a-d678-500f-93a0-86929ea3aa71
       version: -1
       name: Remember the outcome
       description: Stores one memory row for this run (GuardianRunCapture), so later incidents of the same alert or entity
@@ -491,10 +491,10 @@ tasks:
       }
   '15':
     id: '15'
-    taskid: f9a03c47-097a-5cf1-96b8-3b4942cdc366
+    taskid: 655578b3-8836-5a78-a074-00f2dd7d93da
     type: title
     task:
-      id: f9a03c47-097a-5cf1-96b8-3b4942cdc366
+      id: 655578b3-8836-5a78-a074-00f2dd7d93da
       version: -1
       name: Done
       description: ''

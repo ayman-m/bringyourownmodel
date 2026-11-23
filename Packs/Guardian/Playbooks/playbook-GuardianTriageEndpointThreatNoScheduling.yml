@@ -4,15 +4,15 @@ name: GuardianTriageEndpointThreat (no scheduling)
 description: |-
   (No scheduling variant.) Triage branch for malware, suspicious execution or persistence on a host. Collects read-only enrichment for it (the endpoint record (Endpoint, EndpointData: status, operating system, isolation), the file hash reputation (File, DBotScore) and the address reputation (IP)), adds it to the evidence packet, then runs a full investigation. Every lookup is skipped when its input is empty and continues on error; nothing here changes the incident, and the model session proposes actions and takes none.
 
-  This copy is identical to GuardianTriageEndpointThreat except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
+  This copy has the same tasks as GuardianTriageEndpointThreat except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
 starttaskid: '0'
 tasks:
   '0':
     id: '0'
-    taskid: a6a0c16f-4117-589f-bac6-0e8028bbe25a
+    taskid: b0a038ff-2a2c-5c5d-8b2a-48816f42c82a
     type: start
     task:
-      id: a6a0c16f-4117-589f-bac6-0e8028bbe25a
+      id: b0a038ff-2a2c-5c5d-8b2a-48816f42c82a
       version: -1
       name: ''
       description: ''
@@ -32,10 +32,10 @@ tasks:
       }
   '1':
     id: '1'
-    taskid: 1ff25aa5-6d1d-5bc7-b54a-e2be513ac922
+    taskid: dc62b7be-2b47-5f90-8598-5ede26a13ca2
     type: condition
     task:
-      id: 1ff25aa5-6d1d-5bc7-b54a-e2be513ac922
+      id: dc62b7be-2b47-5f90-8598-5ede26a13ca2
       version: -1
       name: Has a host?
       description: Runs the next lookups only when the triage input `host` is not empty; an empty value skips them quietly
@@ -66,10 +66,10 @@ tasks:
       }
   '2':
     id: '2'
-    taskid: 0049c102-c7bd-574d-8444-072b79b23af6
+    taskid: 4d11cca2-0f8d-5b61-bfda-a6cfc898842e
     type: regular
     task:
-      id: 0049c102-c7bd-574d-8444-072b79b23af6
+      id: 4d11cca2-0f8d-5b61-bfda-a6cfc898842e
       version: -1
       name: Endpoint record
       description: 'Reads the host from every enabled endpoint integration (`endpoint`): status, operating system, IP addresses,
@@ -98,10 +98,10 @@ tasks:
       }
   '3':
     id: '3'
-    taskid: 30b126ca-536e-5b32-91b4-dcbe837c8527
+    taskid: 9a5b0479-041f-52d3-ab9b-a68137146f5a
     type: regular
     task:
-      id: 30b126ca-536e-5b32-91b4-dcbe837c8527
+      id: 9a5b0479-041f-52d3-ab9b-a68137146f5a
       version: -1
       name: Endpoint data across tools
       description: Reads the host from every endpoint tool with GetEndpointData (Aggregated Scripts pack). Skipped when that
@@ -130,10 +130,10 @@ tasks:
       }
   '4':
     id: '4'
-    taskid: 891b757b-e941-5171-9543-f95c83b08b6f
+    taskid: 7f86af3f-fd36-546c-acdf-a15b1606c789
     type: condition
     task:
-      id: 891b757b-e941-5171-9543-f95c83b08b6f
+      id: 7f86af3f-fd36-546c-acdf-a15b1606c789
       version: -1
       name: Has a file hash?
       description: Runs the next lookups only when the triage input `hash` is not empty; an empty value skips them quietly
@@ -164,10 +164,10 @@ tasks:
       }
   '5':
     id: '5'
-    taskid: c29b2af5-bae4-56d3-ad9b-96509fa7a67c
+    taskid: 23636f67-24ea-5cf1-9a6d-5ce15be6073b
     type: regular
     task:
-      id: c29b2af5-bae4-56d3-ad9b-96509fa7a67c
+      id: 23636f67-24ea-5cf1-9a6d-5ce15be6073b
       version: -1
       name: File reputation
       description: Reputation of the file hash from every enabled threat-intelligence integration (`file`). Read-only.
@@ -195,10 +195,10 @@ tasks:
       }
   '6':
     id: '6'
-    taskid: 2e00379d-cf1b-5e88-8b60-adecfdec3e20
+    taskid: 6188f796-8efe-5aa2-a3dc-27594dc07adf
     type: condition
     task:
-      id: 2e00379d-cf1b-5e88-8b60-adecfdec3e20
+      id: 6188f796-8efe-5aa2-a3dc-27594dc07adf
       version: -1
       name: Has an IP address?
       description: Runs the next lookups only when the triage input `ip` is not empty; an empty value skips them quietly instead
@@ -229,10 +229,10 @@ tasks:
       }
   '7':
     id: '7'
-    taskid: c718d27c-1ffa-532c-abbe-7f0fbfc4b611
+    taskid: a6237072-9a4c-5cc1-85cd-0a8b5fa15cd9
     type: regular
     task:
-      id: c718d27c-1ffa-532c-abbe-7f0fbfc4b611
+      id: a6237072-9a4c-5cc1-85cd-0a8b5fa15cd9
       version: -1
       name: IP reputation
       description: Reputation of the address in the alert (`ip`). Read-only.
@@ -260,10 +260,10 @@ tasks:
       }
   '8':
     id: '8'
-    taskid: e8e960d6-2ff7-52b4-beb6-ff569754d85c
+    taskid: 0fa0ee6d-e83a-53b2-93f8-1087d8e91a6b
     type: regular
     task:
-      id: e8e960d6-2ff7-52b4-beb6-ff569754d85c
+      id: 0fa0ee6d-e83a-53b2-93f8-1087d8e91a6b
       version: -1
       name: Add enrichment to the evidence packet
       description: Adds the lookups above to the pinned evidence packet (GuardianIncidentEvidence mode=append), so the investigation
@@ -292,10 +292,10 @@ tasks:
       }
   '9':
     id: '9'
-    taskid: 24be9160-ccca-5c10-a47b-bdfa01d08944
+    taskid: 1ba069d0-de48-53f4-a769-13b2f274e590
     type: regular
     task:
-      id: 24be9160-ccca-5c10-a47b-bdfa01d08944
+      id: 1ba069d0-de48-53f4-a769-13b2f274e590
       version: -1
       name: Clear the triage session state
       description: Deletes Guardian.Loop, the finished triage session, so the investigation session starts its own loop.
@@ -323,10 +323,10 @@ tasks:
       }
   '10':
     id: '10'
-    taskid: 0d6504d5-bcf1-577b-9090-7b49f0bd2962
+    taskid: b1b541be-0aec-5ad0-b6f8-42092ea45ede
     type: regular
     task:
-      id: 0d6504d5-bcf1-577b-9090-7b49f0bd2962
+      id: b1b541be-0aec-5ad0-b6f8-42092ea45ede
       version: -1
       name: Load the skill for this type
       description: Loads the skill the taxonomy names for this type (Guardian.Triage.skill).
@@ -354,10 +354,10 @@ tasks:
       }
   '11':
     id: '11'
-    taskid: d47c5cc8-7ece-5cbb-8a28-be84f3a3ef16
+    taskid: 09f0d36d-489a-56d6-85d9-f6508ce284b2
     type: playbook
     task:
-      id: d47c5cc8-7ece-5cbb-8a28-be84f3a3ef16
+      id: 09f0d36d-489a-56d6-85d9-f6508ce284b2
       version: -1
       name: Run the investigation session
       description: 'A full investigation of this incident, with the same judging rules, calibration and memory rule as an
@@ -399,10 +399,10 @@ tasks:
       }
   '12':
     id: '12'
-    taskid: c9fc02b1-a868-545c-8660-e3abef6bb25e
+    taskid: 5f1d1a8f-5525-5329-9a98-2ba739f23089
     type: regular
     task:
-      id: c9fc02b1-a868-545c-8660-e3abef6bb25e
+      id: 5f1d1a8f-5525-5329-9a98-2ba739f23089
       version: -1
       name: Remember the outcome
       description: Stores one memory row for this run (GuardianRunCapture), so later incidents of the same alert or entity
@@ -426,10 +426,10 @@ tasks:
       }
   '13':
     id: '13'
-    taskid: 74619025-b3c8-5819-b0fa-174d22c37dcb
+    taskid: f56436a6-e6c9-5614-8a7f-c4cd960cc641
     type: title
     task:
-      id: 74619025-b3c8-5819-b0fa-174d22c37dcb
+      id: f56436a6-e6c9-5614-8a7f-c4cd960cc641
       version: -1
       name: Done
       description: ''

@@ -11,10 +11,10 @@ starttaskid: '0'
 tasks:
   '0':
     id: '0'
-    taskid: bda62950-9c6d-40e6-9a9a-22d807861067
+    taskid: 4c36ac5b-9db4-5114-b8a4-d17fc522825c
     type: start
     task:
-      id: bda62950-9c6d-40e6-9a9a-22d807861067
+      id: 4c36ac5b-9db4-5114-b8a4-d17fc522825c
       version: -1
       name: ''
       iscommand: false
@@ -33,10 +33,10 @@ tasks:
       }
   '20':
     id: '20'
-    taskid: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+    taskid: 70339486-a955-5ca8-850c-cb706e7d3725
     type: regular
     task:
-      id: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+      id: 70339486-a955-5ca8-850c-cb706e7d3725
       version: -1
       name: Reset the stored session state
       description: Empties the List copy of the session state of this incident (guardian_loopstate_<incident id>), so that
@@ -63,10 +63,10 @@ tasks:
     continueonerrortype: continue
   '1':
     id: '1'
-    taskid: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+    taskid: f4f04ff1-2455-5acc-85f8-e882a254112f
     type: playbook
     task:
-      id: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+      id: f4f04ff1-2455-5acc-85f8-e882a254112f
       version: -1
       name: Run the session in a loop
       description: Repeats 'Guardian Session Turn (no scheduling)' until the session has ended. The exit condition reads the
@@ -146,10 +146,10 @@ tasks:
       }
   '21':
     id: '21'
-    taskid: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+    taskid: 23f45ca9-a8e4-57b5-996b-5237b9311e71
     type: regular
     task:
-      id: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+      id: 23f45ca9-a8e4-57b5-996b-5237b9311e71
       version: -1
       name: Publish the final session state
       description: Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server
@@ -177,10 +177,10 @@ tasks:
     continueonerrortype: continue
   '2':
     id: '2'
-    taskid: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+    taskid: 6e59fcbc-3e28-5a11-971e-f740aa52f823
     type: title
     task:
-      id: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+      id: 6e59fcbc-3e28-5a11-971e-f740aa52f823
       version: -1
       name: Done
       type: title

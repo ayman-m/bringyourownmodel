@@ -60,6 +60,47 @@ def test_every_new_playbook_has_its_name_as_its_id():
         assert spec["id"] == spec["name"] == name and spec["marketplaces"] == ["xsoar"] and spec["fromversion"] == "6.10.0"
 
 
+def _task_ids(spec):
+    return [t["taskid"] for t in spec["tasks"].values()] + [t["task"]["id"] for t in spec["tasks"].values()]
+
+
+def test_no_generated_playbook_shares_a_task_id_with_its_source_or_with_another_playbook():
+    """The server keeps one task definition per task id across all playbooks, so a shared id makes one playbook run the task of the other."""
+    generated = {name: _load(REAL_PLAYBOOKS / file_name) for name, file_name in
+                 [(n, gp.NEW_FILES[n]) for n in gp.NEW_FILES] + [(t + gp.SUFFIX, gp.copy_file_name(t)) for t in [gp.MAIN] + gp.TYPES]}
+    assert sorted(generated) == sorted(NEW_NAMES)
+    owner = {}
+    for name, spec in generated.items():
+        assert all(task["taskid"] == task["task"]["id"] for task in spec["tasks"].values())
+        taken = [t["taskid"] for t in spec["tasks"].values()]
+        assert len(taken) == len(set(taken)), name
+        for ident in taken:
+            assert owner.setdefault(ident, name) == name, (ident, owner[ident], name)
+    for path in REAL_PLAYBOOKS.glob("playbook-*.yml"):
+        spec = _load(path)
+        if spec["name"] not in generated:
+            assert not set(_task_ids(spec)) & set(owner), spec["name"]
+
+
+def test_a_copy_has_its_own_ids_and_every_other_key_of_each_task_is_its_originals():
+    for name in [gp.MAIN] + gp.TYPES:
+        original, new = _load(REAL_PLAYBOOKS / f"playbook-{name}.yml"), _load(REAL_PLAYBOOKS / gp.copy_file_name(name))
+        assert list(new["tasks"]) == list(original["tasks"])
+        assert not set(_task_ids(new)) & set(_task_ids(original))
+        for ident, task in original["tasks"].items():
+            copied = new["tasks"][ident]
+            assert copied["taskid"] == copied["task"]["id"] == gp.task_id(name + gp.SUFFIX, task["taskid"])
+            assert copied["view"] == task["view"] and copied["id"] == task["id"]
+
+
+def test_the_ids_are_the_same_on_every_run_and_do_not_depend_on_the_folder(root):
+    first = {p.name: t for p, t in gp.expected_files().items() if t is not None}
+    second = {p.name: t for p, t in gp.expected_files().items() if t is not None}
+    elsewhere = {p.name: t for p, t in gp.expected_files(root).items() if t is not None}
+    assert first == second == elsewhere
+    assert gp.task_id("a", "1") == gp.task_id("a", "1") and gp.task_id("a", "1") not in (gp.task_id("b", "1"), gp.task_id("a", "2"))
+
+
 def test_the_copies_differ_from_their_originals_only_in_the_session_call_and_the_names():
     for name in [gp.MAIN] + gp.TYPES:
         original, new = _load(REAL_PLAYBOOKS / f"playbook-{name}.yml"), _load(REAL_PLAYBOOKS / gp.copy_file_name(name))
@@ -73,7 +114,7 @@ def test_the_copies_differ_from_their_originals_only_in_the_session_call_and_the
             elif name == gp.MAIN and (task.get("task") or {}).get("playbookName") in gp.TYPES:
                 assert copied["task"]["playbookName"] == task["task"]["playbookName"] + gp.SUFFIX
             else:
-                assert copied == task
+                assert copied == dict(task, taskid=copied["taskid"], task=dict(task["task"], id=copied["task"]["id"]))
         assert new["inputs"] == original["inputs"] and new["outputs"] == original["outputs"] and new["view"] == original["view"]
         assert new["description"].startswith("(No scheduling variant.)")
 

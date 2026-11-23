@@ -4,15 +4,15 @@ name: GuardianTriageAndInvestigateIncident (no scheduling)
 description: |-
   (No scheduling variant.) Triages THIS XSOAR incident with a short model session, then runs a full investigation on it, acting on the triage answer by fixed rules, not by prose. The standard Guardian preparation (kill switch, job guard, incident routing, model profile, evidence packet, system prompt, tool list) is followed by one short triage session that ends with a fixed block (severity, type, confidence, analysis, recommendations, complexity). A program validates the block, with one repair call and then a fallback, and the playbook sets the incident's severity and phase (never its type or status), then chooses the investigation model, resolves its profile, gathers the evidence again for it and branches by type to a sub-playbook that collects read-only enrichment and runs a full model investigation with the same judging rules as an investigation run. The playbook writes the triage summary and the investigation conclusion as War Room notes and appends them to the incident's details in one delimited Guardian section (the original text is never changed). Containment and other state changes still wait for a human. Before the triage session, a deterministic check (no model) finds an incident that repeats a lower-numbered open incident of the same type, name and source on the same entities, writes a note and skips the model for it. A last task builds the structured Guardian report that the incident page draws (GuardianReportBuild); it never fails the playbook. The playbook GuardianAgentLoop ends with the same task.
 
-  This copy is identical to GuardianTriageAndInvestigateIncident except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling); the type sub-playbooks it calls are the '(no scheduling)' copies. The original is untouched.
+  This copy has the same tasks as GuardianTriageAndInvestigateIncident except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling); the type sub-playbooks it calls are the '(no scheduling)' copies. The original is untouched.
 starttaskid: '0'
 tasks:
   '0':
     id: '0'
-    taskid: 0ada054f-7f8a-5149-b038-bb59fe5cef01
+    taskid: 550f9b72-4b08-595f-af87-8bccf40f6d08
     type: start
     task:
-      id: 0ada054f-7f8a-5149-b038-bb59fe5cef01
+      id: 550f9b72-4b08-595f-af87-8bccf40f6d08
       version: -1
       name: ''
       description: ''
@@ -32,10 +32,10 @@ tasks:
       }
   '1':
     id: '1'
-    taskid: 8b58566f-7065-5a67-8100-7816b7dfa26c
+    taskid: a3e5f4f2-e54f-52a0-a05b-36a353df7ff4
     type: regular
     task:
-      id: 8b58566f-7065-5a67-8100-7816b7dfa26c
+      id: a3e5f4f2-e54f-52a0-a05b-36a353df7ff4
       version: -1
       name: Check kill switch
       description: Reads the kill switch. When it is on, the run stops before any model call.
@@ -58,10 +58,10 @@ tasks:
       }
   '2':
     id: '2'
-    taskid: 062c392e-34af-5200-ac79-ac9c6e9b14e8
+    taskid: f72cf874-151e-56ff-a4ec-d9916f75ec60
     type: condition
     task:
-      id: 062c392e-34af-5200-ac79-ac9c6e9b14e8
+      id: f72cf874-151e-56ff-a4ec-d9916f75ec60
       version: -1
       name: Kill switch on?
       description: Ends the playbook at the Halted task when the kill switch is on.
@@ -95,10 +95,10 @@ tasks:
       }
   '3':
     id: '3'
-    taskid: d8a05336-d219-5395-bb09-fe89cb86b831
+    taskid: 99b83f96-a3fc-5b1c-82d5-0d4c83fa9e4b
     type: regular
     task:
-      id: d8a05336-d219-5395-bb09-fe89cb86b831
+      id: 99b83f96-a3fc-5b1c-82d5-0d4c83fa9e4b
       version: -1
       name: Check job guard
       description: Stops a run started by a Guardian Job that was auto-disabled.
@@ -121,10 +121,10 @@ tasks:
       }
   '4':
     id: '4'
-    taskid: 75157167-2b69-5ae7-b324-b04d82af856a
+    taskid: ba441b0d-d451-5c7a-bbb1-6f985475bb1f
     type: condition
     task:
-      id: 75157167-2b69-5ae7-b324-b04d82af856a
+      id: ba441b0d-d451-5c7a-bbb1-6f985475bb1f
       version: -1
       name: Job disabled?
       description: Ends the playbook at the Halted task when the Job guard says stop.
@@ -158,10 +158,10 @@ tasks:
       }
   '5':
     id: '5'
-    taskid: 3acc66d6-f2a8-5d79-b15b-3a9e8a62aacd
+    taskid: e2e5a30b-a29b-5c6a-80d2-5f3e37899a99
     type: regular
     task:
-      id: 3acc66d6-f2a8-5d79-b15b-3a9e8a62aacd
+      id: e2e5a30b-a29b-5c6a-80d2-5f3e37899a99
       version: -1
       name: Route incident
       description: Decides the incident's family and domain (GuardianIncidentRoute) from its type, category, source, name
@@ -185,10 +185,10 @@ tasks:
       }
   '6':
     id: '6'
-    taskid: b638ab31-00ac-52be-9765-f77fe6697baf
+    taskid: da43b0df-ab92-5a91-8854-9157ea1a4263
     type: condition
     task:
-      id: b638ab31-00ac-52be-9765-f77fe6697baf
+      id: da43b0df-ab92-5a91-8854-9157ea1a4263
       version: -1
       name: Needs a model session?
       description: Guardian's own run and eval incidents, simulations and jobs get a short note and no model session. Every
@@ -223,10 +223,10 @@ tasks:
       }
   '7':
     id: '7'
-    taskid: a9539f9d-2f2d-5ccc-ad2f-21cafe503f2d
+    taskid: d445722f-ce89-517b-84fe-5fcc821d49e3
     type: regular
     task:
-      id: a9539f9d-2f2d-5ccc-ad2f-21cafe503f2d
+      id: d445722f-ce89-517b-84fe-5fcc821d49e3
       version: -1
       name: Note - no model session needed
       description: Writes one note saying why no model session ran.
@@ -253,10 +253,10 @@ tasks:
       }
   '43':
     id: '43'
-    taskid: 883849cd-7eee-400b-bcf1-289f7e2a46ed
+    taskid: 19623a86-a0a6-5908-b3e9-994edc443703
     type: condition
     task:
-      id: 883849cd-7eee-400b-bcf1-289f7e2a46ed
+      id: 19623a86-a0a6-5908-b3e9-994edc443703
       version: -1
       name: Duplicate check on?
       description: Runs the duplicate check only when the playbook input check_duplicates is "true" (the default). Any other
@@ -291,10 +291,10 @@ tasks:
       }
   '44':
     id: '44'
-    taskid: 4f1d33fe-4628-418a-a768-592182ec209d
+    taskid: 7561081d-ef32-5c75-ae65-d9d4be62ca33
     type: regular
     task:
-      id: 4f1d33fe-4628-418a-a768-592182ec209d
+      id: 7561081d-ef32-5c75-ae65-d9d4be62ca33
       version: -1
       name: Check for duplicates
       description: 'Asks, without a model, whether this incident repeats a lower-numbered open incident with the same type,
@@ -326,10 +326,10 @@ tasks:
       }
   '45':
     id: '45'
-    taskid: 12ea486a-b7a9-43e1-9c99-ebbd8c1cfab6
+    taskid: efb676ec-1bae-5f8f-b9bf-7bc36ea3fefe
     type: condition
     task:
-      id: 12ea486a-b7a9-43e1-9c99-ebbd8c1cfab6
+      id: efb676ec-1bae-5f8f-b9bf-7bc36ea3fefe
       version: -1
       name: Duplicate of an open incident?
       description: Ends the model path with a note when Guardian.Duplicate.is_duplicate is "true". Anything else, including
@@ -364,10 +364,10 @@ tasks:
       }
   '46':
     id: '46'
-    taskid: 67fc3f35-49c8-440e-baf9-d74851703f63
+    taskid: 1ab21434-7c89-5b11-95e0-5e8672bf09b2
     type: regular
     task:
-      id: 67fc3f35-49c8-440e-baf9-d74851703f63
+      id: 1ab21434-7c89-5b11-95e0-5e8672bf09b2
       version: -1
       name: Note - duplicate of an open incident
       description: Writes one short note saying that no model session ran because this incident repeats an open one, which
@@ -397,10 +397,10 @@ tasks:
       }
   '8':
     id: '8'
-    taskid: 9507c06f-f999-5df8-9e6b-442fc18fce84
+    taskid: 0f73e854-61a1-57b9-91e3-e8a241480318
     type: regular
     task:
-      id: 9507c06f-f999-5df8-9e6b-442fc18fce84
+      id: 0f73e854-61a1-57b9-91e3-e8a241480318
       version: -1
       name: Resolve model profile
       description: Resolves the model's size and limits for this run, for the model chosen above (Guardian.ModelChoiceCurrent.model;
@@ -427,10 +427,10 @@ tasks:
       }
   '9':
     id: '9'
-    taskid: 80da016d-48f2-54c5-be20-70eea33535ee
+    taskid: 8612714c-debd-5b14-b123-9a4cf46a65da
     type: regular
     task:
-      id: 80da016d-48f2-54c5-be20-70eea33535ee
+      id: 8612714c-debd-5b14-b123-9a4cf46a65da
       version: -1
       name: Gather evidence
       description: 'Pre-fetches what XSOAR already knows about the incident into one bounded evidence packet (GuardianIncidentEvidence):
@@ -455,10 +455,10 @@ tasks:
       }
   '10':
     id: '10'
-    taskid: 30002feb-9805-5413-99f6-4c57e73b8379
+    taskid: 97790f29-29b7-5bbf-a599-c81571ce6c99
     type: regular
     task:
-      id: 30002feb-9805-5413-99f6-4c57e73b8379
+      id: 97790f29-29b7-5bbf-a599-c81571ce6c99
       version: -1
       name: Build system prompt
       description: Builds the system prompt once for the run.
@@ -482,10 +482,10 @@ tasks:
       }
   '11':
     id: '11'
-    taskid: d94c4252-dfdc-5849-b8f5-138ec055a1a8
+    taskid: c0987470-e73c-5723-9cce-5fe260d607af
     type: regular
     task:
-      id: d94c4252-dfdc-5849-b8f5-138ec055a1a8
+      id: c0987470-e73c-5723-9cce-5fe260d607af
       version: -1
       name: Build tool list
       description: Builds the tool list (allowlisted, installed commands) once for the run.
@@ -509,10 +509,10 @@ tasks:
       }
   '12':
     id: '12'
-    taskid: 5ea4a559-1240-550c-bdea-ce49768a761a
+    taskid: ad152848-bd3a-5f03-a01d-5f577bfd595a
     type: regular
     task:
-      id: 5ea4a559-1240-550c-bdea-ce49768a761a
+      id: ad152848-bd3a-5f03-a01d-5f577bfd595a
       version: -1
       name: Load the triage skill
       description: Loads the xsoar_triage skill, which states the triage block and its allowed values.
@@ -540,10 +540,10 @@ tasks:
       }
   '13':
     id: '13'
-    taskid: f4a7a0a8-0c67-5c8d-9166-4ad76367c050
+    taskid: 5de62b51-8f79-5aca-a776-2d5e3db290ed
     type: regular
     task:
-      id: f4a7a0a8-0c67-5c8d-9166-4ad76367c050
+      id: 5de62b51-8f79-5aca-a776-2d5e3db290ed
       version: -1
       name: Clear earlier session and triage state
       description: Deletes Guardian.Loop and Guardian.Triage from an earlier run, so this run's session and result start clean.
@@ -571,10 +571,10 @@ tasks:
       }
   '14':
     id: '14'
-    taskid: 0ba53874-bc96-51a3-818d-674c97f478e8
+    taskid: 1ec15633-18eb-5dd4-8cfa-c4fd506c6128
     type: playbook
     task:
-      id: 0ba53874-bc96-51a3-818d-674c97f478e8
+      id: 1ec15633-18eb-5dd4-8cfa-c4fd506c6128
       version: -1
       name: Run the triage session
       description: 'A short model session in triage mode: the model reads the pinned packet, makes at most a few lookups and
@@ -613,10 +613,10 @@ tasks:
       }
   '15':
     id: '15'
-    taskid: 3b42c5f2-008c-58b8-ad50-07a167e9171b
+    taskid: 64f84506-fb89-548c-b796-ac7ba5d1ea6d
     type: regular
     task:
-      id: 3b42c5f2-008c-58b8-ad50-07a167e9171b
+      id: 64f84506-fb89-548c-b796-ac7ba5d1ea6d
       version: -1
       name: Validate the triage answer
       description: 'Validates the triage block against guardian_triage_types (GuardianTriageResult), repairs it with one model
@@ -641,10 +641,10 @@ tasks:
       }
   '16':
     id: '16'
-    taskid: a4f1ce88-3a62-5a74-a81f-f057659900e2
+    taskid: 00c77e6f-f28b-539e-b8c8-7128e78ac746
     type: regular
     task:
-      id: a4f1ce88-3a62-5a74-a81f-f057659900e2
+      id: 00c77e6f-f28b-539e-b8c8-7128e78ac746
       version: -1
       name: Clear the kill switch result
       description: Deletes the first kill switch result before the second check, so a second check that cannot run leaves
@@ -675,10 +675,10 @@ tasks:
       }
   '17':
     id: '17'
-    taskid: bb09091a-5664-5b4a-950a-ede29e8fa907
+    taskid: f7c97ca5-b04d-589d-92d2-02175dc370cb
     type: regular
     task:
-      id: bb09091a-5664-5b4a-950a-ede29e8fa907
+      id: f7c97ca5-b04d-589d-92d2-02175dc370cb
       version: -1
       name: Check kill switch before applying
       description: 'Reads the kill switch again: it may have been thrown during the session.'
@@ -701,10 +701,10 @@ tasks:
       }
   '18':
     id: '18'
-    taskid: ad7f9457-1963-513e-babf-3b9328024e5c
+    taskid: 0ab55d24-14d8-5609-b213-2f266012a787
     type: condition
     task:
-      id: ad7f9457-1963-513e-babf-3b9328024e5c
+      id: 0ab55d24-14d8-5609-b213-2f266012a787
       version: -1
       name: Kill switch on now?
       description: Ends the playbook before anything is written when the kill switch was thrown.
@@ -738,10 +738,10 @@ tasks:
       }
   '19':
     id: '19'
-    taskid: 9d7b0dd9-1b92-52e6-9871-35d16414814c
+    taskid: 2a1614e3-c425-5e5d-a5c1-bc7f410ded5b
     type: regular
     task:
-      id: 9d7b0dd9-1b92-52e6-9871-35d16414814c
+      id: 2a1614e3-c425-5e5d-a5c1-bc7f410ded5b
       version: -1
       name: Apply the triage result
       description: 'Writes the incident''s severity and phase through setIncident, behind guards (GuardianTriageApply): it
@@ -770,10 +770,10 @@ tasks:
       }
   '20':
     id: '20'
-    taskid: 3aa56876-ff4e-563d-817d-843aa40f6378
+    taskid: f1b3115a-c553-5386-b8e3-e031b34d5504
     type: condition
     task:
-      id: 3aa56876-ff4e-563d-817d-843aa40f6378
+      id: f1b3115a-c553-5386-b8e3-e031b34d5504
       version: -1
       name: Which type?
       description: 'Branches on Guardian.Triage.branch, which the validator sets from the model''s answer and the incident''s
@@ -887,10 +887,10 @@ tasks:
       }
   '21':
     id: '21'
-    taskid: d078e4e0-417f-5119-8899-714fe99317f3
+    taskid: 43db81e8-f836-5cfc-8c14-dc9c1fdb570c
     type: playbook
     task:
-      id: d078e4e0-417f-5119-8899-714fe99317f3
+      id: 43db81e8-f836-5cfc-8c14-dc9c1fdb570c
       version: -1
       name: GuardianTriagePhishing (no scheduling)
       description: 'Runs the GuardianTriagePhishing playbook (deterministic enrichment, then a full investigation) for a reported
@@ -917,10 +917,10 @@ tasks:
       }
   '22':
     id: '22'
-    taskid: 3d1d1e87-3940-5ab5-8b8e-b1b1df0ef2da
+    taskid: efce771b-5e10-5b84-9ce8-03c5cbf54294
     type: playbook
     task:
-      id: 3d1d1e87-3940-5ab5-8b8e-b1b1df0ef2da
+      id: efce771b-5e10-5b84-9ce8-03c5cbf54294
       version: -1
       name: GuardianTriageIdentityThreat (no scheduling)
       description: Runs the GuardianTriageIdentityThreat playbook (deterministic enrichment, then a full investigation) for
@@ -947,10 +947,10 @@ tasks:
       }
   '23':
     id: '23'
-    taskid: 51d74f65-9cf5-5b49-92fb-9dc1a04dba5a
+    taskid: 9c799723-edcd-5975-8ef2-8c48d7bbe7f3
     type: playbook
     task:
-      id: 51d74f65-9cf5-5b49-92fb-9dc1a04dba5a
+      id: 9c799723-edcd-5975-8ef2-8c48d7bbe7f3
       version: -1
       name: GuardianTriageEndpointThreat (no scheduling)
       description: Runs the GuardianTriageEndpointThreat playbook (deterministic enrichment, then a full investigation) for
@@ -977,10 +977,10 @@ tasks:
       }
   '24':
     id: '24'
-    taskid: 96f030b5-8254-5b9c-86eb-72d85e2ca0b7
+    taskid: 091db94a-935f-578b-b5ed-abeb598afc1d
     type: playbook
     task:
-      id: 96f030b5-8254-5b9c-86eb-72d85e2ca0b7
+      id: 091db94a-935f-578b-b5ed-abeb598afc1d
       version: -1
       name: GuardianTriageNetworkThreat (no scheduling)
       description: 'Runs the GuardianTriageNetworkThreat playbook (deterministic enrichment, then a full investigation) for
@@ -1007,10 +1007,10 @@ tasks:
       }
   '25':
     id: '25'
-    taskid: 197eaacb-d7b2-5c34-9ee0-4cd833e9db5f
+    taskid: 38436020-f3b6-5924-9757-7bbc25374e82
     type: playbook
     task:
-      id: 197eaacb-d7b2-5c34-9ee0-4cd833e9db5f
+      id: 38436020-f3b6-5924-9757-7bbc25374e82
       version: -1
       name: GuardianTriageDataExposure (no scheduling)
       description: Runs the GuardianTriageDataExposure playbook (deterministic enrichment, then a full investigation) for
@@ -1037,10 +1037,10 @@ tasks:
       }
   '26':
     id: '26'
-    taskid: 94309525-4d78-5c4e-a497-149d94f9432e
+    taskid: 2890867e-ac13-5eb3-be64-4cfe1d1a2a33
     type: playbook
     task:
-      id: 94309525-4d78-5c4e-a497-149d94f9432e
+      id: 2890867e-ac13-5eb3-be64-4cfe1d1a2a33
       version: -1
       name: GuardianTriageVulnerability (no scheduling)
       description: Runs the GuardianTriageVulnerability playbook (deterministic enrichment, then a full investigation) for
@@ -1067,10 +1067,10 @@ tasks:
       }
   '27':
     id: '27'
-    taskid: 27f3b922-8e54-53cb-bf9d-7bd848aaa3be
+    taskid: 1f022a88-13b2-53b5-836f-a6f15028a4ad
     type: playbook
     task:
-      id: 27f3b922-8e54-53cb-bf9d-7bd848aaa3be
+      id: 1f022a88-13b2-53b5-836f-a6f15028a4ad
       version: -1
       name: GuardianTriageOther (no scheduling)
       description: 'Runs GuardianTriageOther for an incident triage could not place in a type: no type-specific lookups, but
@@ -1097,10 +1097,10 @@ tasks:
       }
   '31':
     id: '31'
-    taskid: 6e1f4eb4-1c8a-5472-962e-86eddbe30656
+    taskid: 5fc4bfce-24d7-5f93-9818-f4e75d67679b
     type: title
     task:
-      id: 6e1f4eb4-1c8a-5472-962e-86eddbe30656
+      id: 5fc4bfce-24d7-5f93-9818-f4e75d67679b
       version: -1
       name: Done
       description: ''
@@ -1117,10 +1117,10 @@ tasks:
       }
   '32':
     id: '32'
-    taskid: 39d6464b-a754-532a-8590-d14c71335e39
+    taskid: dd5d225e-3c8f-5438-858f-213bc43d4e9c
     type: title
     task:
-      id: 39d6464b-a754-532a-8590-d14c71335e39
+      id: dd5d225e-3c8f-5438-858f-213bc43d4e9c
       version: -1
       name: Halted - kill switch is on or could not be checked
       description: 'The Guardian kill switch is on, or the check could not be completed, so no model session was started.
@@ -1140,10 +1140,10 @@ tasks:
       }
   '33':
     id: '33'
-    taskid: cfe9cb3b-7717-5fd7-992e-73c62edb4d97
+    taskid: 118f95ba-22ee-5ca7-836c-26f915e7ba93
     type: title
     task:
-      id: cfe9cb3b-7717-5fd7-992e-73c62edb4d97
+      id: 118f95ba-22ee-5ca7-836c-26f915e7ba93
       version: -1
       name: Halted - Job is auto-disabled or could not be checked
       description: 'GuardianJobGuard auto-disabled the Job that started this run after repeated failures, or the check could
@@ -1162,10 +1162,10 @@ tasks:
       }
   '34':
     id: '34'
-    taskid: a900bbda-b46e-5d90-8169-3dc77017b419
+    taskid: 7257c6c3-7f44-5259-a55b-e6b52f5f7350
     type: title
     task:
-      id: a900bbda-b46e-5d90-8169-3dc77017b419
+      id: 7257c6c3-7f44-5259-a55b-e6b52f5f7350
       version: -1
       name: Halted - kill switch was thrown during triage or could not be checked
       description: The kill switch was thrown while the triage session ran, or the check before applying could not be completed.
@@ -1183,10 +1183,10 @@ tasks:
       }
   '35':
     id: '35'
-    taskid: e9c44c12-5918-55db-9dd3-c2ddf8234d92
+    taskid: 50b90119-2cf0-50a0-a1e1-db3a71166e38
     type: regular
     task:
-      id: e9c44c12-5918-55db-9dd3-c2ddf8234d92
+      id: 50b90119-2cf0-50a0-a1e1-db3a71166e38
       version: -1
       name: Write the triage summary
       description: 'Writes the triage summary (GuardianIncidentSummary stage=triage): a short "Guardian triage" War Room note
@@ -1218,10 +1218,10 @@ tasks:
       }
   '36':
     id: '36'
-    taskid: 019058f2-fabc-5925-9d2f-39a47470cf18
+    taskid: a40cc441-f0a5-54d0-a02d-02acd8b25e04
     type: regular
     task:
-      id: 019058f2-fabc-5925-9d2f-39a47470cf18
+      id: a40cc441-f0a5-54d0-a02d-02acd8b25e04
       version: -1
       name: Write the investigation conclusion
       description: 'Writes the investigation conclusion (GuardianIncidentSummary stage=investigation): a short "Guardian investigation"
@@ -1252,10 +1252,10 @@ tasks:
       }
   '47':
     id: '47'
-    taskid: 99d410b1-c3b9-494e-b941-3cc1dde2ca0b
+    taskid: 6b54e278-3f45-5ed8-8d21-db83fed21d8b
     type: regular
     task:
-      id: 99d410b1-c3b9-494e-b941-3cc1dde2ca0b
+      id: 6b54e278-3f45-5ed8-8d21-db83fed21d8b
       version: -1
       name: Build the Guardian report
       description: Asks the model of the investigation for the structured report the Guardian tab draws (headline, entities
@@ -1283,10 +1283,10 @@ tasks:
       }
   '37':
     id: '37'
-    taskid: 2d77cafe-6895-5228-80fd-342675a450d4
+    taskid: 3741e24d-e16d-55e9-a188-a88f8418767a
     type: regular
     task:
-      id: 2d77cafe-6895-5228-80fd-342675a450d4
+      id: 3741e24d-e16d-55e9-a188-a88f8418767a
       version: -1
       name: Choose the triage model
       description: 'Chooses the model of the triage session from the control-plane List guardian_model_routing (routing.triage)
@@ -1314,10 +1314,10 @@ tasks:
       }
   '38':
     id: '38'
-    taskid: f5fc1691-1b66-5099-8554-ca078f67243d
+    taskid: 94d11e43-8bf1-5d1b-acdc-e890815f6631
     type: regular
     task:
-      id: f5fc1691-1b66-5099-8554-ca078f67243d
+      id: 94d11e43-8bf1-5d1b-acdc-e890815f6631
       version: -1
       name: Choose the investigation model
       description: 'Chooses the model and turn limit of the investigation from the triage result and guardian_model_routing:
@@ -1349,10 +1349,10 @@ tasks:
       }
   '39':
     id: '39'
-    taskid: cb31278c-29f2-50f5-89c5-660a0a141b62
+    taskid: 18d98060-8070-5771-8eea-4d3ed16043ae
     type: regular
     task:
-      id: cb31278c-29f2-50f5-89c5-660a0a141b62
+      id: 18d98060-8070-5771-8eea-4d3ed16043ae
       version: -1
       name: Resolve the investigation model profile
       description: Works out the model numbers for the investigation (size, input budget, tool-list budget, turn limit) again,
@@ -1381,10 +1381,10 @@ tasks:
       }
   '40':
     id: '40'
-    taskid: 1ceea14a-1c14-550f-bcb2-30996836b412
+    taskid: 942c9c57-37e1-5757-a6fd-476896741c1d
     type: regular
     task:
-      id: 1ceea14a-1c14-550f-bcb2-30996836b412
+      id: 942c9c57-37e1-5757-a6fd-476896741c1d
       version: -1
       name: Build the investigation system prompt
       description: Assembles the agent's system prompt again (persona, action policy, approval mode, skills index) and leaves
@@ -1411,10 +1411,10 @@ tasks:
       }
   '41':
     id: '41'
-    taskid: 4f1d49c5-c625-55c6-a170-55cd74681445
+    taskid: cfe0a5cc-0169-5667-ba27-5bd78df3fa49
     type: regular
     task:
-      id: 4f1d49c5-c625-55c6-a170-55cd74681445
+      id: cfe0a5cc-0169-5667-ba27-5bd78df3fa49
       version: -1
       name: Build the investigation tool list
       description: Builds the list of tools offered to the model again, trimmed to the tool-list budget of the investigation
@@ -1442,10 +1442,10 @@ tasks:
       }
   '42':
     id: '42'
-    taskid: 2727aa3d-123a-522c-af4f-5d90d4fb29b4
+    taskid: 07c953e3-2d51-585a-ad22-05fccc144d28
     type: regular
     task:
-      id: 2727aa3d-123a-522c-af4f-5d90d4fb29b4
+      id: 07c953e3-2d51-585a-ad22-05fccc144d28
       version: -1
       name: Gather evidence for the investigation model
       description: Gathers the evidence packet again, with the same arguments as the first gather, and replaces Guardian.Evidence.

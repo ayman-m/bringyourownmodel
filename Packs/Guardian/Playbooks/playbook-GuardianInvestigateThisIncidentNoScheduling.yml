@@ -10,10 +10,10 @@ starttaskid: '0'
 tasks:
   '0':
     id: '0'
-    taskid: bda62950-9c6d-40e6-9a9a-22d807861067
+    taskid: d252c0e0-c4ff-598f-ba8a-e602f4f01c8b
     type: start
     task:
-      id: bda62950-9c6d-40e6-9a9a-22d807861067
+      id: d252c0e0-c4ff-598f-ba8a-e602f4f01c8b
       version: -1
       name: ''
       iscommand: false
@@ -32,10 +32,10 @@ tasks:
       }
   '20':
     id: '20'
-    taskid: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+    taskid: e93f23e5-3386-5559-b4f0-227912eb8112
     type: regular
     task:
-      id: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+      id: e93f23e5-3386-5559-b4f0-227912eb8112
       version: -1
       name: Reset the stored session state
       description: Empties the List copy of the session state of this incident (guardian_loopstate_<incident id>), so that
@@ -62,10 +62,10 @@ tasks:
     continueonerrortype: continue
   '1':
     id: '1'
-    taskid: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+    taskid: 5f69ecc8-8cb4-5644-a61f-deabfa1892a3
     type: playbook
     task:
-      id: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+      id: 5f69ecc8-8cb4-5644-a61f-deabfa1892a3
       version: -1
       name: Run the session in a loop
       description: Repeats 'Guardian Session Turn (no scheduling)' until the session has ended. The exit condition reads the
@@ -145,10 +145,10 @@ tasks:
       }
   '21':
     id: '21'
-    taskid: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+    taskid: c805620d-5f4a-5a62-b244-9f87359cb131
     type: regular
     task:
-      id: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+      id: c805620d-5f4a-5a62-b244-9f87359cb131
       version: -1
       name: Publish the final session state
       description: Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server
@@ -176,10 +176,10 @@ tasks:
     continueonerrortype: continue
   '2':
     id: '2'
-    taskid: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+    taskid: 5ffc4b62-e1e9-5c35-94df-710976111c04
     type: title
     task:
-      id: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+      id: 5ffc4b62-e1e9-5c35-94df-710976111c04
       version: -1
       name: Done
       type: title
@@ -195,10 +195,10 @@ tasks:
       }
   '3':
     id: '3'
-    taskid: 0b7d8f2e-5f0c-4c52-9d6a-3f2a8d0e7a11
+    taskid: 7453a629-1b22-5a07-b1a4-6f5b55cbdf4e
     type: regular
     task:
-      id: 0b7d8f2e-5f0c-4c52-9d6a-3f2a8d0e7a11
+      id: 7453a629-1b22-5a07-b1a4-6f5b55cbdf4e
       version: -1
       name: Clear the previous session state
       description: Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without this

@@ -4,15 +4,15 @@ name: GuardianTriageOther (no scheduling)
 description: |-
   (No scheduling variant.) Triage branch for an incident that fits no type, or whose triage answer could not be used or did not fit the incident's domain. There is no type-specific enrichment, but the incident still gets a full investigation, with the same judging rules as the typed branches: it loads the skill the incident route chose, runs one model session over the evidence packet and ends with the verdict block. The incident's phase was already set to "Guardian triage: needs analyst" by the triage apply step. Everything the model session reads is read-only; it proposes actions and takes none.
 
-  This copy is identical to GuardianTriageOther except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
+  This copy has the same tasks as GuardianTriageOther except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
 starttaskid: '0'
 tasks:
   '0':
     id: '0'
-    taskid: 16702aae-1633-5e06-aa86-8a3d0534ccfa
+    taskid: bb43ae79-3342-52ff-9779-2e71e47c8ce8
     type: start
     task:
-      id: 16702aae-1633-5e06-aa86-8a3d0534ccfa
+      id: bb43ae79-3342-52ff-9779-2e71e47c8ce8
       version: -1
       name: ''
       description: ''
@@ -32,10 +32,10 @@ tasks:
       }
   '2':
     id: '2'
-    taskid: ff9dc5a1-f4b2-5a07-9b6e-05992828bc8c
+    taskid: 2f592c4e-aa0b-54c2-afc9-842b0d075bf3
     type: title
     task:
-      id: ff9dc5a1-f4b2-5a07-9b6e-05992828bc8c
+      id: 2f592c4e-aa0b-54c2-afc9-842b0d075bf3
       version: -1
       name: Done
       description: ''
@@ -52,10 +52,10 @@ tasks:
       }
   '3':
     id: '3'
-    taskid: 5e7c2245-b974-54df-87eb-7d0ffa50a59b
+    taskid: 7e1c55e9-ceab-5035-b7cd-3b0c86df19e2
     type: regular
     task:
-      id: 5e7c2245-b974-54df-87eb-7d0ffa50a59b
+      id: 7e1c55e9-ceab-5035-b7cd-3b0c86df19e2
       version: -1
       name: Clear the triage session state
       description: Deletes Guardian.Loop, the finished triage session, so the investigation session starts its own loop. The
@@ -84,10 +84,10 @@ tasks:
       }
   '4':
     id: '4'
-    taskid: 8c13369e-8f14-589b-a5fe-15f453cb5211
+    taskid: e724404d-fc8c-5c26-b7ac-dcff00b21500
     type: regular
     task:
-      id: 8c13369e-8f14-589b-a5fe-15f453cb5211
+      id: e724404d-fc8c-5c26-b7ac-dcff00b21500
       version: -1
       name: Load the skill
       description: Loads the skill the incident route chose (Guardian.Route.skill) so the model session can carry it in its
@@ -117,10 +117,10 @@ tasks:
       }
   '5':
     id: '5'
-    taskid: 7419937d-bc34-535b-ad4b-bddd23336495
+    taskid: 7cdc0bce-6f80-5ecf-87ea-76405479d5ee
     type: playbook
     task:
-      id: 7419937d-bc34-535b-ad4b-bddd23336495
+      id: 7cdc0bce-6f80-5ecf-87ea-76405479d5ee
       version: -1
       name: Run the investigation session
       description: 'A full investigation of this incident, with the same judging rules, calibration and memory rule as the
@@ -161,10 +161,10 @@ tasks:
       }
   '6':
     id: '6'
-    taskid: 49b9c07f-6f5e-5897-b253-faa94c9ef511
+    taskid: 4e0d3b1c-b8bf-5ed7-a663-5459c186b745
     type: regular
     task:
-      id: 49b9c07f-6f5e-5897-b253-faa94c9ef511
+      id: 4e0d3b1c-b8bf-5ed7-a663-5459c186b745
       version: -1
       name: Remember the outcome
       description: Stores one memory row for the finished run (key run:<incident id>) with the family, the alert, the verdict

@@ -195,6 +195,23 @@ def expected_counts(pack: str, edition: str | None = None) -> dict[str, int]:
     return counts
 
 
+def shared_task_id_problems(zf: zipfile.ZipFile) -> list[str]:
+    """One message per task id that two playbooks of the package use, for ``taskid`` and for the inner ``task.id``. The server keeps one
+    task definition per id across all playbooks, so two playbooks that share an id are given each other's task."""
+    owners: dict[tuple[str, str], list[str]] = {}
+    for n in zf.namelist():
+        if not (n.startswith("Playbooks/") and n.endswith(".yml")):
+            continue
+        body = yaml.safe_load(zf.read(n)) or {}
+        label = str(body.get("name") or body.get("id") or n)
+        for task in (body.get("tasks") or {}).values():
+            for field, ident in (("taskid", task.get("taskid")), ("task.id", (task.get("task") or {}).get("id"))):
+                if ident and label not in owners.setdefault((field, str(ident)), []):
+                    owners[(field, str(ident))].append(label)
+    return [f"playbooks '{labels[0]}' and '{labels[1]}' share the {field} {ident}" + (f" (and {len(labels) - 2} more)" if len(labels) > 2 else "")
+            for (field, ident), labels in sorted(owners.items()) if len(labels) > 1]
+
+
 def verify_zip(pack: str, marketplace: str, zip_path: Path, patterns: list[re.Pattern], edition: str | None = None) -> dict[str, int]:
     zf = zipfile.ZipFile(zip_path)
     names = zf.namelist()
@@ -239,7 +256,9 @@ def verify_zip(pack: str, marketplace: str, zip_path: Path, patterns: list[re.Pa
             tags = body.get("marketplaces") if isinstance(body, dict) else None
             if tags is not None and marketplace not in tags:
                 problems.append(f"{n}: marketplaces {tags} does not include {marketplace}")
-    # 5. forbidden text
+    # 5. no two playbooks share a task id
+    problems += shared_task_id_problems(zf)
+    # 6. forbidden text
     for n in names:
         if Path(n).suffix in TEXT_SUFFIXES:
             problems += scan_text(n, zf.read(n).decode("utf-8", errors="replace"), patterns)
