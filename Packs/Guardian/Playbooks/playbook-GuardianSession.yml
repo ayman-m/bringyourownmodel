@@ -1,0 +1,469 @@
+id: Guardian Session
+version: -1
+name: Guardian Session
+description: 'A Guardian model session as a sub-playbook. It takes the arguments of GuardianReasoningTick and replaces a GuardianReasoningTick
+  task: it begins the session (which chooses the driver: the driver input, else session_driver in guardian_settings, else
+  loop), then either repeats ''Guardian Session Turn'' with a short pause until the session has ended, at most 500 passes,
+  and publishes the final state into Guardian.Loop (loop driver), or runs the reasoning script, which schedules its own turns
+  (scheduled driver). A session that could not begin does not run. It does not clear the old Guardian.Loop; the calling playbook
+  does that before it, and checks Guardian.Loop.status after it.'
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: 59772ddb-8f7b-5ab0-b339-33b10e86d32e
+    type: start
+    task:
+      id: 59772ddb-8f7b-5ab0-b339-33b10e86d32e
+      version: -1
+      name: ''
+      iscommand: false
+      brand: ''
+      description: ''
+    nexttasks:
+      '#none#':
+      - '24'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+  '24':
+    id: '24'
+    taskid: 73515333-bd5d-58d8-9ad4-5c27997edde1
+    type: regular
+    task:
+      id: 73515333-bd5d-58d8-9ad4-5c27997edde1
+      version: -1
+      name: Clear the earlier session marker
+      description: Deletes Guardian.Session and Guardian.Wait, the answers of an earlier session. Without this a session that
+        cannot begin could be taken for the one before it.
+      script: DeleteContext
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      key:
+        simple: Guardian.Session,Guardian.Wait
+      subplaybook:
+        simple: 'no'
+    nexttasks:
+      '#none#':
+      - '20'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '20':
+    id: '20'
+    taskid: 9d2e4f46-e1b6-5816-81a9-98e9ce0e19ac
+    type: regular
+    task:
+      id: 9d2e4f46-e1b6-5816-81a9-98e9ce0e19ac
+      version: -1
+      name: Begin the session
+      description: 'Chooses the driver (the driver input, else session_driver in guardian_settings, else loop) and writes
+        it as Guardian.Session. For the loop driver it also takes the session over: a new owner token and an empty state,
+        or the stored state when resume is true. It never fails the task: Guardian.Session.ok says whether the session could
+        start.'
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: begin
+      driver:
+        simple: ${inputs.driver}
+      resume:
+        simple: ${inputs.resume}
+    nexttasks:
+      '#none#':
+      - '22'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 400
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '22':
+    id: '22'
+    taskid: c04824ae-45ae-5c79-845e-399b9aec3590
+    type: condition
+    task:
+      id: c04824ae-45ae-5c79-845e-399b9aec3590
+      version: -1
+      name: Could the session start?
+      description: Continues only when the begin task says that the session started; otherwise the session does not run.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      started:
+      - '26'
+      '#default#':
+      - '25'
+    separatecontext: false
+    conditions:
+    - label: started
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Session.ok
+            iscontext: true
+          right:
+            value:
+              simple: 'true'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+  '26':
+    id: '26'
+    taskid: e8d63fdf-3ce2-5775-a689-b501c61df729
+    type: condition
+    task:
+      id: e8d63fdf-3ce2-5775-a689-b501c61df729
+      version: -1
+      name: Which driver?
+      description: The loop driver repeats the pass playbook; the scheduled driver runs the reasoning script, which schedules
+        its own turns. Anything else does not run the session.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      loop:
+      - '1'
+      scheduled:
+      - '23'
+      '#default#':
+      - '25'
+    separatecontext: false
+    conditions:
+    - label: loop
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Session.driver
+            iscontext: true
+          right:
+            value:
+              simple: loop
+          ignorecase: true
+    - label: scheduled
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Session.driver
+            iscontext: true
+          right:
+            value:
+              simple: scheduled
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+  '1':
+    id: '1'
+    taskid: 28817138-22a2-56bc-a8e2-bd2fa41a22f8
+    type: playbook
+    task:
+      id: 28817138-22a2-56bc-a8e2-bd2fa41a22f8
+      version: -1
+      name: Run the session in a loop
+      description: 'Repeats ''Guardian Session Turn'' until the session has ended. The exit condition reads the incident''s
+        own context. The loop must never reach its maximum (that ends the playbook as failed): the turn script ends the session
+        before it does.'
+      playbookName: Guardian Session Turn
+      type: playbook
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '21'
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${inputs.skill}
+      scope_to_incident:
+        simple: ${inputs.scope_to_incident}
+      use_prebuilt:
+        simple: ${inputs.use_prebuilt}
+      assessment_mode:
+        simple: ${inputs.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: ${inputs.continue_run_totals}
+      loop_max:
+        simple: '500'
+    separatecontext: false
+    continueonerror: false
+    loop:
+      iscommand: false
+      exitCondition: ''
+      wait: 3
+      max: 500
+      builtincondition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: stopped
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: error
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.step.continue
+            iscontext: true
+          right:
+            value:
+              simple: 'false'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 925
+        }
+      }
+  '23':
+    id: '23'
+    taskid: 20575b44-378e-5774-9941-e522070728bb
+    type: regular
+    task:
+      id: 20575b44-378e-5774-9941-e522070728bb
+      version: -1
+      name: Run the session with scheduled commands
+      description: 'The scheduled driver: the reasoning script runs the whole session, scheduling its own next turn through
+        the server until the model concludes, a kill switch is thrown or the turn limit is reached.'
+      script: GuardianReasoningTick
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${inputs.skill}
+      scope_to_incident:
+        simple: ${inputs.scope_to_incident}
+      use_prebuilt:
+        simple: ${inputs.use_prebuilt}
+      assessment_mode:
+        simple: ${inputs.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: ${inputs.continue_run_totals}
+    nexttasks:
+      '#none#':
+      - '21'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 925
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '21':
+    id: '21'
+    taskid: 8a542e4a-a3fb-5f0e-b456-19425adc5d90
+    type: regular
+    task:
+      id: 8a542e4a-a3fb-5f0e-b456-19425adc5d90
+      version: -1
+      name: Publish the final session state
+      description: Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server
+        (up to three attempts, 5 s apart), so that layouts and later tasks see the finished session even if the last turn's
+        context write was lost. A session that did not end done gets one line in the War Room that says why.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: publish
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1100
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '25':
+    id: '25'
+    taskid: bb521183-a765-547c-ac57-c38770b9e19f
+    type: title
+    task:
+      id: bb521183-a765-547c-ac57-c38770b9e19f
+      version: -1
+      name: Ended - the Guardian session could not start
+      description: The begin task could not start the session (see Guardian.Session.reason and the line it posted), so no
+        model turn was run.
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1250,
+          "y": 925
+        }
+      }
+    nexttasks:
+      '#none#':
+      - '2'
+  '2':
+    id: '2'
+    taskid: f1612d91-9e66-5b48-8b50-cbe0886d844e
+    type: title
+    task:
+      id: f1612d91-9e66-5b48-8b50-cbe0886d844e
+      version: -1
+      name: Done
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1275
+        }
+      }
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 1400,
+        "width": 1180,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: prompt
+  value: {}
+  required: false
+  description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
+    stored session.
+  playbookInputQuery: null
+- key: skill
+  value: {}
+  required: false
+  description: Optional skill name for the session (see guardian_skills_index).
+  playbookInputQuery: null
+- key: scope_to_incident
+  value: {}
+  required: false
+  description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
+    refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
+  playbookInputQuery: null
+- key: assessment_mode
+  value: {}
+  required: false
+  description: 'Optional: triage or verdict. Passed to the reasoning script as it is.'
+  playbookInputQuery: null
+- key: max_ticks
+  value: {}
+  required: false
+  description: 'Optional: the turn limit of the session. Empty uses the model size''s default.'
+  playbookInputQuery: null
+- key: continue_run_totals
+  value: {}
+  required: false
+  description: 'true: the session continues the incident''s run totals (ticks, cost, tool activity) instead of starting them
+    at zero. Used for an investigation session that follows a triage session on the same incident.'
+  playbookInputQuery: null
+- key: use_prebuilt
+  value: {}
+  required: false
+  description: 'true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built.
+    false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.'
+  playbookInputQuery: null
+- key: driver
+  value: {}
+  required: false
+  description: 'loop or scheduled: how the session runs. Empty uses session_driver in guardian_settings (loop when that is
+    not set).'
+  playbookInputQuery: null
+- key: resume
+  value: {}
+  required: false
+  description: true keeps the stored session and continues it; use it to recover a stopped or failed session. Empty or false
+    starts a new session.
+  playbookInputQuery: null
+outputs:
+- contextPath: Guardian.Loop
+  description: 'The state of the session: status (running, done, stopped, error), the conversation, the cost and the verdict
+    or the triage block.'
+  type: unknown
+- contextPath: Guardian.Step
+  description: 'The last pass''s result: run_id, status, turns_run, continue, reason and elapsed_seconds.'
+  type: unknown
+- contextPath: Guardian.Session
+  description: 'How the session began: ok, driver (loop or scheduled), begun_at, resume and, when ok is false, reason.'
+  type: unknown
+fromversion: 6.10.0
+marketplaces:
+- xsoar

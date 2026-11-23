@@ -241,8 +241,9 @@ outputs:
   description: 'With reason waiting: what the session waits for, approval or analyst.'
   type: String
 - contextPath: Guardian.Session.ok
-  description: 'session_action=begin: whether the session could start.'
-  type: Boolean
+  description: 'session_action=begin: whether the session could start, as the text "true" or "false" (text, so that a playbook
+    condition compares it with a string operator).'
+  type: String
 - contextPath: Guardian.Session.driver
   description: 'session_action=begin: the driver of the session, loop or scheduled.'
   type: String

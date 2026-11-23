@@ -48,7 +48,10 @@ def test_the_agent_loop_builds_the_report_after_the_model_session_and_before_don
     doc = _playbook(LOOP)
     names = _by_name(doc)
     session, report, done = names["Run Guardian model session"], names["Build the Guardian report"], names["Done"]
-    assert session[1]["nexttasks"]["#none#"] == [report[0]] and report[1]["nexttasks"]["#none#"] == [done[0]]
+    # the report is built only for a session that ended done; the status check sits between the session and the report
+    check = names["Did the session finish?"]
+    assert session[1]["nexttasks"]["#none#"] == [check[0]] and check[1]["nexttasks"]["done"] == [report[0]]
+    assert report[1]["nexttasks"]["#none#"] == [done[0]]
     task = report[1]
     assert report[0] == "12" and task["task"]["script"] == "GuardianReportBuild" and task["type"] == "regular"
     assert task["continueonerror"] is True and task["continueonerrortype"] == "continue" and task["separatecontext"] is False

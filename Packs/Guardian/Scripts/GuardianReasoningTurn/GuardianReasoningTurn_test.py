@@ -267,7 +267,7 @@ def test_a_first_turn_that_failed_has_no_stall_reason_text_of_its_own_when_the_n
 
 def test_the_session_playbook_loop_ends_on_the_minimal_error_state():
     """Read the exit conditions of the generated session playbook and check that the state a failed first turn leaves satisfies one."""
-    playbook = yaml.safe_load((HERE.parent.parent / "Playbooks" / "playbook-GuardianSessionNoScheduling.yml").read_text())
+    playbook = yaml.safe_load((HERE.parent.parent / "Playbooks" / "playbook-GuardianSession.yml").read_text())
     loop = playbook["tasks"]["1"]["loop"]
     groups = loop["builtincondition"]
     assert len(groups) == 1  # one group: its conditions are alternatives, any one ends the loop
@@ -877,7 +877,7 @@ def test_begin_for_the_loop_driver_takes_the_session_over_and_writes_the_context
     assert len(header["token"]) == 32 and header["begun_at"].endswith("Z") and "state" not in header and "inflight" not in header
     assert [k for k, _ in server.ctx_writes] == ["Guardian.Session", "Guardian.Loop"]  # the context copy is the last write
     session = session_write(server)
-    assert session == {"ok": True, "driver": "loop", "begun_at": header["begun_at"], "resume": False}
+    assert session == {"ok": "true", "driver": "loop", "begun_at": header["begun_at"], "resume": False}
     mirror = server.final_loop_write()
     assert mirror == {"status": "running", "session_token": header["token"], "driver": "loop", "run_id": "77",
                       "step": {"continue": True, "reason": "begin"}}
@@ -887,7 +887,7 @@ def test_begin_for_the_loop_driver_takes_the_session_over_and_writes_the_context
 def test_reset_is_begin(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=None, list_text=packed(ns, state_of(9)))
     run_action(ns, monkeypatch, "reset")
-    assert header_of(server)["token"] and "state" not in header_of(server) and session_write(server)["ok"] is True
+    assert header_of(server)["token"] and "state" not in header_of(server) and session_write(server)["ok"] == "true"
 
 
 def test_the_state_of_an_earlier_session_is_gone_after_begin_and_the_next_pass_starts_a_new_one(ns, monkeypatch):
@@ -989,7 +989,7 @@ def test_a_begin_that_cannot_write_the_list_fails_softly_and_writes_no_context_c
     run_action(ns, monkeypatch, "begin")  # must not raise: no SystemExit, no error entry
     assert [k for k, _ in server.ctx_writes] == ["Guardian.Session"]
     session = session_write(server)
-    assert session["ok"] is False and session["driver"] == "loop" and "could not be written" in session["reason"]
+    assert session["ok"] == "false" and session["driver"] == "loop" and "could not be written" in session["reason"]
     assert not any(isinstance(e, dict) and e.get("Type") == 4 for e in server.posted)
     assert any("could not begin" in line and "could not be written" in line for line in entries(server))
 
@@ -998,7 +998,7 @@ def test_a_begin_that_raises_fails_softly_too(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=None)
     ns["guardian_loopstate_write"] = lambda *a: (_ for _ in ()).throw(RuntimeError("the server fell over"))
     run_action(ns, monkeypatch, "begin", driver="loop")
-    assert session_write(server)["ok"] is False and "the server fell over" in session_write(server)["reason"]
+    assert session_write(server)["ok"] == "false" and "the server fell over" in session_write(server)["reason"]
     assert [k for k, _ in server.ctx_writes] == ["Guardian.Session"] and not any(isinstance(e, dict) and e.get("Type") == 4 for e in server.posted)
 
 
@@ -1394,7 +1394,7 @@ def test_begin_with_resume_does_not_begin_over_a_list_it_cannot_read(ns, monkeyp
     unreadable(server, monkeypatch)
     run_action(ns, monkeypatch, "begin", resume="true")
     session = session_write(server)
-    assert session["ok"] is False and "could not be read" in session["reason"] and "setList" not in server.names()
+    assert session["ok"] == "false" and "could not be read" in session["reason"] and "setList" not in server.names()
     assert [k for k, _ in server.ctx_writes] == ["Guardian.Session"]
 
 

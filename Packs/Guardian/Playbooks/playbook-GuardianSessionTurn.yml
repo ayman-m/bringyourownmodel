@@ -1,0 +1,294 @@
+id: Guardian Session Turn
+version: -1
+name: Guardian Session Turn
+description: 'One pass of a Guardian model session under the loop driver: a task runs GuardianReasoningTurn (the reasoning
+  script made for sub-playbooks), which makes one model turn, runs the tools the model asks for through the security gate,
+  saves the session state and reports in Guardian.Loop.step whether another turn is wanted. A turn that ends waiting for an
+  approval or an answer then parks on a manual task tagged guardian-wait, after a check that the wait is not over already;
+  whoever resolves the wait completes that task. It is the body that ''Guardian Session'' repeats.'
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: cf5e0f87-824d-5d36-93a0-4fcd147d44c9
+    type: start
+    task:
+      id: cf5e0f87-824d-5d36-93a0-4fcd147d44c9
+      version: -1
+      name: ''
+      iscommand: false
+      brand: ''
+      description: ''
+    nexttasks:
+      '#none#':
+      - '1'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+  '1':
+    id: '1'
+    taskid: 823366c6-7a71-5146-b4db-c03e1d2ea158
+    type: regular
+    task:
+      id: 823366c6-7a71-5146-b4db-c03e1d2ea158
+      version: -1
+      name: Run one Guardian model turn
+      description: Runs one model turn and saves Guardian.Loop and Guardian.Step. A failure here is tolerated so the loop
+        above can read Guardian.Loop and decide.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${inputs.skill}
+      scope_to_incident:
+        simple: ${inputs.scope_to_incident}
+      use_prebuilt:
+        simple: ${inputs.use_prebuilt}
+      assessment_mode:
+        simple: ${inputs.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: ${inputs.continue_run_totals}
+      loop_max:
+        simple: ${inputs.loop_max}
+    nexttasks:
+      '#none#':
+      - '11'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '11':
+    id: '11'
+    taskid: 368c7c30-b351-5d24-84ae-b963f1360c8b
+    type: regular
+    task:
+      id: 368c7c30-b351-5d24-84ae-b963f1360c8b
+      version: -1
+      name: Check whether the wait is over
+      description: 'Runs the turn script with session_action=check, which writes Guardian.Wait: resolved is no only while
+        the session is still waiting for an approval or an answer that nobody has given. A failure is tolerated and counts
+        as a wait that is over.'
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: check
+    nexttasks:
+      '#none#':
+      - '12'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 400
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '12':
+    id: '12'
+    taskid: c88e3f7c-b03b-5faf-96dc-c404cab1ba4b
+    type: condition
+    task:
+      id: c88e3f7c-b03b-5faf-96dc-c404cab1ba4b
+      version: -1
+      name: Still waiting?
+      description: Continues to the wait task only when the check says that the wait is not over.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      waiting:
+      - '14'
+      '#default#':
+      - '2'
+    separatecontext: false
+    conditions:
+    - label: waiting
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Wait.resolved
+            iscontext: true
+          right:
+            value:
+              simple: 'no'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+  '14':
+    id: '14'
+    taskid: ee8d82af-26bb-5219-8017-d913793bbb7d
+    type: condition
+    task:
+      id: ee8d82af-26bb-5219-8017-d913793bbb7d
+      version: -1
+      name: Did the turn end waiting?
+      description: 'Guardian.Wait is left over from an earlier pass when the check failed, so the wait task is reached only
+        when this turn also ended waiting: a session that is not waiting is never parked.'
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      waiting:
+      - '13'
+      '#default#':
+      - '2'
+    separatecontext: false
+    conditions:
+    - label: waiting
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.step.reason
+            iscontext: true
+          right:
+            value:
+              simple: waiting
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+  '13':
+    id: '13'
+    taskid: 279b6cc4-5053-526b-9d66-fe3572ac1c43
+    type: regular
+    task:
+      id: 279b6cc4-5053-526b-9d66-fe3572ac1c43
+      version: -1
+      name: Wait for the approval or the analyst
+      description: The session is waiting for an approval or an answer. This task is completed, by its tag guardian-wait,
+        when the approval is approved, denied or expired, when the analyst answers, and when the session is stopped; then
+        the next pass reads what happened. Nothing runs while it waits. Completing it by hand ends the wait too.
+      tags:
+      - guardian-wait
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 925
+        }
+      }
+  '2':
+    id: '2'
+    taskid: 1418e715-057f-56cf-ab2e-416bae651d05
+    type: title
+    task:
+      id: 1418e715-057f-56cf-ab2e-416bae651d05
+      version: -1
+      name: Done
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1100
+        }
+      }
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 1225,
+        "width": 380,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: prompt
+  value: {}
+  required: false
+  description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
+    stored session.
+  playbookInputQuery: null
+- key: skill
+  value: {}
+  required: false
+  description: Optional skill name for the session (see guardian_skills_index).
+  playbookInputQuery: null
+- key: scope_to_incident
+  value: {}
+  required: false
+  description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
+    refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
+  playbookInputQuery: null
+- key: assessment_mode
+  value: {}
+  required: false
+  description: 'Optional: triage or verdict. Passed to the reasoning script as it is.'
+  playbookInputQuery: null
+- key: max_ticks
+  value: {}
+  required: false
+  description: 'Optional: the turn limit of the session. Empty uses the model size''s default.'
+  playbookInputQuery: null
+- key: continue_run_totals
+  value: {}
+  required: false
+  description: 'true: the session continues the incident''s run totals (ticks, cost, tool activity) instead of starting them
+    at zero. Used for an investigation session that follows a triage session on the same incident.'
+  playbookInputQuery: null
+- key: use_prebuilt
+  value: {}
+  required: false
+  description: 'true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built.
+    false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.'
+  playbookInputQuery: null
+- key: loop_max
+  value: {}
+  required: false
+  description: The most passes the loop that calls this playbook may make (its max). The turn script ends the session before
+    the loop would reach it.
+  playbookInputQuery: null
+outputs:
+- contextPath: Guardian.Step
+  description: 'The last pass''s result: run_id, status (running, done, stopped, error, unknown), turns_run, continue, reason
+    and elapsed_seconds.'
+  type: unknown
+fromversion: 6.10.0
+marketplaces:
+- xsoar

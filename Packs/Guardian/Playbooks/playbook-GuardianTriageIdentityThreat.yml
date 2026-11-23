@@ -336,7 +336,7 @@ tasks:
   "10":
     id: "10"
     taskid: fae3b87e-f03f-5e1b-b6f7-c15723457993
-    type: regular
+    type: playbook
     task:
       id: fae3b87e-f03f-5e1b-b6f7-c15723457993
       version: -1
@@ -347,13 +347,13 @@ tasks:
         what is still open, writes one case note and ends with the verdict block. Every tool call goes through the
         security gate; containment and other state changes wait for a human. It continues the incident's run
         totals, so the incident shows the whole playbook run.
-      script: 'GuardianReasoningTick'
-      type: regular
+      playbookName: Guardian Session
+      type: playbook
       iscommand: false
       brand: ""
     nexttasks:
       '#none#':
-      - "11"
+      - "13"
     scriptarguments:
       prompt:
         simple: "${inputs.prompt}"
@@ -425,6 +425,43 @@ tasks:
         "position": {
           "x": 450,
           "y": 1790
+        }
+      }
+  "13":
+    id: "13"
+    taskid: bf640ea6-4198-41aa-8545-de2cbbd9a1f0
+    type: condition
+    task:
+      id: bf640ea6-4198-41aa-8545-de2cbbd9a1f0
+      version: -1
+      name: "Did the session finish?"
+      description: "Continues only when the session ended done. A session that was stopped, ended in error or could not start leaves Guardian.Loop without that status; the reason was posted to the War Room by the session itself."
+      type: condition
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#default#':
+      - "12"
+      done:
+      - "11"
+    separatecontext: false
+    conditions:
+    - label: done
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 800,
+          "y": 1572
         }
       }
 view: |-

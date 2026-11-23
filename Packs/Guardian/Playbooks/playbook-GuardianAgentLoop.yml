@@ -334,7 +334,7 @@ tasks:
   "8":
     id: "8"
     taskid: 45d685e0-703d-467f-8397-bad11167811c
-    type: regular
+    type: playbook
     task:
       id: 45d685e0-703d-467f-8397-bad11167811c
       version: -1
@@ -344,8 +344,8 @@ tasks:
         to call, the security gate vets every call, results go back to the model, and approvals and the final verdict
         are handled in the same session. It reads the prompt and tool list built above and re-schedules itself
         (ScheduledCommand) for each turn until the model concludes, a kill switch is thrown or the tick limit is hit.
-      script: 'GuardianReasoningTick'
-      type: regular
+      playbookName: Guardian Session
+      type: playbook
       iscommand: false
       brand: ""
     scriptarguments:
@@ -355,9 +355,11 @@ tasks:
         simple: ${inputs.skill}
       use_prebuilt:
         simple: "true"
+      resume:
+        simple: "true"
     nexttasks:
       '#none#':
-      - "12"
+      - "92"
     separatecontext: false
     view: |-
       {
@@ -463,6 +465,63 @@ tasks:
         "position": {
           "x": 800,
           "y": 630
+        }
+      }
+  "92":
+    id: "92"
+    taskid: 05dfad34-76dc-4927-96ca-510250e4fafd
+    type: condition
+    task:
+      id: 05dfad34-76dc-4927-96ca-510250e4fafd
+      version: -1
+      name: "Did the session finish?"
+      description: "Continues only when the session ended done. A session that was stopped, ended in error or could not start leaves Guardian.Loop without that status; the reason was posted to the War Room by the session itself."
+      type: condition
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#default#':
+      - "93"
+      done:
+      - "12"
+    separatecontext: false
+    conditions:
+    - label: done
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 800,
+          "y": 1427
+        }
+      }
+  "93":
+    id: "93"
+    taskid: 829bac68-1eaf-4b88-9879-27d61b1c8c79
+    type: title
+    task:
+      id: 829bac68-1eaf-4b88-9879-27d61b1c8c79
+      version: -1
+      name: "Ended - the session did not finish"
+      description: "The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the session."
+      type: title
+      iscommand: false
+      brand: ""
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1150,
+          "y": 1427
         }
       }
 view: |-

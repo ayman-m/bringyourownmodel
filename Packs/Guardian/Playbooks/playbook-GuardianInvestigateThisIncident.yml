@@ -1,0 +1,341 @@
+id: Guardian Investigate This Incident
+version: -1
+name: Guardian Investigate This Incident
+description: 'Investigates THIS incident with a Guardian model session: checks the kill switch, clears the old session state,
+  runs ''Guardian Session'' and ends at a task that says whether the session finished. The prompt, the skill and the verdict
+  block are those of the pack''s per-incident investigation playbook (GuardianEvalInvestigate); scope_to_incident is true,
+  so the session reads only this incident. Start it with !setPlaybook name="Guardian Investigate This Incident". Do not start
+  it while another Guardian session runs on the incident.'
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: f8007ab8-c53f-5515-a20d-a332def34aa0
+    type: start
+    task:
+      id: f8007ab8-c53f-5515-a20d-a332def34aa0
+      version: -1
+      name: ''
+      iscommand: false
+      brand: ''
+      description: ''
+    nexttasks:
+      '#none#':
+      - '1'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+  '1':
+    id: '1'
+    taskid: 7b5fa260-dc9e-57f8-a335-59b2e9a3b870
+    type: regular
+    task:
+      id: 7b5fa260-dc9e-57f8-a335-59b2e9a3b870
+      version: -1
+      name: Check kill switch
+      description: Reads guardian_kill_switch. Read-only; a failed read lets the run continue (fail-open). The reasoning loop
+        re-checks the switch on every tick, so a switch thrown mid-run still halts it.
+      script: GuardianKillSwitchCheck
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+  '2':
+    id: '2'
+    taskid: d7dcc896-9017-5378-9c8a-aa28ab3935ed
+    type: condition
+    task:
+      id: d7dcc896-9017-5378-9c8a-aa28ab3935ed
+      version: -1
+      name: Kill switch on?
+      description: Ends the playbook at the Halted task when the kill switch is on.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      proceed:
+      - '3'
+      '#default#':
+      - '90'
+    separatecontext: false
+    conditions:
+    - label: proceed
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Preflight.KillSwitch.proceed
+            iscontext: true
+          right:
+            value:
+              simple: 'true'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 400
+        }
+      }
+  '90':
+    id: '90'
+    taskid: 85bf8faf-843b-5039-8db8-ae18e626bf37
+    type: title
+    task:
+      id: 85bf8faf-843b-5039-8db8-ae18e626bf37
+      version: -1
+      name: Halted - kill switch is on or could not be checked
+      type: title
+      iscommand: false
+      brand: ''
+      description: 'The Guardian kill switch is on, or the check could not be completed, so no model session was started.
+        Open the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch state=off
+        (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task''s error says what) and
+        start a new run.'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1250,
+          "y": 575
+        }
+      }
+  '3':
+    id: '3'
+    taskid: 265daf36-5e75-57f4-ab85-924b52611082
+    type: regular
+    task:
+      id: 265daf36-5e75-57f4-ab85-924b52611082
+      version: -1
+      name: Clear the previous session state
+      description: Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without this
+        the status check after the session could take an earlier session's status for this one's, and the reasoning script
+        refuses to start on an incident whose earlier session has a final status.
+      script: DeleteContext
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '4'
+    scriptarguments:
+      key:
+        simple: Guardian.Loop,Guardian.Step
+      subplaybook:
+        simple: 'no'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+  '4':
+    id: '4'
+    taskid: 340acf81-416c-59ea-9160-bcc9fa62b54c
+    type: playbook
+    task:
+      id: 340acf81-416c-59ea-9160-bcc9fa62b54c
+      version: -1
+      name: Run the investigation session
+      description: Runs the model session of this incident through 'Guardian Session', which chooses the driver and ends the
+        session by itself.
+      playbookName: Guardian Session
+      type: playbook
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '5'
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${inputs.skill}
+      scope_to_incident:
+        simple: ${inputs.scope_to_incident}
+      use_prebuilt:
+        simple: ${inputs.use_prebuilt}
+      assessment_mode:
+        simple: ${inputs.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: ${inputs.continue_run_totals}
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+  '5':
+    id: '5'
+    taskid: 8543ea63-980d-5c97-9dce-2eb5ee7a1c2c
+    type: condition
+    task:
+      id: 8543ea63-980d-5c97-9dce-2eb5ee7a1c2c
+      version: -1
+      name: Did the session finish?
+      description: Continues only when the session ended done. A session that was stopped, ended in error or could not start
+        leaves Guardian.Loop without that status; the reason was posted to the War Room by the session itself.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      done:
+      - '6'
+      '#default#':
+      - '91'
+    separatecontext: false
+    conditions:
+    - label: done
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 925
+        }
+      }
+  '91':
+    id: '91'
+    taskid: c8127bbd-e97c-5846-a3ec-722b557fbe51
+    type: title
+    task:
+      id: c8127bbd-e97c-5846-a3ec-722b557fbe51
+      version: -1
+      name: Ended - the session did not finish
+      description: The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the
+        session.
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 1100
+        }
+      }
+  '6':
+    id: '6'
+    taskid: 4271946d-ef3d-5a3a-a217-ff8347d4ff41
+    type: title
+    task:
+      id: 4271946d-ef3d-5a3a-a217-ff8347d4ff41
+      version: -1
+      name: Done
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1100
+        }
+      }
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 1225,
+        "width": 1180,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: prompt
+  value:
+    simple: |-
+      You are a SOC analyst investigating THIS incident (you are already assigned to it -- do NOT search for or switch to another incident). Read this incident's `details` field, which contains the full case narrative including any threat-intel/enrichment outcomes already stated. Enrich the indicators you find (ip/domain/url/file/whois) to confirm, reason step by step, then DECIDE. Verdict rubric: `Malicious` = confirmed hostile activity; `Suspicious` = likely hostile but not confirmed; `Benign` = confirmed non-threat / expected activity, which needs evidence that the activity was authorised or routine, not only that it happened; `Inconclusive` = genuinely insufficient signal to decide. This run is READ-ONLY: do NOT call setIncident, closeInvestigation, or any state-changing tool. `techniques` lists the parent-level ATT&CK ids that match THIS incident's activity (the `T####` in the template is a format placeholder, never copy it), or [] if none apply; name a technique only when the incident details or a tool result shows that specific behavior, never one inferred from the incident type. `confidence` is how sure the evidence makes you: 90 or more only when the key indicators were confirmed by a tool result or stated outright in the case, roughly 40-70 when the evidence is partial or mixed. Your FINAL message MUST end with EXACTLY this fenced block and nothing after it: ```json {"verdict": "Malicious|Suspicious|Benign|Inconclusive", "confidence": 0-100,
+       "techniques": ["T####"], "summary": "one-line blast-radius / rationale"}
+      ```
+  required: false
+  description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
+    stored session.
+  playbookInputQuery: null
+- key: skill
+  value:
+    simple: xsoar_case_investigation
+  required: false
+  description: Optional skill name for the session (see guardian_skills_index).
+  playbookInputQuery: null
+- key: scope_to_incident
+  value:
+    simple: 'true'
+  required: false
+  description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
+    refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
+  playbookInputQuery: null
+- key: assessment_mode
+  value: {}
+  required: false
+  description: 'Optional: triage or verdict. Passed to the reasoning script as it is.'
+  playbookInputQuery: null
+- key: max_ticks
+  value: {}
+  required: false
+  description: 'Optional: the turn limit of the session. Empty uses the model size''s default.'
+  playbookInputQuery: null
+- key: continue_run_totals
+  value: {}
+  required: false
+  description: 'true: the session continues the incident''s run totals (ticks, cost, tool activity) instead of starting them
+    at zero. Used for an investigation session that follows a triage session on the same incident.'
+  playbookInputQuery: null
+- key: use_prebuilt
+  value:
+    simple: 'false'
+  required: false
+  description: 'true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built.
+    false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.'
+  playbookInputQuery: null
+outputs:
+- contextPath: Guardian.Loop
+  description: 'The state of the session: status (running, done, stopped, error), the conversation, the cost and the verdict.'
+  type: unknown
+- contextPath: Guardian.Step
+  description: 'The last pass''s result: run_id, status, turns_run, continue, reason and elapsed_seconds.'
+  type: unknown
+fromversion: 6.10.0
+marketplaces:
+- xsoar

@@ -333,7 +333,7 @@ tasks:
   "8":
     id: "8"
     taskid: ad5cb1ef-19cf-4c2d-ac81-f41bdaf0670c
-    type: regular
+    type: playbook
     task:
       id: ad5cb1ef-19cf-4c2d-ac81-f41bdaf0670c
       version: -1
@@ -343,8 +343,8 @@ tasks:
         to call, the security gate vets every call, results go back to the model, and approvals and the final verdict
         are handled in the same session. It reads the prompt and tool list built above and re-schedules itself
         (ScheduledCommand) for each turn until the model concludes, a kill switch is thrown or the tick limit is hit.
-      script: 'GuardianReasoningTick'
-      type: regular
+      playbookName: Guardian Session
+      type: playbook
       iscommand: false
       brand: ""
     scriptarguments:

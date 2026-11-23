@@ -3218,8 +3218,8 @@ GUARDIAN_HC_SCRIPTS = (
 )
 
 GUARDIAN_HC_PLAYBOOKS = (
-    "Guardian Investigate This Incident (no scheduling)", "Guardian Session (no scheduling)",
-    "Guardian Session Turn (no scheduling)", "GuardianAgentLoop", "GuardianApprovalGate", "GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalInvestigate",
+    "Guardian Investigate This Incident", "Guardian Investigate This Incident (no scheduling)", "Guardian Session",
+    "Guardian Session (no scheduling)", "Guardian Session Turn", "Guardian Session Turn (no scheduling)", "GuardianAgentLoop", "GuardianApprovalGate", "GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalInvestigate",
     "GuardianEvalScore", "GuardianHousekeeping", "GuardianModelAdaptation", "GuardianSubagentRunner",
     "GuardianTriageAndInvestigateIncident", "GuardianTriageAndInvestigateIncident (no scheduling)",
     "GuardianTriageDataExposure", "GuardianTriageDataExposure (no scheduling)", "GuardianTriageEndpointThreat",

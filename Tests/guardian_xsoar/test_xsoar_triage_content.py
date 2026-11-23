@@ -17,6 +17,8 @@ LISTS = PACK / "Lists"
 SCRIPTS = PACK / "Scripts"
 PLAYBOOKS = PACK / "Playbooks"
 PARENT = "GuardianTriageAndInvestigateIncident"
+#: The sub-playbook every playbook that starts a model session calls; it chooses the driver and runs the session.
+SESSION = "Guardian Session"
 
 #: The optional lookups of the type playbooks. Every one runs through `GuardianLookup` (never as a `|||` command task and never
 #: as a content script task directly): a task for a command no enabled integration implements, or for a script that is not
@@ -253,8 +255,25 @@ def _script(task):
     return str((task.get("task") or {}).get("script") or "")
 
 
+def _is_session(task):
+    return task["type"] == "playbook" and task["task"].get("playbookName") == SESSION
+
+
+def _steps(doc):
+    """The tasks that run a script, and the tasks that start a model session."""
+    return {key: task for key, task in doc["tasks"].items() if task["type"] == "regular" or _is_session(task)}
+
+
+def _branches(doc):
+    """The tasks that call a sub-playbook other than the session playbook."""
+    return [task for task in _tasks(doc, "playbook") if not _is_session(task)]
+
+
 def _command_of(task):
-    """The script of a task; for a `GuardianLookup` task the lookup it runs (its `command` argument)."""
+    """The script of a task; for a `GuardianLookup` task the lookup it runs (its `command` argument); for the task that starts a
+    model session the session playbook's name."""
+    if _is_session(task):
+        return SESSION
     script = _script(task).replace("|||", "")
     return (_arg(task, "command") or "") if script == LOOKUP_SCRIPT else script
 
@@ -343,8 +362,8 @@ def test_the_parent_has_one_branch_per_type_pointing_at_that_types_sub_playbook(
         target = doc["tasks"][branch["nexttasks"][row["name"]][0]]
         assert target["type"] == "playbook" and target["task"]["playbookName"] == row["sub_playbook"]
     assert [doc["tasks"][t]["task"]["playbookName"] for t in branch["nexttasks"]["#default#"]] == ["GuardianTriageOther"]
-    assert sorted(t["task"]["playbookName"] for t in _tasks(doc, "playbook")) == sorted(_sub_names())
-    for sub in _tasks(doc, "playbook"):
+    assert sorted(t["task"]["playbookName"] for t in _branches(doc)) == sorted(_sub_names())
+    for sub in _branches(doc):
         assert sub["separatecontext"] is False
         # the investigation model choice folds investigate_max_ticks into the effective limit, so every branch reads one value
         assert _arg(sub, "max_ticks") == "${Guardian.ModelChoiceCurrent.max_ticks}"
@@ -435,6 +454,8 @@ def test_every_lookup_is_guarded_by_its_input_and_continues_on_error():
             guards = _guards_of(doc, key)
             assert refs and refs <= guards, (name, key, refs, guards)
         for task in _tasks(doc, "condition"):
+            if task["task"]["name"] == "Did the session finish?":
+                continue  # the check after the session: see the tests of the status checks below
             assert set(task["nexttasks"]) == {"yes", "#default#"}
             rule = task["conditions"][0]
             assert rule["label"] == "yes" and rule["condition"][0][0]["operator"] == "isNotEmpty"
@@ -497,11 +518,10 @@ def test_every_model_sub_playbook_runs_an_investigation_after_appending_clearing
             continue
         doc = _playbook(name)
         by_command = {}
-        for k, t in doc["tasks"].items():
-            if t["type"] == "regular":
-                by_command.setdefault(_command_of(t), []).append(k)
-        assert len(by_command["GuardianReasoningTick"]) == 1
-        tick = doc["tasks"][by_command["GuardianReasoningTick"][0]]
+        for k, t in _steps(doc).items():
+            by_command.setdefault(_command_of(t), []).append(k)
+        assert len(by_command[SESSION]) == 1
+        tick = doc["tasks"][by_command[SESSION][0]]
         assert _arg(tick, "skill") == "${Guardian.Triage.skill}" and _arg(tick, "assessment_mode") == "${Guardian.Triage.assessment_mode}"
         assert _arg(tick, "use_prebuilt") == "true" and _arg(tick, "scope_to_incident") == "true"
         assert _arg(tick, "max_ticks") == "${inputs.max_ticks}" and _arg(tick, "prompt") == "${inputs.prompt}"
@@ -521,7 +541,7 @@ def test_every_model_sub_playbook_runs_an_investigation_after_appending_clearing
         loop_clear = [k for k in by_command["DeleteContext"] if _arg(doc["tasks"][k], "key") == "Guardian.Loop"]
         assert len(loop_clear) == 1 and _arg(doc["tasks"][by_command["GuardianSkillRead"][0]], "name") == "${Guardian.Triage.skill}"
         assert (order.index(by_command["GuardianIncidentEvidence"][0]) < order.index(loop_clear[0])
-                < order.index(by_command["GuardianSkillRead"][0]) < order.index(by_command["GuardianReasoningTick"][0])
+                < order.index(by_command["GuardianSkillRead"][0]) < order.index(by_command[SESSION][0])
                 < order.index(by_command["GuardianRunCapture"][0]))
         assert "GuardianCaseNote" not in by_command
 
@@ -534,8 +554,8 @@ def test_the_case_note_limit_in_the_prompts_matches_the_tool():
 def test_the_other_branch_runs_a_full_investigation_on_the_route_skill_with_no_analyst_only_stop():
     doc = _playbook("GuardianTriageOther")
     order = _flow_order(doc)
-    regular = [doc["tasks"][k] for k in order if doc["tasks"][k]["type"] == "regular"]
-    assert [_command_of(t) for t in regular] == ["DeleteContext", "GuardianSkillRead", "GuardianReasoningTick", "GuardianRunCapture"]
+    regular = [doc["tasks"][k] for k in order if k in _steps(doc)]
+    assert [_command_of(t) for t in regular] == ["DeleteContext", "GuardianSkillRead", SESSION, "GuardianRunCapture"]
     assert [t["task"]["name"] for t in regular] == ["Clear the triage session state", "Load the skill", "Run the investigation session",
                                                     "Remember the outcome"]
     clear, load, tick, capture = regular
@@ -546,7 +566,8 @@ def test_the_other_branch_runs_a_full_investigation_on_the_route_skill_with_no_a
         "assessment_mode": "${Guardian.Route.assessment_mode}", "max_ticks": "${inputs.max_ticks}", "continue_run_totals": "true"}
     assert "GuardianCaseNote" not in [_command_of(t) for t in _tasks(doc, "regular")]  # no analyst-only stop any more
     assert [doc["tasks"][k]["task"]["name"] for k in order] == ["", "Clear the triage session state", "Load the skill",
-                                                                 "Run the investigation session", "Remember the outcome", "Done"]
+                                                                 "Run the investigation session", "Did the session finish?",
+                                                                 "Remember the outcome", "Done"]
     inputs = {i["key"]: i for i in doc["inputs"]}
     assert set(inputs) == {"prompt", "max_ticks"} and inputs["max_ticks"]["value"]["simple"] == ""
     assert "Empty (the default)" in " ".join(inputs["max_ticks"]["description"].split())
@@ -564,9 +585,8 @@ def test_the_other_branch_runs_a_full_investigation_on_the_route_skill_with_no_a
 def test_the_parent_flow_runs_the_preparation_then_triage_then_apply_then_the_branch():
     doc = _playbook(PARENT)
     by_command = {}
-    for key, task in doc["tasks"].items():
-        if task["type"] == "regular":
-            by_command.setdefault(_command_of(task), []).append(key)
+    for key, task in _steps(doc).items():
+        by_command.setdefault(_command_of(task), []).append(key)
     order = _flow_order(doc)
 
     def at(command, index=0):
@@ -575,8 +595,8 @@ def test_the_parent_flow_runs_the_preparation_then_triage_then_apply_then_the_br
     assert at("GuardianKillSwitchCheck", 0) < at("GuardianJobGuardCheck") < at("GuardianIncidentRoute") < at("GuardianModelChoice")
     assert at("GuardianModelChoice") < at("GuardianModelProfileCheck")
     assert at("GuardianModelProfileCheck") < at("GuardianIncidentEvidence") < at("GuardianPromptBuilder") < at("GuardianToolCatalogBuilder")
-    assert at("GuardianToolCatalogBuilder") < at("GuardianSkillRead") < at("DeleteContext", 0) < at("GuardianReasoningTick")
-    assert at("GuardianReasoningTick") < at("GuardianTriageResult") < at("DeleteContext", 1) < at("GuardianKillSwitchCheck", 1)
+    assert at("GuardianToolCatalogBuilder") < at("GuardianSkillRead") < at("DeleteContext", 0) < at(SESSION)
+    assert at(SESSION) < at("GuardianTriageResult") < at("DeleteContext", 1) < at("GuardianKillSwitchCheck", 1)
     assert at("GuardianKillSwitchCheck", 1) < at("GuardianTriageApply")
     branch = [k for k, t in doc["tasks"].items() if t["task"]["name"] == "Which type?"][0]
     assert at("GuardianTriageApply") < order.index(branch)
@@ -585,7 +605,7 @@ def test_the_parent_flow_runs_the_preparation_then_triage_then_apply_then_the_br
     second = [k for k, t in doc["tasks"].items() if t["task"]["name"] == "Kill switch on now?"][0]
     assert doc["tasks"][second]["nexttasks"]["proceed"] == by_command["GuardianTriageApply"]
     assert doc["tasks"][doc["tasks"][second]["nexttasks"]["#default#"][0]]["type"] == "title"
-    tick = doc["tasks"][by_command["GuardianReasoningTick"][0]]
+    tick = doc["tasks"][by_command[SESSION][0]]
     assert _arg(tick, "assessment_mode") == "triage" and _arg(tick, "skill") == "xsoar_triage"
     assert _arg(tick, "max_ticks") == "${inputs.triage_max_ticks}" and _arg(tick, "continue_run_totals") is None
     assert _arg(doc["tasks"][by_command["GuardianSkillRead"][0]], "name") == "xsoar_triage"
@@ -598,7 +618,8 @@ def test_the_parent_flow_runs_the_preparation_then_triage_then_apply_then_the_br
 PREFLIGHT_CHECKS = {"GuardianKillSwitchCheck": "Guardian.Preflight.KillSwitch.proceed", "GuardianJobGuardCheck": "Guardian.Preflight.JobGuard.proceed"}
 #: Every playbook that runs one of them, and how many times.
 CHECKED_PLAYBOOKS = {"GuardianAgentLoop": 2, "GuardianEvalInvestigate": 2, "GuardianModelAdaptation": 1, "GuardianTriageAndInvestigateIncident": 3,
-         "GuardianTriageAndInvestigateIncidentNoScheduling": 3}
+         "GuardianTriageAndInvestigateIncidentNoScheduling": 3, "Guardian Investigate This Incident": 1,
+         "Guardian Investigate This IncidentNoScheduling": 1}
 
 
 def _mentions_preflight_with_a_transformer(node):
@@ -716,15 +737,18 @@ def test_the_parent_writes_the_triage_summary_after_apply_and_the_conclusion_bef
     done, report = by_name["Done"], by_name["Build the Guardian report"]
     assert tasks[summaries["investigation"]]["nexttasks"]["#none#"] == [report]
     assert tasks[report]["nexttasks"]["#none#"] == [done]
-    for branch in _tasks(doc, "playbook"):
-        assert branch["nexttasks"]["#none#"] == [summaries["investigation"]], branch["task"]["name"]
+    finish = by_name["Did the investigation finish?"]
+    for branch in _branches(doc):
+        assert branch["nexttasks"]["#none#"] == [finish], branch["task"]["name"]
+    assert tasks[finish]["nexttasks"]["done"] == [summaries["investigation"]]
     for key in summaries.values():
         task = tasks[key]
         assert _arg(task, "apply_changes") == "${inputs.apply_changes}" and task["continueonerror"] is True
         assert task["separatecontext"] is False and task["task"]["description"]
     pred = _predecessors(doc)
     assert {p for p, _l in pred[summaries["triage"]]} == {apply_key}
-    assert {p for p, _l in pred[summaries["investigation"]]} == {k for k, t in tasks.items() if t["type"] == "playbook"}
+    assert {p for p, _l in pred[summaries["investigation"]]} == {finish}
+    assert {p for p, _l in pred[finish]} == {k for k, t in tasks.items() if t["type"] == "playbook" and not _is_session(t)}
     assert {p for p, _l in pred[report]} == {summaries["investigation"]}
     assert {p for p, _l in pred[done]} == {report, by_name["Note - no model session needed"],
                                            by_name["Note - duplicate of an open incident"]}
@@ -823,7 +847,7 @@ def test_every_branch_prompt_carries_the_same_judging_memory_and_calibration_rul
 def test_the_branch_session_task_is_called_the_investigation_session_everywhere():
     for name in _sub_names():
         doc = _playbook(name)
-        names = [t["task"]["name"] for t in _tasks(doc, "regular")]
+        names = [t["task"]["name"] for t in _steps(doc).values()]
         assert "Run the investigation session" in names and "Run the focused model session" not in names, name
         assert "focused" not in (PLAYBOOKS / "playbook-{}.yml".format(name)).read_text(), name
     assert "focused" not in (PLAYBOOKS / "playbook-{}.yml".format(PARENT)).read_text()
@@ -831,9 +855,9 @@ def test_the_branch_session_task_is_called_the_investigation_session_everywhere(
 
 def test_every_investigation_session_continues_the_run_totals_and_the_triage_session_does_not():
     for name in _sub_names():
-        ticks = [t for t in _tasks(_playbook(name), "regular") if _command_of(t) == "GuardianReasoningTick"]
+        ticks = [t for t in _steps(_playbook(name)).values() if _command_of(t) == SESSION]
         assert len(ticks) == 1 and _arg(ticks[0], "continue_run_totals") == "true", name
-    parent_tick = [t for t in _tasks(_playbook(PARENT), "regular") if _command_of(t) == "GuardianReasoningTick"]
+    parent_tick = [t for t in _steps(_playbook(PARENT)).values() if _command_of(t) == SESSION]
     assert len(parent_tick) == 1 and _arg(parent_tick[0], "continue_run_totals") is None
     agent_loop = _playbook("GuardianAgentLoop")
     assert all(_arg(t, "continue_run_totals") is None for t in _tasks(agent_loop, "regular"))

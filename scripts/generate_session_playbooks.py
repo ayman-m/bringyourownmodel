@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
-"""Generate the "(no scheduling)" playbooks of the XSOAR 6 pack from the pack's own playbooks.
+"""Generate the session playbooks of the XSOAR 6 pack, and keep the playbooks that start a session in line with them.
 
-GuardianReasoningTick schedules its next turn through the server. The automation GuardianReasoningTurn (see generate_turn.py) does
-one turn and schedules nothing; these playbooks run it in a loop, one model turn per pass. This script writes eleven playbooks:
+A Guardian model session has two drivers. The scheduled driver is the automation GuardianReasoningTick, which schedules its own next
+turn through the server. The loop driver is the automation GuardianReasoningTurn (see generate_turn.py), which does one turn and
+schedules nothing; a playbook repeats it, one model turn per pass. Which driver a session uses is decided when it begins (the
+`driver` input, else `session_driver` in guardian_settings, else `loop`), so every playbook that starts a session calls one
+sub-playbook, "Guardian Session", and never the tick itself. This script writes:
 
-    Guardian Session Turn (no scheduling)                    one pass: check that the script loads, then one model turn
-    Guardian Session (no scheduling)                         reset the stored state, repeat the pass, publish and verify;
-                                                              takes the arguments of the tick and replaces a tick task
-    Guardian Investigate This Incident (no scheduling)       the per-incident investigation, started by hand
-    GuardianTriageAndInvestigateIncident (no scheduling)     copy of the main playbook
-    GuardianTriage<Type> (no scheduling)                     copies of the seven type playbooks (data exposure, endpoint,
-                                                              identity, network, other, phishing, vulnerability)
+    Guardian Session Turn                    one pass of the loop driver: the turn, then the wait for a person when the turn ends waiting
+    Guardian Session                         takes the arguments of the tick: begins the session, then runs the loop driver (the pass
+                                              playbook repeated, then publish) or the scheduled driver (one tick task)
+    Guardian Investigate This Incident       the per-incident investigation, started by hand; calls Guardian Session
+    <starter>                                the ten playbooks that start a session (GuardianTriageAndInvestigateIncident, the seven
+                                              GuardianTriage<Type> playbooks, GuardianAgentLoop, GuardianEvalInvestigate): the task that
+                                              ran GuardianReasoningTick is converted, once and in place, into a call of Guardian Session
+    <name> (no scheduling)                   eleven deprecated copies, kept for one release so that incident types that point at one of
+                                              them keep a playbook: the three playbooks above and the eight starters that the main
+                                              playbook and the type playbooks make up (the main copy calls the type copies)
 
-A copy has the same tasks as its original, except that the task running GuardianReasoningTick calls "Guardian Session (no scheduling)"
-with the same arguments, and the main copy calls the copies of the type playbooks. Every task of a generated playbook has an id of
-its own (see task_id): the server keeps one task definition per task id across all playbooks, so a copy that kept the ids of its
-original would be given the original's task, or the other way round. The inputs of the three new session playbooks take their
-default prompt and skill from GuardianAgentLoop and GuardianEvalInvestigate, so a change to those prompts reaches them.
-
-Which mode the pack ships is the single setting ORIGINALS_USE_NEW_MODE below:
-
-    False (the default)  the original playbooks stay as they are and the copies are written next to them
-    True                 the eight original playbooks themselves are changed to call the session playbook, and the copies are
-                         not written (a copy that is already there is reported, and deleted by a run without --check)
+A starter that has been converted is left as it is by later runs, so a task that was added to it by hand survives; the copies are
+rebuilt from the converted starters. Every task of a generated playbook has an id of its own (see task_id): the server keeps one
+task definition per task id across all playbooks, so a copy that kept the ids of its original would be given the original's task,
+or the other way round. The inputs of Guardian Investigate This Incident take their default prompt and skill from
+GuardianEvalInvestigate, so a change to that prompt reaches it. Guardian Session and Guardian Session Turn have no input defaults:
+an empty value from the caller must never pick up a default prompt.
 
 The generated files are never edited by hand. Playbook layout belongs to the operator, though: if a generated playbook has been
 rearranged in a tenant, copy that tenant's `view:` blocks into the file before pushing it.
@@ -35,38 +36,53 @@ from __future__ import annotations
 
 import copy
 import pathlib
+import re
 import sys
 import uuid
 
 import yaml
-
-#: The one choice of this script. See the module docstring.
-ORIGINALS_USE_NEW_MODE = False
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PACK = "Guardian"
 SUFFIX = " (no scheduling)"
 TICK = "GuardianReasoningTick"
 TURN = "GuardianReasoningTurn"
-TURN_PLAYBOOK = "Guardian Session Turn (no scheduling)"
-SESSION_PLAYBOOK = "Guardian Session (no scheduling)"
-INVESTIGATE_PLAYBOOK = "Guardian Investigate This Incident (no scheduling)"
+TURN_PLAYBOOK = "Guardian Session Turn"
+SESSION_PLAYBOOK = "Guardian Session"
+INVESTIGATE_PLAYBOOK = "Guardian Investigate This Incident"
 MAIN = "GuardianTriageAndInvestigateIncident"
 TYPES = ["GuardianTriageDataExposure", "GuardianTriageEndpointThreat", "GuardianTriageIdentityThreat", "GuardianTriageNetworkThreat",
          "GuardianTriageOther", "GuardianTriagePhishing", "GuardianTriageVulnerability"]
+#: The playbooks that start a session.
+STARTERS = [MAIN] + TYPES + ["GuardianAgentLoop", "GuardianEvalInvestigate"]
 #: The namespace of the task ids of the generated playbooks. Never change it: every id would change with it.
 ID_NAMESPACE = uuid.UUID("5f0e2b9c-7a41-4d3e-9b86-2c1d4a7e8f03")
-#: The arguments the session playbook takes: the arguments of the tick that the flow passes.
+#: The arguments the session playbook takes from a starter: the arguments of the tick that a starter passes.
 SESSION_ARGS = ("prompt", "skill", "scope_to_incident", "use_prebuilt", "assessment_mode", "max_ticks", "continue_run_totals")
+#: What a task that calls the session playbook may pass: the tick's arguments and the two that choose how the session begins.
+SESSION_CALL_ARGS = SESSION_ARGS + ("driver", "resume")
 #: The order of the inputs in the playbook editor.
 INPUT_ORDER = ("prompt", "skill", "scope_to_incident", "assessment_mode", "max_ticks", "continue_run_totals", "use_prebuilt")
 #: The loop reads Guardian.Loop.step.continue, not Guardian.Step.continue: the last context write of a turn is Guardian.Loop.
 CONTINUE_PATH = "Guardian.Loop.step.continue"
-LOOP_PAUSE_SECONDS = 15
-LOOP_MAX_PASSES = 100
+#: The pause between two passes. Measured on a server: the next pass sees the previous pass's context write even with no pause. The
+#: pause only gives an inbox event, written by whoever completed the wait task, time to land.
+LOOP_PAUSE_SECONDS = 3
+#: The most passes of the loop. The turn script ends the session before this (it is given the same number as loop_max), because a
+#: loop that reaches it ends the playbook as failed.
+LOOP_MAX_PASSES = 500
+#: The tag of the manual task a session waits on. Whoever resolves the wait completes the task by this tag.
+WAIT_TAG = "guardian-wait"
+DEPRECATED = "Deprecated: kept for one release so that incident types pointing at it keep working. Use '%s'."
 
-#: File names of the new playbooks, by playbook name.
+#: File names of the generated playbooks, by playbook name.
 NEW_FILES = {
+    TURN_PLAYBOOK: "playbook-GuardianSessionTurn.yml",
+    SESSION_PLAYBOOK: "playbook-GuardianSession.yml",
+    INVESTIGATE_PLAYBOOK: "playbook-GuardianInvestigateThisIncident.yml",
+}
+#: The deprecated copies of the three playbooks above keep the file names they have always had.
+DEPRECATED_FILES = {
     TURN_PLAYBOOK: "playbook-GuardianSessionTurnNoScheduling.yml",
     SESSION_PLAYBOOK: "playbook-GuardianSessionNoScheduling.yml",
     INVESTIGATE_PLAYBOOK: "playbook-GuardianInvestigateThisIncidentNoScheduling.yml",
@@ -81,15 +97,17 @@ INPUT_DESCRIPTIONS = {
     "max_ticks": "Optional: the turn limit of the session. Empty uses the model size's default.",
     "continue_run_totals": "true: the session continues the incident's run totals (ticks, cost, tool activity) instead of starting them at "
                            "zero. Used for an investigation session that follows a triage session on the same incident.",
-    "use_prebuilt": "GuardianAgentLoop sets this to true because its earlier tasks build the system prompt and the tool list. These "
-                    "playbooks have no such tasks, so the first turn builds them itself (false). Leave it false.",
+    "use_prebuilt": "true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built. "
+                    "false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.",
+    "driver": "loop or scheduled: how the session runs. Empty uses session_driver in guardian_settings (loop when that is not set).",
+    "resume": "true keeps the stored session and continues it; use it to recover a stopped or failed session. Empty or false starts a "
+              "new session.",
+    "loop_max": "The most passes the loop that calls this playbook may make (its max). The turn script ends the session before the "
+                "loop would reach it.",
 }
 TURN_ID = "1"
-PING_ID = "10"
+CHECK_ID = "11"
 LOOP_ID = "1"
-RESET_ID = "20"
-PUBLISH_ID = "21"
-CLEAR_ID = "3"
 DONE_ID = "2"
 
 
@@ -136,255 +154,454 @@ def load_playbook(root: pathlib.Path, name: str) -> dict:
     return yaml.safe_load((playbooks_dir(root) / f"playbook-{name}.yml").read_text())
 
 
+def deprecated_name(name: str) -> str:
+    return name + SUFFIX
+
+
 def copy_file_name(name: str) -> str:
     return f"playbook-{name}NoScheduling.yml"
 
 
-# -- the three new playbooks ---------------------------------------------------------------------------------------------------
-
-def _position(y: int) -> str:
-    return '{\n  "position": {\n    "x": 450,\n    "y": %d\n  }\n}' % y
+def deprecated_description(new_name: str, description: str) -> str:
+    return DEPRECATED % new_name + "\n\n" + str(description or "").strip()
 
 
-def _paper() -> str:
-    return '{\n  "linkLabelsPosition": {},\n  "paper": {\n    "dimensions": {\n      "height": 385,\n      "width": 380,\n      "x": 450,\n      "y": 50\n    }\n  }\n}'
+# -- layout ---------------------------------------------------------------------------------------------------------------------
 
+COLUMN_WIDTH = 400
+ROW_HEIGHT = 175
+CARD_WIDTH = 380
+
+
+def _position(x: int, y: int) -> str:
+    return '{\n  "position": {\n    "x": %d,\n    "y": %d\n  }\n}' % (x, y)
+
+
+def _targets(task: dict) -> list:
+    return [target for targets in (task.get("nexttasks") or {}).values() for target in targets]
+
+
+def _layout(spec: dict) -> None:
+    """The first branch of every task continues the column of the task; every other branch that has not been placed yet starts a
+    column of its own, 400 px to the right of the last one. The row of a task is the length of the longest way to it, so a task that
+    several branches meet sits below all of them."""
+    tasks = spec["tasks"]
+    start = spec["starttaskid"]
+    depth, pending = {start: 0}, [start]
+    while pending:
+        current = pending.pop()
+        for target in _targets(tasks[current]):
+            if depth.get(target, -1) < depth[current] + 1:
+                depth[target] = depth[current] + 1
+                pending.append(target)
+    column, next_column = {start: 0}, [1]
+
+    def place(current: str) -> None:
+        for index, target in enumerate(_targets(tasks[current])):
+            if target in column:
+                continue
+            if index == 0:
+                column[target] = column[current]
+            else:
+                column[target] = next_column[0]
+                next_column[0] += 1
+            place(target)
+
+    place(start)
+    for key, task in tasks.items():
+        task["view"] = _position(450 + COLUMN_WIDTH * column[key], 50 + ROW_HEIGHT * depth[key])
+    spec["view"] = _paper(max(column.values()), max(depth.values()))
+
+
+def _paper(columns: int, rows: int) -> str:
+    return ('{\n  "linkLabelsPosition": {},\n  "paper": {\n    "dimensions": {\n      "height": %d,\n      "width": %d,\n      "x": 450,\n'
+            '      "y": 50\n    }\n  }\n}' % (ROW_HEIGHT * rows + 175, CARD_WIDTH + COLUMN_WIDTH * columns))
+
+
+# -- the tasks the new playbooks are made of -----------------------------------------------------------------------------------
 
 def _start(next_id: str) -> dict:
     return {"id": "0", "taskid": "", "type": "start",
             "task": {"id": "", "version": -1, "name": "", "iscommand": False, "brand": "", "description": ""},
-            "nexttasks": {"#none#": [next_id]}, "separatecontext": False, "view": _position(50)}
+            "nexttasks": {"#none#": [next_id]}, "separatecontext": False, "view": ""}
 
 
-def _done() -> dict:
-    return {"id": DONE_ID, "taskid": "", "type": "title",
+def _done(ident: str = DONE_ID) -> dict:
+    return {"id": ident, "taskid": "", "type": "title",
             "task": {"id": "", "version": -1, "name": "Done", "type": "title", "iscommand": False, "brand": ""},
-            "separatecontext": False, "view": _position(0)}
+            "separatecontext": False, "view": ""}
 
 
-def _script_task(ident: str, name: str, description: str, arguments: dict, next_id: str, tolerate_failure: bool) -> dict:
-    task = {"id": ident, "taskid": "", "type": "regular",
-            "task": {"id": "", "version": -1, "name": name, "description": description, "script": TURN, "type": "regular",
-                     "iscommand": False, "brand": ""},
-            "scriptarguments": arguments, "nexttasks": {"#none#": [next_id]}, "separatecontext": False, "view": ""}
-    if tolerate_failure:
-        task["continueonerror"] = True
-        task["continueonerrortype"] = "continue"
+def _title(ident: str, name: str, description: str, next_id: str | None = None) -> dict:
+    task = {"id": ident, "taskid": "", "type": "title",
+            "task": {"id": "", "version": -1, "name": name, "description": description, "type": "title", "iscommand": False, "brand": ""},
+            "separatecontext": False, "view": ""}
+    if next_id:
+        task["nexttasks"] = {"#none#": [next_id]}
     return task
 
 
-def _pass_arguments() -> dict:
-    return {name: {"simple": "${inputs.%s}" % name} for name in SESSION_ARGS}
+def _tolerate(task: dict) -> dict:
+    task["continueonerror"] = True
+    task["continueonerrortype"] = "continue"
+    return task
 
 
-def _inputs(defaults: dict, scope: str) -> list:
-    """The inputs of a session playbook. ``defaults`` maps an input name to its default text, or is ``None`` for a playbook whose
-    caller passes every input; an input that is absent has no default."""
-    values = dict(defaults, scope_to_incident=scope, use_prebuilt="false") if defaults is not None else {}
-    return [{"key": name, "value": {"simple": values[name]} if values.get(name) not in (None, "") else {}, "required": False,
-             "description": INPUT_DESCRIPTIONS[name], "playbookInputQuery": None} for name in INPUT_ORDER]
+def _script_task(ident: str, name: str, description: str, arguments: dict, next_id: str, tolerate_failure: bool, script: str = TURN) -> dict:
+    task = {"id": ident, "taskid": "", "type": "regular",
+            "task": {"id": "", "version": -1, "name": name, "description": description, "script": script, "type": "regular",
+                     "iscommand": False, "brand": ""},
+            "scriptarguments": arguments, "nexttasks": {"#none#": [next_id]}, "separatecontext": False, "view": ""}
+    return _tolerate(task) if tolerate_failure else task
 
 
-def _layout(spec: dict) -> None:
-    """One column, in the order the tasks run."""
-    tasks = spec["tasks"]
-    order, current = [], spec["starttaskid"]
-    while current and current not in order:
-        order.append(current)
-        targets = (tasks[current].get("nexttasks") or {}).get("#none#") or []
-        current = targets[0] if targets else None
-    for position, ident in enumerate(order):
-        tasks[ident]["view"] = _position(50 + 175 * position)
+def _manual_task(ident: str, name: str, description: str, tag: str, next_id: str) -> dict:
+    return {"id": ident, "taskid": "", "type": "regular",
+            "task": {"id": "", "version": -1, "name": name, "description": description, "tags": [tag], "type": "regular",
+                     "iscommand": False, "brand": ""},
+            "nexttasks": {"#none#": [next_id]}, "separatecontext": False, "view": ""}
 
 
-def build_turn_playbook(defaults: dict) -> dict:
-    tasks = {
-        "0": _start(PING_ID),
-        PING_ID: _script_task(
-            PING_ID, "Check that the turn script loads",
-            "Runs the turn script with session_action=ping, which does nothing else. If the script cannot run at all (an import error, "
-            "a missing script) this task fails and, because errors are not tolerated here, the loop stops at once instead of "
-            "repeating a pass that cannot work.", {"session_action": {"simple": "ping"}}, TURN_ID, False),
-        TURN_ID: _script_task(
-            TURN_ID, "Run one Guardian model turn",
-            "Runs one model turn and saves Guardian.Loop and Guardian.Step. A failure here is tolerated so the loop above can read "
-            "Guardian.Loop and decide.", _pass_arguments(), DONE_ID, True),
-        DONE_ID: _done(),
-    }
-    spec = {
-        "id": TURN_PLAYBOOK, "version": -1, "name": TURN_PLAYBOOK,
-        "description": "One pass of a Guardian model session, without any scheduling: a task runs GuardianReasoningTurn (the "
-                       "reasoning script made for sub-playbooks), which makes one model turn, runs the tools the model asks for "
-                       "through the security gate, saves the session state in Guardian.Loop and reports in Guardian.Step whether "
-                       "another turn is wanted. It is the body that 'Guardian Session (no scheduling)' repeats.",
-        "starttaskid": "0", "tasks": tasks, "view": _paper(), "inputs": _inputs(defaults, "false"),
-        "outputs": [{"contextPath": "Guardian.Step", "description": "The last pass's result: run_id, status (running, done, stopped, "
-                     "error, unknown), turns_run, continue, reason and elapsed_seconds.", "type": "unknown"}],
-        "fromversion": "6.10.0", "marketplaces": ["xsoar"]}
-    _layout(spec)
-    own_ids(spec)
-    return spec
-
-
-def _loop_condition(path: str, value: str) -> dict:
+def _context_condition(path: str, value: str) -> dict:
     return {"operator": "isEqualString", "left": {"value": {"simple": path}, "iscontext": True},
             "right": {"value": {"simple": value}}, "ignorecase": True}
 
 
-def build_session_playbook(defaults: dict | None, name: str = SESSION_PLAYBOOK, scope: str = "false", description: str = "",
-                           clear_context: bool = False) -> dict:
-    loop_next = PUBLISH_ID
-    first = CLEAR_ID if clear_context else RESET_ID
-    tasks = {
-        "0": _start(first),
-        RESET_ID: _script_task(
-            RESET_ID, "Reset the stored session state",
-            "Empties the List copy of the session state of this incident (guardian_loopstate_<incident id>), so that a new session "
-            "does not resume an earlier one. The context copy is cleared before this task.", {"session_action": {"simple": "reset"}},
-            LOOP_ID, True),
-        LOOP_ID: {
-            "id": LOOP_ID, "taskid": "", "type": "playbook",
-            "task": {"id": "", "version": -1, "name": "Run the session in a loop",
-                     "description": "Repeats '%s' until the session has ended. The exit condition reads the incident's own context."
-                                    % TURN_PLAYBOOK,
-                     "playbookName": TURN_PLAYBOOK, "type": "playbook", "iscommand": False, "brand": ""},
-            "nexttasks": {"#none#": [loop_next]}, "scriptarguments": _pass_arguments(), "separatecontext": False,
-            "continueonerror": False,
-            "loop": {"iscommand": False, "exitCondition": "", "wait": LOOP_PAUSE_SECONDS, "max": LOOP_MAX_PASSES,
-                     "builtincondition": [[_loop_condition("Guardian.Loop.status", "done"), _loop_condition("Guardian.Loop.status", "stopped"),
-                                           _loop_condition("Guardian.Loop.status", "error"), _loop_condition(CONTINUE_PATH, "false")]]},
-            "view": ""},
-        PUBLISH_ID: _script_task(
-            PUBLISH_ID, "Publish the final session state",
-            "Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server (up to three "
-            "attempts, 5 s apart), so that layouts and later tasks see the finished session even if the last turn's context write "
-            "was lost.", {"session_action": {"simple": "publish"}}, DONE_ID, True),
-        DONE_ID: _done(),
-    }
-    if clear_context:
-        tasks[CLEAR_ID] = {
-            "id": CLEAR_ID, "taskid": "", "type": "regular",
-            "task": {"id": "", "version": -1, "name": "Clear the previous session state",
-                     "description": "Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without "
-                                    "this the reasoning script refuses to start on an incident whose earlier session has a final status.",
-                     "script": "DeleteContext", "type": "regular", "iscommand": False, "brand": ""},
-            "nexttasks": {"#none#": [RESET_ID]},
-            "scriptarguments": {"key": {"simple": "Guardian.Loop,Guardian.Step"}, "subplaybook": {"simple": "no"}},
-            "separatecontext": False, "continueonerror": True, "continueonerrortype": "continue", "view": ""}
-    spec = {
-        "id": name, "version": -1, "name": name, "description": description, "starttaskid": "0", "tasks": tasks, "view": _paper(),
-        "inputs": _inputs(defaults, scope),
-        "outputs": [{"contextPath": "Guardian.Step", "description": "The last pass's result: run_id, status, turns_run, continue, "
-                     "reason and elapsed_seconds.", "type": "unknown"}],
-        "fromversion": "6.10.0", "marketplaces": ["xsoar"]}
+def _condition_task(ident: str, name: str, description: str, branches: list, default: str) -> dict:
+    """A condition task. ``branches`` is a list of ``(label, context path, value, target)``: the branch is taken when the path equals
+    the value. Every condition task of the generated playbooks tests one thing, so that nothing depends on how the server reads
+    several tests in one group."""
+    return {"id": ident, "taskid": "", "type": "condition",
+            "task": {"id": "", "version": -1, "name": name, "description": description, "type": "condition", "iscommand": False,
+                     "brand": ""},
+            "nexttasks": dict([(label, [target]) for label, _path, _value, target in branches] + [("#default#", [default])]),
+            "separatecontext": False,
+            "conditions": [{"label": label, "condition": [[_context_condition(path, value)]]} for label, path, value, _target in branches],
+            "view": ""}
+
+
+def _session_arguments() -> dict:
+    return {name: {"simple": "${inputs.%s}" % name} for name in SESSION_ARGS}
+
+
+def _inputs(keys, defaults: dict | None = None) -> list:
+    """The inputs of a session playbook. An input that is absent from ``defaults`` has none."""
+    defaults = defaults or {}
+    return [{"key": name, "value": {"simple": defaults[name]} if defaults.get(name) not in (None, "") else {}, "required": False,
+             "description": INPUT_DESCRIPTIONS[name], "playbookInputQuery": None} for name in keys]
+
+
+def _finish(spec: dict) -> dict:
     _layout(spec)
     own_ids(spec)
     return spec
 
 
+def build_turn_playbook(name: str = TURN_PLAYBOOK, description: str | None = None) -> dict:
+    wait_id, turn_ended_id = "13", "14"
+    tasks = {
+        "0": _start(TURN_ID),
+        TURN_ID: _script_task(
+            TURN_ID, "Run one Guardian model turn",
+            "Runs one model turn and saves Guardian.Loop and Guardian.Step. A failure here is tolerated so the loop above can read "
+            "Guardian.Loop and decide.",
+            dict(_session_arguments(), loop_max={"simple": "${inputs.loop_max}"}), CHECK_ID, True),
+        CHECK_ID: _script_task(
+            CHECK_ID, "Check whether the wait is over",
+            "Runs the turn script with session_action=check, which writes Guardian.Wait: resolved is no only while the session is still "
+            "waiting for an approval or an answer that nobody has given. A failure is tolerated and counts as a wait that is over.",
+            {"session_action": {"simple": "check"}}, "12", True),
+        "12": _condition_task(
+            "12", "Still waiting?",
+            "Continues to the wait task only when the check says that the wait is not over.",
+            [("waiting", "Guardian.Wait.resolved", "no", turn_ended_id)], DONE_ID),
+        turn_ended_id: _condition_task(
+            turn_ended_id, "Did the turn end waiting?",
+            "Guardian.Wait is left over from an earlier pass when the check failed, so the wait task is reached only when this turn also "
+            "ended waiting: a session that is not waiting is never parked.",
+            [("waiting", "Guardian.Loop.step.reason", "waiting", wait_id)], DONE_ID),
+        wait_id: _manual_task(
+            wait_id, "Wait for the approval or the analyst",
+            "The session is waiting for an approval or an answer. This task is completed, by its tag %s, when the approval is approved, "
+            "denied or expired, when the analyst answers, and when the session is stopped; then the next pass reads what happened. "
+            "Nothing runs while it waits. Completing it by hand ends the wait too." % WAIT_TAG, WAIT_TAG, DONE_ID),
+        DONE_ID: _done(),
+    }
+    spec = {
+        "id": name, "version": -1, "name": name,
+        "description": description or TURN_DESCRIPTION,
+        "starttaskid": "0", "tasks": tasks, "view": "", "inputs": _inputs(INPUT_ORDER + ("loop_max",)),
+        "outputs": [{"contextPath": "Guardian.Step", "description": "The last pass's result: run_id, status (running, done, stopped, "
+                     "error, unknown), turns_run, continue, reason and elapsed_seconds.", "type": "unknown"}],
+        "fromversion": "6.10.0", "marketplaces": ["xsoar"]}
+    return _finish(spec)
+
+
+def _status_check(ident: str, done_target: str, other_target: str) -> dict:
+    return _condition_task(
+        ident, "Did the session finish?",
+        "Continues only when the session ended done. A session that was stopped, ended in error or could not start leaves Guardian.Loop "
+        "without that status; the reason was posted to the War Room by the session itself.",
+        [("done", "Guardian.Loop.status", "done", done_target)], other_target)
+
+
+def build_session_playbook(name: str = SESSION_PLAYBOOK, description: str | None = None) -> dict:
+    started_id, driver_id, ended_id = "22", "26", "25"
+    tasks = {
+        "0": _start("24"),
+        "24": _script_task(
+            "24", "Clear the earlier session marker",
+            "Deletes Guardian.Session and Guardian.Wait, the answers of an earlier session. Without this a session that cannot begin "
+            "could be taken for the one before it.",
+            {"key": {"simple": "Guardian.Session,Guardian.Wait"}, "subplaybook": {"simple": "no"}}, "20", True, script="DeleteContext"),
+        "20": _script_task(
+            "20", "Begin the session",
+            "Chooses the driver (the driver input, else session_driver in guardian_settings, else loop) and writes it as Guardian.Session. "
+            "For the loop driver it also takes the session over: a new owner token and an empty state, or the stored state when resume is "
+            "true. It never fails the task: Guardian.Session.ok says whether the session could start.",
+            {"session_action": {"simple": "begin"}, "driver": {"simple": "${inputs.driver}"}, "resume": {"simple": "${inputs.resume}"}},
+            started_id, True),
+        started_id: _condition_task(
+            started_id, "Could the session start?",
+            "Continues only when the begin task says that the session started; otherwise the session does not run.",
+            [("started", "Guardian.Session.ok", "true", driver_id)], ended_id),
+        driver_id: _condition_task(
+            driver_id, "Which driver?",
+            "The loop driver repeats the pass playbook; the scheduled driver runs the reasoning script, which schedules its own turns. "
+            "Anything else does not run the session.",
+            [("loop", "Guardian.Session.driver", "loop", LOOP_ID), ("scheduled", "Guardian.Session.driver", "scheduled", "23")], ended_id),
+        LOOP_ID: {
+            "id": LOOP_ID, "taskid": "", "type": "playbook",
+            "task": {"id": "", "version": -1, "name": "Run the session in a loop",
+                     "description": "Repeats '%s' until the session has ended. The exit condition reads the incident's own context. The "
+                                    "loop must never reach its maximum (that ends the playbook as failed): the turn script ends the "
+                                    "session before it does." % TURN_PLAYBOOK,
+                     "playbookName": TURN_PLAYBOOK, "type": "playbook", "iscommand": False, "brand": ""},
+            "nexttasks": {"#none#": ["21"]},
+            "scriptarguments": dict(_session_arguments(), loop_max={"simple": str(LOOP_MAX_PASSES)}), "separatecontext": False,
+            "continueonerror": False,
+            "loop": {"iscommand": False, "exitCondition": "", "wait": LOOP_PAUSE_SECONDS, "max": LOOP_MAX_PASSES,
+                     "builtincondition": [[_context_condition("Guardian.Loop.status", "done"), _context_condition("Guardian.Loop.status", "stopped"),
+                                           _context_condition("Guardian.Loop.status", "error"), _context_condition(CONTINUE_PATH, "false")]]},
+            "view": ""},
+        "23": _script_task(
+            "23", "Run the session with scheduled commands",
+            "The scheduled driver: the reasoning script runs the whole session, scheduling its own next turn through the server until the "
+            "model concludes, a kill switch is thrown or the turn limit is reached.", _session_arguments(), "21", True, script=TICK),
+        "21": _script_task(
+            "21", "Publish the final session state",
+            "Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server (up to three "
+            "attempts, 5 s apart), so that layouts and later tasks see the finished session even if the last turn's context write "
+            "was lost. A session that did not end done gets one line in the War Room that says why.",
+            {"session_action": {"simple": "publish"}}, DONE_ID, True),
+        ended_id: _title(
+            ended_id, "Ended - the Guardian session could not start",
+            "The begin task could not start the session (see Guardian.Session.reason and the line it posted), so no model turn was run.",
+            DONE_ID),
+        DONE_ID: _done(),
+    }
+    spec = {
+        "id": name, "version": -1, "name": name, "description": description or SESSION_DESCRIPTION, "starttaskid": "0", "tasks": tasks,
+        "view": "", "inputs": _inputs(INPUT_ORDER + ("driver", "resume")),
+        "outputs": [
+            {"contextPath": "Guardian.Loop", "description": "The state of the session: status (running, done, stopped, error), the "
+             "conversation, the cost and the verdict or the triage block.", "type": "unknown"},
+            {"contextPath": "Guardian.Step", "description": "The last pass's result: run_id, status, turns_run, continue, reason and "
+             "elapsed_seconds.", "type": "unknown"},
+            {"contextPath": "Guardian.Session", "description": "How the session began: ok, driver (loop or scheduled), begun_at, resume "
+             "and, when ok is false, reason.", "type": "unknown"}],
+        "fromversion": "6.10.0", "marketplaces": ["xsoar"]}
+    return _finish(spec)
+
+
+def build_investigate_playbook(defaults: dict, source: dict, name: str = INVESTIGATE_PLAYBOOK, description: str | None = None) -> dict:
+    """``source`` is GuardianAgentLoop: its kill switch check, the condition after it and the Halted task are copied."""
+    check, condition, halted = (copy.deepcopy(source["tasks"][key]) for key in ("1", "2", "90"))
+    check["nexttasks"] = {"#none#": ["2"]}
+    condition["nexttasks"] = {"proceed": ["3"], "#default#": ["90"]}
+    tasks = {
+        "0": _start("1"),
+        "1": check,
+        "2": condition,
+        "90": halted,
+        "3": {"id": "3", "taskid": "", "type": "regular",
+              "task": {"id": "", "version": -1, "name": "Clear the previous session state",
+                       "description": "Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without "
+                                      "this the status check after the session could take an earlier session's status for this one's, "
+                                      "and the reasoning script refuses to start on an incident whose earlier session has a final status.",
+                       "script": "DeleteContext", "type": "regular", "iscommand": False, "brand": ""},
+              "nexttasks": {"#none#": ["4"]},
+              "scriptarguments": {"key": {"simple": "Guardian.Loop,Guardian.Step"}, "subplaybook": {"simple": "no"}},
+              "separatecontext": False, "continueonerror": True, "continueonerrortype": "continue", "view": ""},
+        "4": {"id": "4", "taskid": "", "type": "playbook",
+              "task": {"id": "", "version": -1, "name": "Run the investigation session",
+                       "description": "Runs the model session of this incident through '%s', which chooses the driver and ends the "
+                                      "session by itself." % SESSION_PLAYBOOK,
+                       "playbookName": SESSION_PLAYBOOK, "type": "playbook", "iscommand": False, "brand": ""},
+              "nexttasks": {"#none#": ["5"]}, "scriptarguments": _session_arguments(), "separatecontext": False,
+              "continueonerror": True, "continueonerrortype": "continue", "view": ""},
+        "5": _status_check("5", "6", "91"),
+        "91": _title("91", "Ended - the session did not finish",
+                     "The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the session."),
+        "6": _done("6"),
+    }
+    spec = {
+        "id": name, "version": -1, "name": name, "description": description or INVESTIGATE_DESCRIPTION, "starttaskid": "0",
+        "tasks": tasks, "view": "", "inputs": _inputs(INPUT_ORDER, dict(defaults, scope_to_incident="true", use_prebuilt="false")),
+        "outputs": [
+            {"contextPath": "Guardian.Loop", "description": "The state of the session: status (running, done, stopped, error), the "
+             "conversation, the cost and the verdict.", "type": "unknown"},
+            {"contextPath": "Guardian.Step", "description": "The last pass's result: run_id, status, turns_run, continue, reason and "
+             "elapsed_seconds.", "type": "unknown"}],
+        "fromversion": "6.10.0", "marketplaces": ["xsoar"]}
+    return _finish(spec)
+
+
+TURN_DESCRIPTION = (
+    "One pass of a Guardian model session under the loop driver: a task runs GuardianReasoningTurn (the reasoning script made for "
+    "sub-playbooks), which makes one model turn, runs the tools the model asks for through the security gate, saves the session state "
+    "and reports in Guardian.Loop.step whether another turn is wanted. A turn that ends waiting for an approval or an answer then "
+    "parks on a manual task tagged %s, after a check that the wait is not over already; whoever resolves the wait completes that task. "
+    "It is the body that 'Guardian Session' repeats." % WAIT_TAG)
+
 SESSION_DESCRIPTION = (
-    "A Guardian model session without command polling, as a sub-playbook. It takes the arguments of GuardianReasoningTick and is "
-    "meant to replace a GuardianReasoningTick task: it resets the stored copy of the session state, repeats '%s' with a 15 s pause "
-    "(each pass is one model turn, at most 100 passes) until the session is done, stopped or in error, then publishes the final "
-    "state into Guardian.Loop in the incident context and verifies it landed, so the tasks after it read Guardian.Loop as they do "
-    "after the tick. It does not clear the old Guardian.Loop; the calling playbook does that before it." % TURN_PLAYBOOK)
+    "A Guardian model session as a sub-playbook. It takes the arguments of GuardianReasoningTick and replaces a GuardianReasoningTick "
+    "task: it begins the session (which chooses the driver: the driver input, else session_driver in guardian_settings, else loop), then "
+    "either repeats '%s' with a short pause until the session has ended, at most %d passes, and publishes the final state into "
+    "Guardian.Loop (loop driver), or runs the reasoning script, which schedules its own turns (scheduled driver). A session that "
+    "could not begin does not run. It does not clear the old Guardian.Loop; the calling playbook does that before it, and checks "
+    "Guardian.Loop.status after it." % (TURN_PLAYBOOK, LOOP_MAX_PASSES))
 
 INVESTIGATE_DESCRIPTION = (
-    "Investigates THIS incident with a Guardian model session, without command polling: clears the old session state, then repeats "
-    "'%s' with a 15 s pause until the session is done, stopped or in error (at most 100 passes). The prompt, the skill and the "
-    "verdict block are those of the pack's per-incident investigation playbook (GuardianEvalInvestigate); scope_to_incident is "
-    "true, so the session reads only this incident. Start it with !setPlaybook name=\"%s\". Do not start it while another Guardian "
-    "session runs on the incident." % (TURN_PLAYBOOK, INVESTIGATE_PLAYBOOK))
+    "Investigates THIS incident with a Guardian model session: checks the kill switch, clears the old session state, runs '%s' and ends "
+    "at a task that says whether the session finished. The prompt, the skill and the verdict block are those of the pack's per-incident "
+    "investigation playbook (GuardianEvalInvestigate); scope_to_incident is true, so the session reads only this incident. Start it "
+    "with !setPlaybook name=\"%s\". Do not start it while another Guardian session runs on the incident."
+    % (SESSION_PLAYBOOK, INVESTIGATE_PLAYBOOK))
 
 
 def input_defaults(spec: dict) -> dict:
     return {item["key"]: (item.get("value") or {}).get("simple") for item in spec["inputs"]}
 
 
-# -- the copies of the originals -----------------------------------------------------------------------------------------------
+# -- the playbooks that start a session ----------------------------------------------------------------------------------------
 
 def tick_tasks(spec: dict) -> list:
     return [(ident, task) for ident, task in spec["tasks"].items() if (task.get("task") or {}).get("script") == TICK]
 
 
-def convert(spec: dict, name: str, rename: bool) -> dict:
-    """``spec`` with its GuardianReasoningTick task replaced by a call to the session playbook. With ``rename`` the result is the
-    copy "<name> (no scheduling)", and the main playbook's calls to the type playbooks call the copies. A playbook that no longer
-    has a tick task but already calls the session playbook is returned as it is (the originals, once converted)."""
+def session_calls(spec: dict) -> list:
+    return [(ident, task) for ident, task in spec["tasks"].items() if (task.get("task") or {}).get("playbookName") == SESSION_PLAYBOOK]
+
+
+def _refuse_unknown_arguments(name: str, task: dict) -> None:
+    unknown = set(task.get("scriptarguments") or {}) - set(SESSION_CALL_ARGS)
+    if unknown:
+        raise SystemExit("error: %s: the task that starts the session passes arguments the session playbook does not take: %s"
+                         % (name, sorted(unknown)))
+
+
+def convert(spec: dict, name: str, rename: bool = False) -> dict:
+    """``spec`` with its GuardianReasoningTick task replaced by a call to the session playbook, with the task's id, name, arguments,
+    next tasks and place unchanged. A playbook that already calls the session playbook is returned as it is. With ``rename`` the
+    result is the deprecated copy "<name> (no scheduling)": the main playbook's calls to the type playbooks call the copies, every
+    task has an id of its own, and the description says that the copy is deprecated."""
     spec = copy.deepcopy(spec)
     ticks = tick_tasks(spec)
-    if not ticks:
-        calls = [t for t in spec["tasks"].values() if (t.get("task") or {}).get("playbookName") == SESSION_PLAYBOOK]
-        if len(calls) != 1 or rename:
-            raise SystemExit("error: %s: expected exactly one %s task, found none, and it is not a converted playbook" % (name, TICK))
-        return spec
-    if len(ticks) != 1:
+    if len(ticks) > 1:
         raise SystemExit("error: %s: expected exactly one %s task, found %d" % (name, TICK, len(ticks)))
-    ident, task = ticks[0]
-    unknown = set(task.get("scriptarguments") or {}) - set(SESSION_ARGS)
-    if unknown:
-        raise SystemExit("error: %s: the tick task passes arguments the session playbook does not take: %s" % (name, sorted(unknown)))
-    inner = task["task"]
-    inner.pop("script", None)
-    inner.update({"playbookName": SESSION_PLAYBOOK, "type": "playbook", "iscommand": False, "brand": ""})
-    task["type"] = "playbook"
-    if rename and name == MAIN:
+    if ticks:
+        task = ticks[0][1]
+        _refuse_unknown_arguments(name, task)
+        inner = task["task"]
+        inner.pop("script", None)
+        inner.update({"playbookName": SESSION_PLAYBOOK, "type": "playbook", "iscommand": False, "brand": ""})
+        task["type"] = "playbook"
+    calls = session_calls(spec)
+    if len(calls) != 1:
+        raise SystemExit("error: %s: expected exactly one %s task, found none, and %d calls of %s: it is not a converted playbook"
+                         % (name, TICK, len(calls), SESSION_PLAYBOOK))
+    _refuse_unknown_arguments(name, calls[0][1])
+    if not rename:
+        return spec
+    if name == MAIN:
         called = 0
         for other in spec["tasks"].values():
             inner_other = other.get("task") or {}
             if other.get("type") == "playbook" and inner_other.get("playbookName") in TYPES:
                 old = inner_other["playbookName"]
-                inner_other["playbookName"] = old + SUFFIX
-                inner_other["name"] = inner_other.get("name", "").replace(old, old + SUFFIX)
+                inner_other["playbookName"] = deprecated_name(old)
+                inner_other["name"] = inner_other.get("name", "").replace(old, deprecated_name(old))
                 called += 1
         if called != len(TYPES):
             raise SystemExit("error: %s: expected %d type sub-playbook tasks, found %d" % (name, len(TYPES), called))
-    if rename:
-        spec["name"] = name + SUFFIX
-        if "id" in spec:
-            spec["id"] = name + SUFFIX
-        own_ids(spec, lambda key, task: task["taskid"])
-        spec["description"] = ("(No scheduling variant.) " + str(spec.get("description") or "").strip() +
-                               "\n\nThis copy has the same tasks as %s except that the model session runs through the sub-playbook '%s' "
-                               "(sub-playbook passes instead of command polling)%s. The original is untouched." % (
-                                   name, SESSION_PLAYBOOK, "; the type sub-playbooks it calls are the '(no scheduling)' copies"
-                                   if name == MAIN else ""))
+    spec["name"] = deprecated_name(name)
+    if "id" in spec:
+        spec["id"] = deprecated_name(name)
+    own_ids(spec, lambda key, task: task["taskid"])
+    spec["description"] = deprecated_description(name, spec.get("description"))
     return spec
+
+
+_TICK_SCRIPT_LINE = re.compile(r"""^      script:\s*['"]?%s['"]?\s*$""" % TICK)
+_TASK_KEY_LINE = re.compile(r"^  \S")
+
+
+def convert_text(text: str, name: str) -> str:
+    """The text of a starter with its tick task turned into a call of the session playbook, changing only the task's type, its
+    script line and its inner type, so that the rest of the file stays as the operator and the editor left it. A text without a tick
+    task is returned as it is."""
+    lines = text.split("\n")
+    hits = [i for i, line in enumerate(lines) if _TICK_SCRIPT_LINE.match(line)]
+    if not hits:
+        return text
+    if len(hits) != 1:
+        raise SystemExit("error: %s: expected exactly one %s task, found %d" % (name, TICK, len(hits)))
+    script = hits[0]
+    first = max(i for i in range(script) if _TASK_KEY_LINE.match(lines[i]))
+    outer = [i for i in range(first, script) if re.match(r"^    type:\s*regular\s*$", lines[i])]
+    inner = [i for i in range(script, len(lines)) if re.match(r"^      type:\s*regular\s*$", lines[i])]
+    if len(outer) != 1 or not inner:
+        raise SystemExit("error: %s: the %s task is not laid out the way convert_text reads it" % (name, TICK))
+    lines[outer[0]] = "    type: playbook"
+    lines[script] = "      playbookName: %s" % SESSION_PLAYBOOK
+    lines[inner[0]] = "      type: playbook"
+    converted = "\n".join(lines)
+    if yaml.safe_load(converted) != convert(yaml.safe_load(text), name):
+        raise SystemExit("error: %s: the text conversion and the data conversion of the %s task differ" % (name, TICK))
+    return converted
 
 
 # -- what the pack must hold ---------------------------------------------------------------------------------------------------
 
-def expected_files(root: pathlib.Path = REPO_ROOT, originals_use_new_mode: bool = ORIGINALS_USE_NEW_MODE) -> dict:
-    """``{path: text}`` for every file this script owns; the text is ``None`` for a file that must not exist."""
+def expected_files(root: pathlib.Path = REPO_ROOT) -> dict:
+    """``{path: text}`` for every file this script owns."""
     directory = playbooks_dir(root)
-    triage_defaults = input_defaults(load_playbook(root, "GuardianAgentLoop"))
-    investigate_defaults = input_defaults(load_playbook(root, "GuardianEvalInvestigate"))
-    files = {
-        directory / NEW_FILES[TURN_PLAYBOOK]: dump(build_turn_playbook(triage_defaults)),
-        directory / NEW_FILES[SESSION_PLAYBOOK]: dump(build_session_playbook(None, description=SESSION_DESCRIPTION)),
-        directory / NEW_FILES[INVESTIGATE_PLAYBOOK]: dump(build_session_playbook(
-            investigate_defaults, name=INVESTIGATE_PLAYBOOK, scope="true", description=INVESTIGATE_DESCRIPTION, clear_context=True)),
-    }
+    files, converted = {}, {}
+    for name in STARTERS:
+        path = directory / f"playbook-{name}.yml"
+        text = convert_text(path.read_text(), name)
+        converted[name] = convert(yaml.safe_load(text), name)
+        files[path] = text
+    investigate_defaults = input_defaults(converted["GuardianEvalInvestigate"])
+    turn, session = build_turn_playbook(), build_session_playbook()
+    investigate = build_investigate_playbook(investigate_defaults, converted["GuardianAgentLoop"])
+    for new_name, spec in ((TURN_PLAYBOOK, turn), (SESSION_PLAYBOOK, session), (INVESTIGATE_PLAYBOOK, investigate)):
+        files[directory / NEW_FILES[new_name]] = dump(spec)
+    files[directory / DEPRECATED_FILES[TURN_PLAYBOOK]] = dump(build_turn_playbook(
+        deprecated_name(TURN_PLAYBOOK), deprecated_description(TURN_PLAYBOOK, TURN_DESCRIPTION)))
+    files[directory / DEPRECATED_FILES[SESSION_PLAYBOOK]] = dump(build_session_playbook(
+        deprecated_name(SESSION_PLAYBOOK), deprecated_description(SESSION_PLAYBOOK, SESSION_DESCRIPTION)))
+    files[directory / DEPRECATED_FILES[INVESTIGATE_PLAYBOOK]] = dump(build_investigate_playbook(
+        investigate_defaults, converted["GuardianAgentLoop"], deprecated_name(INVESTIGATE_PLAYBOOK),
+        deprecated_description(INVESTIGATE_PLAYBOOK, INVESTIGATE_DESCRIPTION)))
     for name in [MAIN] + TYPES:
-        original = load_playbook(root, name)
-        copy_path = directory / copy_file_name(name)
-        if originals_use_new_mode:
-            files[directory / f"playbook-{name}.yml"] = dump(convert(original, name, rename=False))
-            files[copy_path] = None
-        else:
-            files[copy_path] = dump(convert(original, name, rename=True))
+        files[directory / copy_file_name(name)] = dump(convert(converted[name], name, rename=True))
     return files
 
 
-def stale_files(root: pathlib.Path = REPO_ROOT, originals_use_new_mode: bool = ORIGINALS_USE_NEW_MODE) -> list:
-    stale = []
-    for path, text in expected_files(root, originals_use_new_mode).items():
-        if text is None:
-            if path.exists():
-                stale.append(path)
-        elif not path.exists() or path.read_text() != text:
-            stale.append(path)
-    return stale
+def stale_files(root: pathlib.Path = REPO_ROOT) -> list:
+    return [path for path, text in expected_files(root).items() if not path.exists() or path.read_text() != text]
 
 
 def main(argv=None, root: pathlib.Path = REPO_ROOT) -> int:
@@ -404,11 +621,7 @@ def main(argv=None, root: pathlib.Path = REPO_ROOT) -> int:
         return 0
     written = 0
     for path, text in expected_files(root).items():
-        if text is None:
-            if path.exists():
-                path.unlink()
-                print("generate_session_playbooks.py: deleted %s" % path.relative_to(root))
-        elif not path.exists() or path.read_text() != text:
+        if not path.exists() or path.read_text() != text:
             path.write_text(text)
             written += 1
             print("generate_session_playbooks.py: wrote %s" % path.relative_to(root))

@@ -2,9 +2,9 @@ id: GuardianTriageAndInvestigateIncident (no scheduling)
 version: -1
 name: GuardianTriageAndInvestigateIncident (no scheduling)
 description: |-
-  (No scheduling variant.) Triages THIS XSOAR incident with a short model session, then runs a full investigation on it, acting on the triage answer by fixed rules, not by prose. The standard Guardian preparation (kill switch, job guard, incident routing, model profile, evidence packet, system prompt, tool list) is followed by one short triage session that ends with a fixed block (severity, type, confidence, analysis, recommendations, complexity). A program validates the block, with one repair call and then a fallback, and the playbook sets the incident's severity and phase (never its type or status), then chooses the investigation model, resolves its profile, gathers the evidence again for it and branches by type to a sub-playbook that collects read-only enrichment and runs a full model investigation with the same judging rules as an investigation run. The playbook writes the triage summary and the investigation conclusion as War Room notes and appends them to the incident's details in one delimited Guardian section (the original text is never changed). Containment and other state changes still wait for a human. Before the triage session, a deterministic check (no model) finds an incident that repeats a lower-numbered open incident of the same type, name and source on the same entities, writes a note and skips the model for it. A last task builds the structured Guardian report that the incident page draws (GuardianReportBuild); it never fails the playbook. The playbook GuardianAgentLoop ends with the same task.
+  Deprecated: kept for one release so that incident types pointing at it keep working. Use 'GuardianTriageAndInvestigateIncident'.
 
-  This copy has the same tasks as GuardianTriageAndInvestigateIncident except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling); the type sub-playbooks it calls are the '(no scheduling)' copies. The original is untouched.
+  Triages THIS XSOAR incident with a short model session, then runs a full investigation on it, acting on the triage answer by fixed rules, not by prose. The standard Guardian preparation (kill switch, job guard, incident routing, model profile, evidence packet, system prompt, tool list) is followed by one short triage session that ends with a fixed block (severity, type, confidence, analysis, recommendations, complexity). A program validates the block, with one repair call and then a fallback, and the playbook sets the incident's severity and phase (never its type or status), then chooses the investigation model, resolves its profile, gathers the evidence again for it and branches by type to a sub-playbook that collects read-only enrichment and runs a full model investigation with the same judging rules as an investigation run. The playbook writes the triage summary and the investigation conclusion as War Room notes and appends them to the incident's details in one delimited Guardian section (the original text is never changed). Containment and other state changes still wait for a human. Before the triage session, a deterministic check (no model) finds an incident that repeats a lower-numbered open incident of the same type, name and source on the same entities, writes a note and skips the model for it. A last task builds the structured Guardian report that the incident page draws (GuardianReportBuild); it never fails the playbook. The playbook GuardianAgentLoop ends with the same task.
 starttaskid: '0'
 tasks:
   '0':
@@ -581,13 +581,13 @@ tasks:
         ends with the triage block. Its turn limit is the triage_max_ticks input. It writes no case note, no memory row and
         no verdict field. The conclusion is left at Guardian.Loop.conclusion for the next task. If the session fails, the
         next task still runs and falls back to a generic path.'
+      playbookName: Guardian Session
       type: playbook
       iscommand: false
       brand: ''
-      playbookName: Guardian Session (no scheduling)
     nexttasks:
       '#none#':
-      - '15'
+      - '48'
     scriptarguments:
       prompt:
         simple: ${inputs.prompt}
@@ -901,7 +901,7 @@ tasks:
       brand: ''
     nexttasks:
       '#none#':
-      - '36'
+      - '50'
     scriptarguments:
       max_ticks:
         simple: ${Guardian.ModelChoiceCurrent.max_ticks}
@@ -931,7 +931,7 @@ tasks:
       brand: ''
     nexttasks:
       '#none#':
-      - '36'
+      - '50'
     scriptarguments:
       max_ticks:
         simple: ${Guardian.ModelChoiceCurrent.max_ticks}
@@ -961,7 +961,7 @@ tasks:
       brand: ''
     nexttasks:
       '#none#':
-      - '36'
+      - '50'
     scriptarguments:
       max_ticks:
         simple: ${Guardian.ModelChoiceCurrent.max_ticks}
@@ -991,7 +991,7 @@ tasks:
       brand: ''
     nexttasks:
       '#none#':
-      - '36'
+      - '50'
     scriptarguments:
       max_ticks:
         simple: ${Guardian.ModelChoiceCurrent.max_ticks}
@@ -1021,7 +1021,7 @@ tasks:
       brand: ''
     nexttasks:
       '#none#':
-      - '36'
+      - '50'
     scriptarguments:
       max_ticks:
         simple: ${Guardian.ModelChoiceCurrent.max_ticks}
@@ -1051,7 +1051,7 @@ tasks:
       brand: ''
     nexttasks:
       '#none#':
-      - '36'
+      - '50'
     scriptarguments:
       max_ticks:
         simple: ${Guardian.ModelChoiceCurrent.max_ticks}
@@ -1081,7 +1081,7 @@ tasks:
       brand: ''
     nexttasks:
       '#none#':
-      - '36'
+      - '50'
     scriptarguments:
       max_ticks:
         simple: ${Guardian.ModelChoiceCurrent.max_ticks}
@@ -1468,6 +1468,126 @@ tasks:
         "position": {
           "x": 1950,
           "y": 2805
+        }
+      }
+  '48':
+    id: '48'
+    taskid: f0e39464-c586-5301-844b-cdcc81f45343
+    type: condition
+    task:
+      id: f0e39464-c586-5301-844b-cdcc81f45343
+      version: -1
+      name: Was the triage session stopped?
+      description: Ends the playbook when the triage session was stopped. Any other result, an error included, goes on to
+        the validation of the triage answer, which falls back to a generic path; the reason was posted to the War Room by
+        the session itself.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#default#':
+      - '15'
+      stopped:
+      - '49'
+    separatecontext: false
+    conditions:
+    - label: stopped
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: stopped
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 800,
+          "y": 2152
+        }
+      }
+  '49':
+    id: '49'
+    taskid: 88a4dcc4-5c5c-5830-9905-120c7eb120e5
+    type: title
+    task:
+      id: 88a4dcc4-5c5c-5830-9905-120c7eb120e5
+      version: -1
+      name: Ended - the triage session was stopped
+      description: The triage session was stopped (the Stop button, !guardian-stop or the kill switch), so no triage was applied
+        and no investigation ran. The reason is in the War Room, posted by the session.
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1150,
+          "y": 2152
+        }
+      }
+  '50':
+    id: '50'
+    taskid: eee29fc9-c6d3-561e-834d-bcb895eaafc9
+    type: condition
+    task:
+      id: eee29fc9-c6d3-561e-834d-bcb895eaafc9
+      version: -1
+      name: Did the investigation finish?
+      description: Continues to the investigation conclusion only when the investigation session ended done. Anything else
+        (stopped, an error, a session that could not start) ends here; the reason was posted to the War Room by the session
+        itself.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#default#':
+      - '51'
+      done:
+      - '36'
+    separatecontext: false
+    conditions:
+    - label: done
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 1700,
+          "y": 3250
+        }
+      }
+  '51':
+    id: '51'
+    taskid: 7178ef80-b4a4-54a9-8f56-7c3da8577991
+    type: title
+    task:
+      id: 7178ef80-b4a4-54a9-8f56-7c3da8577991
+      version: -1
+      name: Ended - the investigation did not finish
+      description: The investigation session was stopped, ended in error or could not start. The reason is in the War Room,
+        posted by the session.
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 2110,
+          "y": 3250
         }
       }
 view: |-

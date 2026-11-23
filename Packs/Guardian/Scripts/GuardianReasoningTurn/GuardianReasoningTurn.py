@@ -9868,7 +9868,7 @@ def guardian_turn_begin(args, incident_id):
     `Guardian.Session` (and, when resuming, a stopped or errored `Guardian.Loop` made running again).
 
     Never raises and never returns an error entry: a session that cannot start must not put the incident's playbook into an error
-    state. A failure is `Guardian.Session {ok: false, driver, reason}`, the only context write, and one line that says why.
+    state. A failure is `Guardian.Session {ok: "false", driver, reason}` (`ok` is text, "true" or "false", so that a playbook condition compares it with a string operator), the only context write, and one line that says why.
     Returns the line to show."""
     driver = GUARDIAN_TURN_DEFAULT_DRIVER
     notes = []
@@ -9909,7 +9909,7 @@ def guardian_turn_begin(args, incident_id):
             mirror = dict(state) if state is not None else {"status": "running", "session_token": token, "driver": GUARDIAN_TURN_DRIVER,
                                                             "run_id": str(incident_id)}
             mirror["step"] = {"continue": mirror.get("status") not in GUARDIAN_TURN_FINAL_STATUSES, "reason": "begin"}
-        _GUARDIAN_TURN_TICK_WRITE("Session", {"ok": True, "driver": driver, "begun_at": begun_at, "resume": resume})
+        _GUARDIAN_TURN_TICK_WRITE("Session", {"ok": "true", "driver": driver, "begun_at": begun_at, "resume": resume})
         if driver == "scheduled":
             if reopened is not None:
                 _GUARDIAN_TURN_TICK_WRITE(GUARDIAN_LOOP_CONTEXT_KEY, reopened)
@@ -9921,9 +9921,9 @@ def guardian_turn_begin(args, incident_id):
 
 
 def guardian_turn_begin_failed(driver, reason, notes):
-    """`Guardian.Session {ok: false}` as the only context write of a `begin` that could not start the session, and its line."""
+    """`Guardian.Session {ok: "false"}` as the only context write of a `begin` that could not start the session, and its line."""
     try:
-        _GUARDIAN_TURN_TICK_WRITE("Session", {"ok": False, "driver": driver, "reason": reason})
+        _GUARDIAN_TURN_TICK_WRITE("Session", {"ok": "false", "driver": driver, "reason": reason})
     except Exception as ex:
         demisto.error("GuardianReasoningTurn: could not write Guardian.Session: {}".format(ex))
     return " ".join(notes + ["Guardian session could not begin: {}.".format(reason)])

@@ -119,7 +119,7 @@ STEP_OUTPUTS = [
     ("Guardian.Step.read_failures", "With reason state_unreadable: how many passes in a row could not read the session's List (the third ends the session).", "Number"),
     ("Guardian.Step.read_failures_total", "How many passes of the session could not read its List in all (the tenth ends the session). Carried forward by the passes that did read.", "Number"),
     ("Guardian.Step.waiting", "With reason waiting: what the session waits for, approval or analyst.", "String"),
-    ("Guardian.Session.ok", "session_action=begin: whether the session could start.", "Boolean"),
+    ("Guardian.Session.ok", "session_action=begin: whether the session could start, as the text \"true\" or \"false\" (text, so that a playbook condition compares it with a string operator).", "String"),
     ("Guardian.Session.driver", "session_action=begin: the driver of the session, loop or scheduled.", "String"),
     ("Guardian.Session.begun_at", "session_action=begin: when the session began (ISO-8601 UTC).", "String"),
     ("Guardian.Session.resume", "session_action=begin: whether the session took up an earlier one.", "Boolean"),

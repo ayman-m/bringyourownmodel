@@ -6316,18 +6316,20 @@ def test_playbooks_prepare_in_separate_tasks_and_keep_one_model_session_task():
         pb = yaml.safe_load((playbooks / "playbook-{}.yml".format(name)).read_text())
         tasks = pb["tasks"]
         scripts = {tid: t["task"].get("script") for tid, t in tasks.items() if t.get("type") == "regular"}
+        sessions = {tid: t for tid, t in tasks.items()
+                    if t.get("type") == "playbook" and t["task"].get("playbookName") == "Guardian Session"}
         order, cur = [], pb["starttaskid"]
         while True:  # walk the default path from start to the end
             nxt = tasks[cur].get("nexttasks") or {}
-            nxt_ids = nxt.get("#none#") or nxt.get("proceed") or nxt.get("#default#") or []
+            nxt_ids = nxt.get("#none#") or nxt.get("proceed") or nxt.get("done") or nxt.get("#default#") or []
             if not nxt_ids:
                 break
             cur = nxt_ids[0]
             order.append(tasks[cur]["task"].get("script") or tasks[cur]["task"]["name"])
         assert order == ["GuardianKillSwitchCheck", "Kill switch on?", "GuardianJobGuardCheck", "Job disabled?",
                          "GuardianModelProfileCheck", "GuardianPromptBuilder", "GuardianToolCatalogBuilder",
-                         "Preload skill?", "GuardianReasoningTick"] + (
-                             ["GuardianReportBuild"] if name == "GuardianAgentLoop" else []) + ["Done"], (name, order)
+                         "Preload skill?", "Run Guardian model session"] + (
+                             ["Did the session finish?", "GuardianReportBuild"] if name == "GuardianAgentLoop" else []) + ["Done"], (name, order)
         # the optional skill load: taken only when the skill input is set, never blocks the run, rejoins the session
         skill_cond = tasks["10"]
         assert skill_cond["nexttasks"] == {"#default#": ["8"], "skill": ["11"]}
@@ -6339,9 +6341,10 @@ def test_playbooks_prepare_in_separate_tasks_and_keep_one_model_session_task():
         assert load["task"]["script"] == "GuardianSkillRead" and load["continueonerror"] is True
         assert load["scriptarguments"]["name"] == {"simple": "${inputs.skill}"}
         assert load["nexttasks"] == {"#none#": ["8"]}
-        # exactly ONE task talks to the model: the whole session is one task
-        assert list(scripts.values()).count("GuardianReasoningTick") == 1
-        session = next(t for t in tasks.values() if t["task"].get("script") == "GuardianReasoningTick")
+        # exactly ONE task talks to the model: the whole session is one task, a call of the session playbook (the tick is run only
+        # inside that playbook)
+        assert list(sessions) == ["8"] and "GuardianReasoningTick" not in scripts.values()
+        session = sessions["8"]
         assert session["scriptarguments"]["use_prebuilt"] == {"simple": "true"}
         assert session["scriptarguments"]["prompt"] == {"simple": "${inputs.prompt}"}
         # the kill-switch and job-guard branches go on only on an explicit "true"; a missing value (a
@@ -6361,8 +6364,14 @@ def test_playbooks_prepare_in_separate_tasks_and_keep_one_model_session_task():
 
             tasks = copy.deepcopy(tasks)
             report = tasks.pop("12")
-            assert report["task"]["script"] == "GuardianReportBuild" and tasks["8"]["nexttasks"] == {"#none#": ["12"]}
+            (check_key,) = tasks["8"]["nexttasks"]["#none#"]  # the report is built only after a session that ended done
+            check = tasks.pop(check_key)
+            assert check["task"]["name"] == "Did the session finish?" and check["nexttasks"]["done"] == ["12"]
+            assert tasks.pop(check["nexttasks"]["#default#"][0])["type"] == "title"
+            assert report["task"]["script"] == "GuardianReportBuild"
             tasks["8"]["nexttasks"] = report["nexttasks"]
+            # a re-run of this playbook continues the earlier session (it has no clear task); the eval playbook starts afresh
+            assert tasks["8"]["scriptarguments"].pop("resume") == {"simple": "true"}
         # compared by task key, name and script: positions are the operator's, and the two playbooks each have task ids (uuids) of
         # their own on purpose (the server keeps one task per id)
         graphs.append({tid: {k: ({tk: tv for tk, tv in v.items() if tk not in ("id", "taskid")} if k == "task" else v)

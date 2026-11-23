@@ -2,9 +2,9 @@ id: GuardianTriageNetworkThreat (no scheduling)
 version: -1
 name: GuardianTriageNetworkThreat (no scheduling)
 description: |-
-  (No scheduling variant.) Triage branch for a network detection: command and control, scanning, an IDS, IPS or firewall alert, or suspicious traffic. Collects read-only enrichment for it (the address, domain and URL reputation (IP, Domain, URL, DBotScore), the internal endpoint that holds the address (Endpoint) and other incidents with the same address (foundIncidents)), adds it to the evidence packet, then runs a full investigation. Every lookup is skipped when its input is empty and continues on error; nothing here changes the incident, and the model session proposes actions and takes none.
+  Deprecated: kept for one release so that incident types pointing at it keep working. Use 'GuardianTriageNetworkThreat'.
 
-  This copy has the same tasks as GuardianTriageNetworkThreat except that the model session runs through the sub-playbook 'Guardian Session (no scheduling)' (sub-playbook passes instead of command polling). The original is untouched.
+  Triage branch for a network detection: command and control, scanning, an IDS, IPS or firewall alert, or suspicious traffic. Collects read-only enrichment for it (the address, domain and URL reputation (IP, Domain, URL, DBotScore), the internal endpoint that holds the address (Endpoint) and other incidents with the same address (foundIncidents)), adds it to the evidence packet, then runs a full investigation. Every lookup is skipped when its input is empty and continues on error; nothing here changes the incident, and the model session proposes actions and takes none.
 starttaskid: '0'
 tasks:
   '0':
@@ -426,13 +426,13 @@ tasks:
         still open, writes one case note and ends with the verdict block. Every tool call goes through the security gate;
         containment and other state changes wait for a human. It continues the incident''s run totals, so the incident shows
         the whole playbook run.'
+      playbookName: Guardian Session
       type: playbook
       iscommand: false
       brand: ''
-      playbookName: Guardian Session (no scheduling)
     nexttasks:
       '#none#':
-      - '14'
+      - '16'
     scriptarguments:
       prompt:
         simple: ${inputs.prompt}
@@ -503,6 +503,44 @@ tasks:
         "position": {
           "x": 450,
           "y": 2225
+        }
+      }
+  '16':
+    id: '16'
+    taskid: 2b413e22-6262-5583-9cf6-f5237066ead8
+    type: condition
+    task:
+      id: 2b413e22-6262-5583-9cf6-f5237066ead8
+      version: -1
+      name: Did the session finish?
+      description: Continues only when the session ended done. A session that was stopped, ended in error or could not start
+        leaves Guardian.Loop without that status; the reason was posted to the War Room by the session itself.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#default#':
+      - '15'
+      done:
+      - '14'
+    separatecontext: false
+    conditions:
+    - label: done
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 800,
+          "y": 2007
         }
       }
 view: |-

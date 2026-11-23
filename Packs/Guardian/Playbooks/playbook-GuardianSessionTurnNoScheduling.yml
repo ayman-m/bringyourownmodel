@@ -1,10 +1,10 @@
 id: Guardian Session Turn (no scheduling)
 version: -1
 name: Guardian Session Turn (no scheduling)
-description: 'One pass of a Guardian model session, without any scheduling: a task runs GuardianReasoningTurn (the reasoning
-  script made for sub-playbooks), which makes one model turn, runs the tools the model asks for through the security gate,
-  saves the session state in Guardian.Loop and reports in Guardian.Step whether another turn is wanted. It is the body that
-  ''Guardian Session (no scheduling)'' repeats.'
+description: |-
+  Deprecated: kept for one release so that incident types pointing at it keep working. Use 'Guardian Session Turn'.
+
+  One pass of a Guardian model session under the loop driver: a task runs GuardianReasoningTurn (the reasoning script made for sub-playbooks), which makes one model turn, runs the tools the model asks for through the security gate, saves the session state and reports in Guardian.Loop.step whether another turn is wanted. A turn that ends waiting for an approval or an answer then parks on a manual task tagged guardian-wait, after a check that the wait is not over already; whoever resolves the wait completes that task. It is the body that 'Guardian Session' repeats.
 starttaskid: '0'
 tasks:
   '0':
@@ -20,42 +20,13 @@ tasks:
       description: ''
     nexttasks:
       '#none#':
-      - '10'
-    separatecontext: false
-    view: |-
-      {
-        "position": {
-          "x": 450,
-          "y": 50
-        }
-      }
-  '10':
-    id: '10'
-    taskid: 84e97a67-6c01-57eb-b64e-59aab82844d3
-    type: regular
-    task:
-      id: 84e97a67-6c01-57eb-b64e-59aab82844d3
-      version: -1
-      name: Check that the turn script loads
-      description: Runs the turn script with session_action=ping, which does nothing else. If the script cannot run at all
-        (an import error, a missing script) this task fails and, because errors are not tolerated here, the loop stops at
-        once instead of repeating a pass that cannot work.
-      script: GuardianReasoningTurn
-      type: regular
-      iscommand: false
-      brand: ''
-    scriptarguments:
-      session_action:
-        simple: ping
-    nexttasks:
-      '#none#':
       - '1'
     separatecontext: false
     view: |-
       {
         "position": {
           "x": 450,
-          "y": 225
+          "y": 50
         }
       }
   '1':
@@ -87,9 +58,42 @@ tasks:
         simple: ${inputs.max_ticks}
       continue_run_totals:
         simple: ${inputs.continue_run_totals}
+      loop_max:
+        simple: ${inputs.loop_max}
     nexttasks:
       '#none#':
-      - '2'
+      - '11'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '11':
+    id: '11'
+    taskid: 1de990e9-7750-51af-a40f-e642419bc018
+    type: regular
+    task:
+      id: 1de990e9-7750-51af-a40f-e642419bc018
+      version: -1
+      name: Check whether the wait is over
+      description: 'Runs the turn script with session_action=check, which writes Guardian.Wait: resolved is no only while
+        the session is still waiting for an approval or an answer that nobody has given. A failure is tolerated and counts
+        as a wait that is over.'
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: check
+    nexttasks:
+      '#none#':
+      - '12'
     separatecontext: false
     view: |-
       {
@@ -100,6 +104,108 @@ tasks:
       }
     continueonerror: true
     continueonerrortype: continue
+  '12':
+    id: '12'
+    taskid: 383330e4-f934-5fc0-8393-424e4c9ff774
+    type: condition
+    task:
+      id: 383330e4-f934-5fc0-8393-424e4c9ff774
+      version: -1
+      name: Still waiting?
+      description: Continues to the wait task only when the check says that the wait is not over.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      waiting:
+      - '14'
+      '#default#':
+      - '2'
+    separatecontext: false
+    conditions:
+    - label: waiting
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Wait.resolved
+            iscontext: true
+          right:
+            value:
+              simple: 'no'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+  '14':
+    id: '14'
+    taskid: 1d8afc0d-2dfb-5bd8-adb5-c5091d2e179c
+    type: condition
+    task:
+      id: 1d8afc0d-2dfb-5bd8-adb5-c5091d2e179c
+      version: -1
+      name: Did the turn end waiting?
+      description: 'Guardian.Wait is left over from an earlier pass when the check failed, so the wait task is reached only
+        when this turn also ended waiting: a session that is not waiting is never parked.'
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      waiting:
+      - '13'
+      '#default#':
+      - '2'
+    separatecontext: false
+    conditions:
+    - label: waiting
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.step.reason
+            iscontext: true
+          right:
+            value:
+              simple: waiting
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+  '13':
+    id: '13'
+    taskid: dd17727b-a9da-5768-bf18-9285dde02e61
+    type: regular
+    task:
+      id: dd17727b-a9da-5768-bf18-9285dde02e61
+      version: -1
+      name: Wait for the approval or the analyst
+      description: The session is waiting for an approval or an answer. This task is completed, by its tag guardian-wait,
+        when the approval is approved, denied or expired, when the analyst answers, and when the session is stopped; then
+        the next pass reads what happened. Nothing runs while it waits. Completing it by hand ends the wait too.
+      tags:
+      - guardian-wait
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 925
+        }
+      }
   '2':
     id: '2'
     taskid: 4c4c8849-7476-5aea-b080-9d4d0b8a007b
@@ -116,7 +222,7 @@ tasks:
       {
         "position": {
           "x": 450,
-          "y": 575
+          "y": 1100
         }
       }
 view: |-
@@ -124,7 +230,7 @@ view: |-
     "linkLabelsPosition": {},
     "paper": {
       "dimensions": {
-        "height": 385,
+        "height": 1225,
         "width": 380,
         "x": 450,
         "y": 50
@@ -133,29 +239,18 @@ view: |-
   }
 inputs:
 - key: prompt
-  value:
-    simple: 'You are the SOC intake triage agent. Load the xsoar_case_triage skill first. Find the most urgent OPEN incidents
-      (active status, approaching or breaching SLA, high/critical severity) using SearchIncidentsV2 / getIncidents -- ALWAYS
-      pass a small page size (10-20) and a narrowing filter (severity/status/query); never fetch the entire open-incident
-      queue in one call, a busy tenant can hold hundreds of open incidents and an unbounded query is slow and wastes budget.
-      For the top few, read the War Room (getEntries), enrich any indicators (ip/domain/url/file/whois) -- prefer these manual
-      reputation commands over relying on stale auto-extraction enrichment, since they bypass the ~3-day indicator-enrichment
-      cache and give a fresher verdict -- and produce a concise triage assessment per incident (severity justification, suspected
-      verdict, recommended next action). This is READ-ONLY triage: recommend, do not mutate or close anything. Narrate a ranked
-      triage summary to the War Room.'
+  value: {}
   required: false
   description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
     stored session.
   playbookInputQuery: null
 - key: skill
-  value:
-    simple: xsoar_case_triage
+  value: {}
   required: false
   description: Optional skill name for the session (see guardian_skills_index).
   playbookInputQuery: null
 - key: scope_to_incident
-  value:
-    simple: 'false'
+  value: {}
   required: false
   description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
     refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
@@ -177,11 +272,16 @@ inputs:
     at zero. Used for an investigation session that follows a triage session on the same incident.'
   playbookInputQuery: null
 - key: use_prebuilt
-  value:
-    simple: 'false'
+  value: {}
   required: false
-  description: GuardianAgentLoop sets this to true because its earlier tasks build the system prompt and the tool list. These
-    playbooks have no such tasks, so the first turn builds them itself (false). Leave it false.
+  description: 'true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built.
+    false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.'
+  playbookInputQuery: null
+- key: loop_max
+  value: {}
+  required: false
+  description: The most passes the loop that calls this playbook may make (its max). The turn script ends the session before
+    the loop would reach it.
   playbookInputQuery: null
 outputs:
 - contextPath: Guardian.Step

@@ -1,11 +1,10 @@
 id: Guardian Investigate This Incident (no scheduling)
 version: -1
 name: Guardian Investigate This Incident (no scheduling)
-description: 'Investigates THIS incident with a Guardian model session, without command polling: clears the old session state,
-  then repeats ''Guardian Session Turn (no scheduling)'' with a 15 s pause until the session is done, stopped or in error
-  (at most 100 passes). The prompt, the skill and the verdict block are those of the pack''s per-incident investigation playbook
-  (GuardianEvalInvestigate); scope_to_incident is true, so the session reads only this incident. Start it with !setPlaybook
-  name="Guardian Investigate This Incident (no scheduling)". Do not start it while another Guardian session runs on the incident.'
+description: |-
+  Deprecated: kept for one release so that incident types pointing at it keep working. Use 'Guardian Investigate This Incident'.
+
+  Investigates THIS incident with a Guardian model session: checks the kill switch, clears the old session state, runs 'Guardian Session' and ends at a task that says whether the session finished. The prompt, the skill and the verdict block are those of the pack's per-incident investigation playbook (GuardianEvalInvestigate); scope_to_incident is true, so the session reads only this incident. Start it with !setPlaybook name="Guardian Investigate This Incident". Do not start it while another Guardian session runs on the incident.
 starttaskid: '0'
 tasks:
   '0':
@@ -21,7 +20,7 @@ tasks:
       description: ''
     nexttasks:
       '#none#':
-      - '3'
+      - '1'
     separatecontext: false
     view: |-
       {
@@ -30,27 +29,63 @@ tasks:
           "y": 50
         }
       }
-  '20':
-    id: '20'
-    taskid: e93f23e5-3386-5559-b4f0-227912eb8112
+  '1':
+    id: '1'
+    taskid: 5f69ecc8-8cb4-5644-a61f-deabfa1892a3
     type: regular
     task:
-      id: e93f23e5-3386-5559-b4f0-227912eb8112
+      id: 5f69ecc8-8cb4-5644-a61f-deabfa1892a3
       version: -1
-      name: Reset the stored session state
-      description: Empties the List copy of the session state of this incident (guardian_loopstate_<incident id>), so that
-        a new session does not resume an earlier one. The context copy is cleared before this task.
-      script: GuardianReasoningTurn
+      name: Check kill switch
+      description: Reads guardian_kill_switch. Read-only; a failed read lets the run continue (fail-open). The reasoning loop
+        re-checks the switch on every tick, so a switch thrown mid-run still halts it.
+      script: GuardianKillSwitchCheck
       type: regular
       iscommand: false
       brand: ''
-    scriptarguments:
-      session_action:
-        simple: reset
     nexttasks:
       '#none#':
-      - '1'
+      - '2'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+  '2':
+    id: '2'
+    taskid: 5ffc4b62-e1e9-5c35-94df-710976111c04
+    type: condition
+    task:
+      id: 5ffc4b62-e1e9-5c35-94df-710976111c04
+      version: -1
+      name: Kill switch on?
+      description: Ends the playbook at the Halted task when the kill switch is on.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      proceed:
+      - '3'
+      '#default#':
+      - '90'
+    separatecontext: false
+    conditions:
+    - label: proceed
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Preflight.KillSwitch.proceed
+            iscontext: true
+          right:
+            value:
+              simple: 'true'
+          ignorecase: true
     view: |-
       {
         "position": {
@@ -58,25 +93,79 @@ tasks:
           "y": 400
         }
       }
+  '90':
+    id: '90'
+    taskid: bc71ec6c-3ccc-50d6-8d37-32ee8fb9b26f
+    type: title
+    task:
+      id: bc71ec6c-3ccc-50d6-8d37-32ee8fb9b26f
+      version: -1
+      name: Halted - kill switch is on or could not be checked
+      type: title
+      iscommand: false
+      brand: ''
+      description: 'The Guardian kill switch is on, or the check could not be completed, so no model session was started.
+        Open the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch state=off
+        (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task''s error says what) and
+        start a new run.'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1250,
+          "y": 575
+        }
+      }
+  '3':
+    id: '3'
+    taskid: 7453a629-1b22-5a07-b1a4-6f5b55cbdf4e
+    type: regular
+    task:
+      id: 7453a629-1b22-5a07-b1a4-6f5b55cbdf4e
+      version: -1
+      name: Clear the previous session state
+      description: Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without this
+        the status check after the session could take an earlier session's status for this one's, and the reasoning script
+        refuses to start on an incident whose earlier session has a final status.
+      script: DeleteContext
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '4'
+    scriptarguments:
+      key:
+        simple: Guardian.Loop,Guardian.Step
+      subplaybook:
+        simple: 'no'
+    separatecontext: false
     continueonerror: true
     continueonerrortype: continue
-  '1':
-    id: '1'
-    taskid: 5f69ecc8-8cb4-5644-a61f-deabfa1892a3
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+  '4':
+    id: '4'
+    taskid: f24c8e6d-e78d-5f0a-9705-2b21abece14b
     type: playbook
     task:
-      id: 5f69ecc8-8cb4-5644-a61f-deabfa1892a3
+      id: f24c8e6d-e78d-5f0a-9705-2b21abece14b
       version: -1
-      name: Run the session in a loop
-      description: Repeats 'Guardian Session Turn (no scheduling)' until the session has ended. The exit condition reads the
-        incident's own context.
-      playbookName: Guardian Session Turn (no scheduling)
+      name: Run the investigation session
+      description: Runs the model session of this incident through 'Guardian Session', which chooses the driver and ends the
+        session by itself.
+      playbookName: Guardian Session
       type: playbook
       iscommand: false
       brand: ''
     nexttasks:
       '#none#':
-      - '21'
+      - '5'
     scriptarguments:
       prompt:
         simple: ${inputs.prompt}
@@ -93,13 +182,37 @@ tasks:
       continue_run_totals:
         simple: ${inputs.continue_run_totals}
     separatecontext: false
-    continueonerror: false
-    loop:
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+  '5':
+    id: '5'
+    taskid: facd0175-5878-5a2e-8536-dddbc009d00d
+    type: condition
+    task:
+      id: facd0175-5878-5a2e-8536-dddbc009d00d
+      version: -1
+      name: Did the session finish?
+      description: Continues only when the session ended done. A session that was stopped, ended in error or could not start
+        leaves Guardian.Loop without that status; the reason was posted to the War Room by the session itself.
+      type: condition
       iscommand: false
-      exitCondition: ''
-      wait: 15
-      max: 100
-      builtincondition:
+      brand: ''
+    nexttasks:
+      done:
+      - '6'
+      '#default#':
+      - '91'
+    separatecontext: false
+    conditions:
+    - label: done
+      condition:
       - - operator: isEqualString
           left:
             value:
@@ -109,77 +222,40 @@ tasks:
             value:
               simple: done
           ignorecase: true
-        - operator: isEqualString
-          left:
-            value:
-              simple: Guardian.Loop.status
-            iscontext: true
-          right:
-            value:
-              simple: stopped
-          ignorecase: true
-        - operator: isEqualString
-          left:
-            value:
-              simple: Guardian.Loop.status
-            iscontext: true
-          right:
-            value:
-              simple: error
-          ignorecase: true
-        - operator: isEqualString
-          left:
-            value:
-              simple: Guardian.Loop.step.continue
-            iscontext: true
-          right:
-            value:
-              simple: 'false'
-          ignorecase: true
     view: |-
       {
         "position": {
           "x": 450,
-          "y": 575
+          "y": 925
         }
       }
-  '21':
-    id: '21'
-    taskid: c805620d-5f4a-5a62-b244-9f87359cb131
-    type: regular
+  '91':
+    id: '91'
+    taskid: b8b5c94c-e020-59ee-9aef-53468e424452
+    type: title
     task:
-      id: c805620d-5f4a-5a62-b244-9f87359cb131
+      id: b8b5c94c-e020-59ee-9aef-53468e424452
       version: -1
-      name: Publish the final session state
-      description: Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server
-        (up to three attempts, 5 s apart), so that layouts and later tasks see the finished session even if the last turn's
-        context write was lost.
-      script: GuardianReasoningTurn
-      type: regular
+      name: Ended - the session did not finish
+      description: The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the
+        session.
+      type: title
       iscommand: false
       brand: ''
-    scriptarguments:
-      session_action:
-        simple: publish
-    nexttasks:
-      '#none#':
-      - '2'
     separatecontext: false
     view: |-
       {
         "position": {
-          "x": 450,
-          "y": 750
+          "x": 850,
+          "y": 1100
         }
       }
-    continueonerror: true
-    continueonerrortype: continue
-  '2':
-    id: '2'
-    taskid: 5ffc4b62-e1e9-5c35-94df-710976111c04
+  '6':
+    id: '6'
+    taskid: 7d83840f-cb83-5dbc-a97e-4e73c1df787e
     type: title
     task:
-      id: 5ffc4b62-e1e9-5c35-94df-710976111c04
+      id: 7d83840f-cb83-5dbc-a97e-4e73c1df787e
       version: -1
       name: Done
       type: title
@@ -190,39 +266,7 @@ tasks:
       {
         "position": {
           "x": 450,
-          "y": 925
-        }
-      }
-  '3':
-    id: '3'
-    taskid: 7453a629-1b22-5a07-b1a4-6f5b55cbdf4e
-    type: regular
-    task:
-      id: 7453a629-1b22-5a07-b1a4-6f5b55cbdf4e
-      version: -1
-      name: Clear the previous session state
-      description: Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without this
-        the reasoning script refuses to start on an incident whose earlier session has a final status.
-      script: DeleteContext
-      type: regular
-      iscommand: false
-      brand: ''
-    nexttasks:
-      '#none#':
-      - '20'
-    scriptarguments:
-      key:
-        simple: Guardian.Loop,Guardian.Step
-      subplaybook:
-        simple: 'no'
-    separatecontext: false
-    continueonerror: true
-    continueonerrortype: continue
-    view: |-
-      {
-        "position": {
-          "x": 450,
-          "y": 225
+          "y": 1100
         }
       }
 view: |-
@@ -230,8 +274,8 @@ view: |-
     "linkLabelsPosition": {},
     "paper": {
       "dimensions": {
-        "height": 385,
-        "width": 380,
+        "height": 1225,
+        "width": 1180,
         "x": 450,
         "y": 50
       }
@@ -281,10 +325,13 @@ inputs:
   value:
     simple: 'false'
   required: false
-  description: GuardianAgentLoop sets this to true because its earlier tasks build the system prompt and the tool list. These
-    playbooks have no such tasks, so the first turn builds them itself (false). Leave it false.
+  description: 'true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built.
+    false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.'
   playbookInputQuery: null
 outputs:
+- contextPath: Guardian.Loop
+  description: 'The state of the session: status (running, done, stopped, error), the conversation, the cost and the verdict.'
+  type: unknown
 - contextPath: Guardian.Step
   description: 'The last pass''s result: run_id, status, turns_run, continue, reason and elapsed_seconds.'
   type: unknown
