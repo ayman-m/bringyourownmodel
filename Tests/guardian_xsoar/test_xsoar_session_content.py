@@ -185,6 +185,32 @@ def test_the_generated_investigate_playbook_clears_the_loop_state_before_the_ses
     assert doc["tasks"][clear]["scriptarguments"]["key"]["simple"] == "Guardian.Loop,Guardian.Step" and key not in _reachable_without(doc, clear)
 
 
+def test_the_resume_playbook_continues_the_stored_session_so_it_clears_nothing_and_passes_resume():
+    """A person cannot give `!setPlaybook` an input, so this playbook is how a stopped or failed session is continued by hand. A task
+    that deleted Guardian.Loop (or the session's List) before the session would turn the continuation into a new session."""
+    doc = _playbook("GuardianResumeSession")
+    assert doc["name"] == "Guardian Resume Session" and doc["id"] == doc["name"] and doc["inputs"] == []
+    assert not [t for t in doc["tasks"].values() if t["task"].get("script") in ("DeleteContext", "deleteContext")]
+    assert "Guardian.Loop" not in json.dumps([t.get("scriptarguments") for t in doc["tasks"].values()])
+    key, session = _only_session(doc)
+    arguments = {name: value["simple"] for name, value in session["scriptarguments"].items()}
+    assert arguments == {"prompt": "(continue the stored session)", "scope_to_incident": "true", "resume": "only"}
+    check, label, value, branches = _status_check(doc, session)
+    assert (label, value) == ("done", "done") and doc["tasks"][branches["done"][0]]["task"]["name"] == "Done"
+    assert doc["tasks"][branches["#default#"][0]]["task"]["name"] == "Ended - the session did not finish"
+    # the kill switch is checked first, as in the playbook that starts an investigation by hand
+    assert doc["tasks"][doc["tasks"]["0"]["nexttasks"]["#none#"][0]]["task"]["script"] == "GuardianKillSwitchCheck"
+
+
+def test_the_resume_playbook_has_task_ids_that_no_other_playbook_uses():
+    resume = _playbook("GuardianResumeSession")
+    ids = {t["taskid"] for t in resume["tasks"].values()}
+    assert all(t["taskid"] == t["task"]["id"] for t in resume["tasks"].values()) and len(ids) == len(resume["tasks"])
+    for name, doc in _all().items():
+        if doc["name"] != resume["name"]:
+            assert not ids & ({t["taskid"] for t in doc["tasks"].values()} | {t["task"]["id"] for t in doc["tasks"].values()}), name
+
+
 def test_the_tasks_added_after_the_session_have_a_view_a_task_id_of_their_own_and_no_two_tasks_share_a_place():
     for name in STARTERS:
         doc = _playbook(name)
@@ -210,7 +236,7 @@ TEXT_VALUES = {
 #: turn that leaves no final status.
 BOOLEAN_EXIT_VALUE = "Guardian.Loop.step.continue"
 SESSION_PLAYBOOK_FILES = ["GuardianSession", "GuardianSessionNoScheduling", "GuardianSessionTurn", "GuardianSessionTurnNoScheduling",
-                          "GuardianInvestigateThisIncident", "GuardianInvestigateThisIncidentNoScheduling"]
+                          "GuardianInvestigateThisIncident", "GuardianInvestigateThisIncidentNoScheduling", "GuardianResumeSession"]
 
 
 def _tests_of(doc):

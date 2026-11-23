@@ -619,7 +619,7 @@ PREFLIGHT_CHECKS = {"GuardianKillSwitchCheck": "Guardian.Preflight.KillSwitch.pr
 #: Every playbook that runs one of them, and how many times.
 CHECKED_PLAYBOOKS = {"GuardianAgentLoop": 2, "GuardianEvalInvestigate": 2, "GuardianModelAdaptation": 1, "GuardianTriageAndInvestigateIncident": 3,
          "GuardianTriageAndInvestigateIncidentNoScheduling": 3, "Guardian Investigate This Incident": 1,
-         "Guardian Investigate This IncidentNoScheduling": 1}
+         "Guardian Investigate This IncidentNoScheduling": 1, "Guardian Resume Session": 1}
 
 
 def _mentions_preflight_with_a_transformer(node):

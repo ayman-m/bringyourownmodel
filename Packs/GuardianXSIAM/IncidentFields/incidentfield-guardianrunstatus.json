@@ -1,0 +1,16 @@
+{
+    "id": "incident_guardianrunstatus",
+    "version": -1,
+    "cliName": "guardianrunstatus",
+    "name": "Guardian Run Status",
+    "type": "shortText",
+    "group": 0,
+    "hidden": false,
+    "associatedToAll": true,
+    "systemAssociatedTypes": null,
+    "unmapped": false,
+    "content": true,
+    "system": false,
+    "fromVersion": "6.10.0",
+    "isReadOnly": false
+}

@@ -1353,3 +1353,93 @@ def test_a_model_error_is_recognised_behind_the_brand_and_instance_prefix(prefix
     assert unsupported["status"] == "WARN" and unsupported["problem"] == "model_selection_unsupported"
     other = hc.guardian_hc_model_error("Model", "Routed model ghost", prefix + "connection refused", True)
     assert other["status"] == "FAIL" and other["problem"] != "model_not_available"
+
+
+# --- the session fields, the stop command and the settings of a session -------------------------------------------------------------
+
+
+def _settings_with(tenant, **changes):
+    data = json.loads(tenant.lists["guardian_settings"])
+    data.update(changes)
+    tenant.lists["guardian_settings"] = json.dumps(data)
+
+
+def test_the_manifest_has_the_stop_command_and_the_two_run_status_fields(tenant):
+    assert "guardian-stop" in hc.GUARDIAN_HC_SCRIPTS and {"guardianrunstatus", "guardianheartbeat"} <= set(hc.GUARDIAN_HC_FIELDS)
+    tenant.scripts.remove("guardian-stop")
+    tenant.fields.remove("guardianrunstatus")
+    rows = by_name(run({})[0])
+    assert rows["Automations"]["status"] == "FAIL" and "guardian-stop" in rows["Automations"]["detail"]
+    assert rows["Incident fields"]["status"] == "FAIL" and "guardianrunstatus" in rows["Incident fields"]["detail"]
+
+
+def test_the_settings_must_carry_the_wait_time_of_a_question(tenant):
+    data = json.loads(tenant.lists["guardian_settings"])
+    del data["awaiting_minutes"]
+    tenant.lists["guardian_settings"] = json.dumps(data)
+    row = by_name(run({})[0])["Settings, policy and approvals"]
+    assert row["status"] == "FAIL" and "awaiting_minutes" in row["detail"]
+
+
+def test_issue_fields_that_are_switched_off_are_a_warn_that_names_the_consequence(tenant):
+    assert "Run status fields" not in by_name(run({})[0])
+    _settings_with(tenant, incident_fields_enabled=False)
+    row = by_name(run({})[0])["Run status fields"]
+    assert row["status"] == "WARN" and row["problem"] == "incident_fields_off"
+    assert "watchdog" in row["detail"] and "run status field is empty" in row["detail"] and "cannot tell" not in row["detail"]
+    cause = hc.GUARDIAN_HC_PROBLEMS["incident_fields_off"][0]
+    assert "!guardian-stop still works" in cause and "cannot tell a dead session from a live one" not in cause
+    results = run({})[0]
+    make_problem_keys_known(results)
+
+
+def test_the_state_lists_of_sessions_are_not_unknown_lists(tenant):
+    tenant.list_names = sorted(set(tenant.lists) | {"guardian_audit", "guardian_memory", "guardian_loopstate_77", "guardian_loopstate_9001"})
+    assert "Lists (extra)" not in by_name(run({})[0])
+    assert "guardian_loopstate_" in hc.GUARDIAN_HC_OPERATOR_LIST_PREFIXES
+
+
+@pytest.mark.parametrize("value", ["loop", "scheduled", "LOOP"])
+def test_a_valid_session_driver_is_not_a_warn(tenant, value):
+    _settings_with(tenant, session_driver=value)
+    assert "Session driver" not in by_name(run({})[0])
+
+
+@pytest.mark.parametrize("value", ["turbo", "", "polling"])
+def test_a_session_driver_that_is_neither_loop_nor_scheduled_is_a_warn(tenant, value):
+    _settings_with(tenant, session_driver=value)
+    row = by_name(run({})[0])["Session driver"]
+    assert row["status"] == "WARN" and row["problem"] == "session_driver_invalid" and "neither loop nor scheduled" in row["detail"]
+
+
+def test_the_session_driver_must_be_in_the_settings(tenant):
+    data = json.loads(tenant.lists["guardian_settings"])
+    del data["session_driver"]
+    tenant.lists["guardian_settings"] = json.dumps(data)
+    row = by_name(run({})[0])["Settings, policy and approvals"]
+    assert row["status"] == "FAIL" and "session_driver" in row["detail"]
+
+
+def _types_running(tenant, **playbooks):
+    rows = [{"id": name, "name": name, "playbookId": playbook} for name, playbook in playbooks.items()]
+    tenant.get_override["/incidenttype"] = [{"id": n, "name": n, "packID": "Guardian"} for n in tenant.types] + rows
+    return [r for r in run({})[0] if r["name"] == "Incident type playbook"]
+
+
+def test_an_incident_type_that_runs_a_deprecated_playbook_is_a_warn_naming_the_replacement(tenant):
+    rows = _types_running(tenant, Phishing="GuardianTriageOther (no scheduling)", Hunt="Guardian Session (no scheduling)")
+    details = sorted(r["detail"] for r in rows)
+    assert len(rows) == 2 and all(r["status"] == "WARN" and r["problem"] == "deprecated_playbook" for r in rows)
+    assert details == ["the incident type 'Hunt' runs 'Guardian Session (no scheduling)', a deprecated playbook; use 'Guardian Session'",
+                       "the incident type 'Phishing' runs 'GuardianTriageOther (no scheduling)', a deprecated playbook; use 'GuardianTriageOther'"]
+    make_problem_keys_known(rows)
+
+
+def test_all_eleven_deprecated_playbooks_are_known_and_the_current_ones_are_not_a_warn(tenant):
+    assert len(hc.GUARDIAN_HC_DEPRECATED_PLAYBOOKS) == 11
+    assert _types_running(tenant, Phishing="GuardianTriageOther", Hunt="Guardian Session", Other="Some Other Playbook", Plain=None) == []
+
+
+def test_a_type_listed_by_both_urls_is_named_once(tenant):
+    tenant.get_override["/incidenttypes/export"] = [{"id": "Hunt", "name": "Hunt", "playbookId": "Guardian Session (no scheduling)"}]
+    assert len(_types_running(tenant, Hunt="Guardian Session (no scheduling)")) == 1

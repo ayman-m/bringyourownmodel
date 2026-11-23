@@ -34,7 +34,7 @@ def test_compact_calls_only_guardian_compact_with_its_defaults(monkeypatch):
 
 def test_compact_default_text_and_error_passthrough(monkeypatch):
     _install(monkeypatch, {"guardian-compact": [{"Type": 1, "Contents": {"a": 1}}]})
-    assert button.guardian_button_compact() == (True, "Transcript compacted.")
+    assert button.guardian_button_compact() == (True, "Compaction requested. The agent compacts at its next pass.")
     _install(monkeypatch, {"guardian-compact": [{"Type": 4, "Contents": "no active loop"}]})
     assert button.guardian_button_compact() == (False, "no active loop")
 

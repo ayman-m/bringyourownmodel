@@ -8,8 +8,8 @@ args:
   secret: false
 comment: >-
   Guardian Agent Run layout button. Pauses ALL Guardian runs by turning the global kill switch on through the
-  audited `guardian-killswitch` command; every run halts within one poll cycle, not only this one. There is no
-  per-run pause. Operator-only: the agent cannot call it.
+  audited `guardian-killswitch` command; every run halts within one poll cycle, not only this one, and a session
+  that is parked on a wait for an approval or an answer halts when it is woken. There is no per-run pause. Operator-only: the agent cannot call it.
 commonfields:
   id: GuardianButtonPause
   version: -1

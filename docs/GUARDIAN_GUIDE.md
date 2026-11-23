@@ -215,7 +215,7 @@ Not in the Cortex platform edition (the tenant has no Jobs): its runbook gives t
 | Job | Every | Purpose |
 |---|---|---|
 | `GuardianIntakeSweep` | 6 h | Read-only triage of open cases |
-| `GuardianHousekeeping` | 1 h | Reap stale approvals and memory, rotate audit, re-arm stalled runs |
+| `GuardianHousekeeping` | 1 h | Reap stale approvals and memory, rotate audit, stop stalled sessions, wake parked ones |
 | `GuardianCaseCapture` | 4 h | Write one memory row per closed, verdicted case so later runs can learn from it |
 | `GuardianEvalScore` | 1 h | Score evaluation runs that have concluded since the last sweep |
 | `GuardianEvalHarvest` | 24 h | Turn closed, verdicted real cases into evaluation cases |

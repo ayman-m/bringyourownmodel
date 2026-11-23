@@ -450,8 +450,11 @@ inputs:
 - key: resume
   value: {}
   required: false
-  description: true keeps the stored session and continues it; use it to recover a stopped or failed session. Empty or false
-    starts a new session.
+  description: 'true keeps the stored session (what GuardianAgentLoop passes): a running session continues, nothing stored
+    begins a new one, and an ended session is re-opened only when a chat message is waiting that it has not applied. only
+    is the operator''s deliberate continue (what Guardian Resume Session passes): a stopped or failed session is re-opened,
+    a finished one only for an unapplied chat message, and with nothing stored nothing starts. Empty or false starts a new
+    session.'
   playbookInputQuery: null
 outputs:
 - contextPath: Guardian.Loop

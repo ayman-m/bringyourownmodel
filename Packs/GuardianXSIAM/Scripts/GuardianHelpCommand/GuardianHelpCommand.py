@@ -2975,6 +2975,18 @@ def guardian_inbox_results(event, readable):
                           outputs=event, readable_output=readable, ignore_auto_extract=True)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    context copy `Guardian.Loop`. Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}`` in the shape the
+    Cortex XSOAR 6 pack's version has, where the session may live in a List: here `found` is False when there is no session, `owned`
+    and `record` are always False and ``None``, `state` is the context copy and `heartbeat` is when it last saved."""
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"]:
+        return {"found": True, "readable": True, "status": loop["status"], "owned": False, "record": None, "state": loop,
+                "heartbeat": loop.get("heartbeat")}
+    return {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -2987,10 +2999,11 @@ def guardian_inbox_results(event, readable):
 GUARDIAN_HELP_ROWS = (
     (
         '!guardian-chat message="<text>"',
-        "Analyst -> agent: queue a message for a running (or paused/concluded) Guardian Agent "
-        "Loop on this incident. Drained on the loop's next tick (~15s, one poll-cycle latency); "
-        "also the way to answer a question the agent asked via its own ask-analyst tool, and to "
-        "re-open a concluded run.",
+        "Analyst -> agent: send a message to the Guardian session on this incident. It goes to the "
+        "session's inbox and is added to the transcript at the session's next pass; it is also the "
+        "way to answer a question the agent asked via its own ask-analyst tool. A session that has "
+        "ended records the message and says how to continue it; with no session the command says "
+        "to start one first.",
     ),
     (
         '!GuardianAskAnalyst question="<text>"',
@@ -3032,10 +3045,17 @@ GUARDIAN_HELP_ROWS = (
     ),
     (
         "!guardian-compact [keep_recent=<n>]",
-        "Force-compacts this incident's Guardian Agent Loop transcript right now: summarizes "
-        "older turns into a checkpoint via GuardianCompact, keeping the newest `keep_recent` "
-        "(default 10) verbatim. A real, billable summarization call; needs an active loop with "
-        "something to compact.",
+        "Asks the Guardian session on this incident to compact its transcript at its next pass: "
+        "it summarizes older turns into a checkpoint, keeping the newest `keep_recent` (default 10) "
+        "verbatim. The command itself makes no model call; the session's summarization is a real, "
+        "billable call. Needs a running session.",
+    ),
+    (
+        '!guardian-stop [reason="<text>"]',
+        "Stops the Guardian session on this incident: the session ends at its next pass with status "
+        "stopped, and a pending approval is expired. When no pass can be running (the session's "
+        "heartbeat is missing or too old) the command writes the final state itself. A session that "
+        "has already ended is left as it is. Operator-only.",
     ),
     (
         "!guardian-model [model=<name>]",

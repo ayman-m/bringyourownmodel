@@ -2560,3 +2560,18 @@ def test_the_inbox_result_appends_by_id_without_extracting_indicators():
     assert result.outputs_key_field == "id" and result._outputs_key_field == ["id"]
     assert result.readable_output == "Message queued." and result.ignore_auto_extract is True
     assert gc.GUARDIAN_INBOX_CONTEXT_KEY == "Inbox" and gc.GUARDIAN_INBOX_KINDS == ("chat", "stop", "compact", "wake")
+
+
+# --- the session on an incident, as the commands see it (XSIAM pack) ---------------------------------------------------------------
+
+
+def test_the_view_of_a_session_is_its_context_copy(monkeypatch):
+    monkeypatch.setattr(gc, "guardian_ctx_read", lambda key, default=None: {"status": "running", "heartbeat": "2026-11-23T10:00:00Z"} if key == "Loop" else default)
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["owned"], view["status"], view["heartbeat"], view["record"]) == (True, False, "running", "2026-11-23T10:00:00Z", None)
+
+
+@pytest.mark.parametrize("loop", [None, {}, {"pending_user_input": ["old"]}, {"status": ""}, "text"])
+def test_the_view_of_an_incident_with_no_session(monkeypatch, loop):
+    monkeypatch.setattr(gc, "guardian_ctx_read", lambda key, default=None: loop if key == "Loop" else default)
+    assert gc.guardian_session_view("77") == {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}

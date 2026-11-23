@@ -55,3 +55,10 @@ def test_main_returns_command_results(monkeypatch):
     result = csp.RESULTS[0]
     assert "!guardian-help" in result.outputs["text"]
     assert result.readable_output == result.outputs["text"]
+
+
+def test_documents_the_stop_command_and_the_inbox_based_chat_and_compact():
+    text = help_cmd.guardian_help_text()
+    assert "!guardian-stop" in text and "Stops the Guardian session on this incident" in text
+    assert "session's inbox" in text and "re-open a concluded run" not in text
+    assert "billable call. Needs a running session" in text

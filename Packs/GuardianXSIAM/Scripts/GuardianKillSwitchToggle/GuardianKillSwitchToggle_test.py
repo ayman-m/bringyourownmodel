@@ -217,6 +217,16 @@ def test_main_on_success(monkeypatch):
     assert "ENABLED" in cr.readable_output
 
 
+def test_main_off_says_how_a_halted_session_is_continued_and_on_does_not(monkeypatch):
+    for state, expected in (("off", True), ("on", False)):
+        tog.RESULTS.clear()
+        _install(monkeypatch)
+        monkeypatch.setattr(tog.demisto, "args", lambda state=state: {"state": state, "reason": "all clear"})
+        tog.main()
+        assert ("stays stopped" in tog.RESULTS[0].readable_output) is expected
+        assert ('send a message with !guardian-chat first, then run GuardianAgentLoop or GuardianInvestigateIssue again on its incident' in tog.RESULTS[0].readable_output) is expected
+
+
 def test_main_bad_state_return_error(monkeypatch):
     tog.RESULTS.clear()
     _install(monkeypatch)

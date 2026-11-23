@@ -167,11 +167,11 @@ model catalogue on every run (`guardian_settings.model_tier` is only for a model
 
 ## What's in the pack
 
-`Packs/Guardian` — **3 integrations · 86 automations · 28 playbooks · 21 lists · 15 incident fields · 10 indicator fields · 2 incident
+`Packs/Guardian` — **3 integrations · 87 automations · 28 playbooks · 21 lists · 17 incident fields · 10 indicator fields · 2 incident
 types · 1 indicator type · 6 jobs · 2 layouts · 5 widgets · 1 dashboard · 1 pre-process rule.** The Cortex pack, `Packs/GuardianXSIAM`, is a separately
-maintained copy: **3 integrations · 86 automations · 21 playbooks · 28 lists · 15 issue fields · 10 indicator fields · 2 issue
+maintained copy: **3 integrations · 87 automations · 21 playbooks · 28 lists · 17 issue fields · 10 indicator fields · 2 issue
 types · 1 indicator type · 6 jobs · 2 layouts · 5 widgets · 1 dashboard · 1 native dashboard**, no pre-process rule (see its `DIVERGENCE.md`). The Cortex platform
-package cuts 23 automations, 4 playbooks, the layouts, the Jobs, the indicator type and the indicator fields out of it: 3 integrations · 63 automations · 17 playbooks · 28 lists · 15 issue fields · 2 issue types.
+package cuts 23 automations, 4 playbooks, the layouts, the Jobs, the indicator type and the indicator fields out of it: 3 integrations · 64 automations · 17 playbooks · 28 lists · 17 issue fields · 2 issue types.
 
 - **Reasoning core** — `GuardianReasoningTick` (the loop), `GuardianPromptBuilder`,
   `GuardianToolCatalogBuilder` (native commands → OpenAI tools, priority-ordered + token-budgeted),
@@ -185,8 +185,8 @@ package cuts 23 automations, 4 playbooks, the layouts, the Jobs, the indicator t
   `!guardian-cost`, `!guardian-tools`, `!guardian-plan`, `!guardian-compact`, `!guardian-help`.
 - **Self-test** — `!GuardianHealthCheck` (operator-owned, read-only) checks the package, the Lists, the integrations, the model, the core
   scripts and the tool chokepoint after an install or an upgrade, and reports PASS, WARN or FAIL with the likely cause and the fix.
-- **Lifecycle / ops** — `GuardianHousekeeping` (reap stale approvals/memory, rotate audit, re-arm
-  stalled runs), `GuardianJobGuard`, `GuardianIntakeHygiene`, `GuardianBootstrap`,
+- **Lifecycle / ops** — `GuardianHousekeeping` (reap stale approvals/memory, rotate audit, stop
+  stalled sessions and wake parked ones), `GuardianJobGuard`, `GuardianIntakeHygiene`, `GuardianBootstrap`,
   `GuardianContentBackup`, `GuardianSimulateIncidents`, `GuardianEval`, `GuardianCostLedger`.
 - **Playbooks** — `GuardianAgentLoop` (preflight and prep tasks, then one model-session task that re-schedules itself, then the report step), `GuardianApprovalGate`,
   `GuardianSubagentRunner`, `GuardianHousekeeping`, `GuardianEvalScore`.

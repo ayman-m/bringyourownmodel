@@ -1,7 +1,8 @@
 """Guardian Agent Run layout button: pause ALL Guardian runs (kill switch on).
 
 The kill switch is global: it halts every agent run within one poll cycle, not only the incident
-this button was clicked on. There is no per-run pause. The reason (mandatory) is recorded by the
+this button was clicked on; a session that is parked on a wait for an approval or an answer halts
+when it is woken. There is no per-run pause. The reason (mandatory) is recorded by the
 audited `guardian-killswitch` command, the only component that writes the protected switch.
 
 Operator-only: listed in the code-level GUARDIAN_OPERATOR_ONLY_COMMANDS sets of GuardianToolBridge
@@ -58,7 +59,7 @@ def guardian_button_pause(reason):
     ok, result = _guardian_button_run("guardian-killswitch", {"state": "on", "reason": reason, "actor": GUARDIAN_BUTTON_ACTOR})
     if not ok:
         return False, result
-    return True, "All Guardian runs are paused (kill switch on) and halt within one poll cycle. Use Resume all runs to continue."
+    return True, "All Guardian runs are paused (kill switch on) and halt within one poll cycle; a session that is parked on a wait halts when it is woken. Use Resume all runs to continue."
 
 
 def main():

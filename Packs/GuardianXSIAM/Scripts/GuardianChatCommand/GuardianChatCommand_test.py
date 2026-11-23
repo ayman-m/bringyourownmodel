@@ -1,3 +1,5 @@
+import pytest
+
 import GuardianChatCommand as chat
 
 
@@ -5,20 +7,15 @@ import GuardianChatCommand as chat
 
 
 def _install(monkeypatch, incident_id="999"):
-    """Wires demisto.context/setContext with a real-shaped in-memory dict, and
-    demisto.incident -- mirrors GuardianReasoningTick_test.py's own harness.
-    """
-    ctx = {}
+    """Wires demisto.context/setContext with a real-shaped in-memory dict, and demisto.incident -- mirrors GuardianReasoningTick_test.py's
+    own harness. `ctx["_writes"]` keeps every setContext path."""
+    ctx = {"_writes": []}
 
     def fake_set_context(path, value):
-        parts = path.split(".")
-        cur = ctx
-        for part in parts[:-1]:
-            cur = cur.setdefault(part, {})
-        cur[parts[-1]] = value
+        ctx["_writes"].append(path)
         return {"status": True}
 
-    monkeypatch.setattr(chat.demisto, "context", lambda: ctx)
+    monkeypatch.setattr(chat.demisto, "context", lambda: {key: value for key, value in ctx.items() if not key.startswith("_")})
     monkeypatch.setattr(chat.demisto, "setContext", fake_set_context)
     monkeypatch.setattr(chat.demisto, "incident", lambda: {"id": incident_id} if incident_id else {})
     monkeypatch.setattr(chat.demisto, "error", lambda msg: None)
@@ -29,6 +26,10 @@ def _install(monkeypatch, incident_id="999"):
 
     monkeypatch.setattr(chat.demisto, "executeCommand", unexpected_execute)
     return ctx
+
+
+def _loop(status="running", **extra):
+    return {"Loop": dict({"messages": [{"role": "system", "content": "x"}], "tick": 3, "status": status}, **extra)}
 
 
 # --- guardian_chat_resolve_incident_id -----------------------------------------
@@ -57,7 +58,7 @@ def test_resolve_incident_id_rejects_mismatch(monkeypatch):
     assert "123" in error
 
 
-# --- guardian_chat_command_run: blank/never-started/running/reopen ------------
+# --- guardian_chat_command_run -------------------------------------------------
 
 
 def test_blank_message_is_a_usage_error(monkeypatch):
@@ -74,185 +75,71 @@ def test_mismatched_incident_id_is_a_usage_error(monkeypatch):
     assert "456" in result["error"]
 
 
-def test_message_queued_when_loop_never_started(monkeypatch):
+def test_with_no_session_nothing_is_recorded_and_the_command_says_to_start_one(monkeypatch):
     ctx = _install(monkeypatch)
     ok, result = chat.guardian_chat_command_run("hello there")
-    assert ok is True
-    assert result["ever_started"] is False
-    assert result["reopened"] is False
-    assert result["pending_count"] == 1
-    assert ctx["Guardian"]["Loop"]["pending_user_input"] == ["hello there"]
-    # No status/messages key was fabricated -- this is a minimal skeleton only.
-    assert "status" not in ctx["Guardian"]["Loop"]
+    assert ok is False
+    assert result["error"] == "No session is running on this incident; start one first."
+    assert ctx["_writes"] == []
 
 
-def test_message_appended_to_existing_queue_when_running(monkeypatch):
+def test_a_skeleton_left_by_an_older_version_is_no_session(monkeypatch):
     ctx = _install(monkeypatch)
-    ctx["Guardian"] = {
-        "Loop": {
-            "messages": [{"role": "system", "content": "x"}],
-            "tick": 3,
-            "status": "running",
-            "pending_user_input": ["earlier message"],
-        }
-    }
-    ok, result = chat.guardian_chat_command_run("second message")
-    assert ok is True
-    assert result["ever_started"] is True
-    assert result["reopened"] is False
-    assert result["pending_count"] == 2
-    loop = ctx["Guardian"]["Loop"]
-    assert loop["pending_user_input"] == ["earlier message", "second message"]
-    # Status/tick/messages untouched for a running loop.
-    assert loop["status"] == "running"
-    assert loop["tick"] == 3
-    assert loop["messages"] == [{"role": "system", "content": "x"}]
+    ctx["Guardian"] = {"Loop": {"pending_user_input": ["old"]}}
+    ok, result = chat.guardian_chat_command_run("hello")
+    assert ok is False and "No session is running" in result["error"]
 
 
-def test_message_queued_while_awaiting_analyst_does_not_touch_the_flag(monkeypatch):
-    # GuardianChatCommand only enqueues -- clearing `awaiting_analyst` is the
-    # TICK's job (on drain), not this command's.
+def test_a_message_to_a_running_session_is_one_chat_event_and_no_loop_write(monkeypatch):
     ctx = _install(monkeypatch)
-    ctx["Guardian"] = {
-        "Loop": {
-            "messages": [{"role": "system", "content": "x"}],
-            "status": "running",
-            "awaiting_analyst": {"question": "Contain host-42?", "since_tick": 2},
-            "pending_user_input": [],
-        }
-    }
+    ctx["Guardian"] = _loop(awaiting_analyst={"question": "Contain host-42?", "since_epoch": 1, "deadline_epoch": 2})
     ok, result = chat.guardian_chat_command_run("Yes, contain it.")
-    assert ok is True
-    loop = ctx["Guardian"]["Loop"]
-    assert loop["awaiting_analyst"] == {"question": "Contain host-42?", "since_tick": 2}
-    assert loop["pending_user_input"] == ["Yes, contain it."]
+    assert ok is True and result["ended"] is False and result["status"] == "running"
+    event = result["event"]
+    assert event["kind"] == "chat" and event["text"] == "Yes, contain it." and len(event["id"]) == 16
+    assert ctx["_writes"] == []  # the command writes no Guardian.Loop (nor anything else): the entry it returns appends the event
+    assert "adds it to the transcript at its next run" in "\n".join(chat.guardian_chat_narrate(result))
 
 
-def test_reopens_concluded_loop_and_resets_terminal_flags(monkeypatch):
+@pytest.mark.parametrize("status", ["done", "stopped", "error"])
+def test_a_message_to_an_ended_session_is_recorded_with_the_way_to_run_the_agent_again(monkeypatch, status):
     ctx = _install(monkeypatch)
-    ctx["Guardian"] = {
-        "Loop": {
-            "messages": [{"role": "system", "content": "x"}],
-            "tick": 10,
-            "status": "done",
-            "force_conclude": True,
-            "force_conclude_reason": "a tool call was repeated too many times",
-            "awaiting_analyst": None,
-            "pending": None,
-            "pending_user_input": [],
-        }
-    }
+    ctx["Guardian"] = _loop(status=status)
     ok, result = chat.guardian_chat_command_run("one more thing")
-    assert ok is True
-    assert result["reopened"] is True
-    assert result["previous_status"] == "done"
-    loop = ctx["Guardian"]["Loop"]
-    assert loop["status"] == "running"
-    assert loop["force_conclude"] is False
-    assert loop["force_conclude_reason"] is None
-    assert loop["awaiting_analyst"] is None
-    assert loop["awaiting_ticks"] == 0
-    assert loop["pending"] is None  # was already None -- stays None, nothing to preserve
-    # tick count / messages are preserved, never reset.
-    assert loop["tick"] == 10
-    assert loop["messages"] == [{"role": "system", "content": "x"}]
+    assert ok is True and result["ended"] is True and result["event"]["text"] == "one more thing"
+    assert ctx["_writes"] == []  # the ended session is left exactly as it was
+    text = "\n".join(chat.guardian_chat_narrate(result))
+    assert text.startswith("The session on this incident has ended (status {}). Your message is recorded but the session is not running.".format(status))
+    assert "GuardianAgentLoop or GuardianInvestigateIssue" in text and "Guardian Resume Session" not in text
+    assert "re-opens the session and applies this message" in text and "A run with no message waiting is refused, so send the message first" in text
 
 
-def test_reopen_preserves_an_approved_but_unconsumed_pending_approval(monkeypatch):
-    """Task 3.1 fix (caught live): the ONLY way a "stopped" loop can still
-    have `Loop.pending` set is a kill-switch halt (a status-only overlay
-    that never touches `pending`) -- reopening via `!guardian-chat` must
-    NOT clear it, or an analyst resuming a kill-switch-halted run would
-    silently orphan a real, already-`approved` ledger row: the resumed tick
-    would never notice there was anything left to re-dispatch."""
+def test_a_full_inbox_refuses_the_message(monkeypatch):
     ctx = _install(monkeypatch)
-    ctx["Guardian"] = {
-        "Loop": {
-            "messages": [{"role": "system", "content": "x"}],
-            "tick": 5,
-            "status": "stopped",
-            "force_conclude": False,
-            "awaiting_analyst": None,
-            "pending": {"approval_id": "abc123", "kind": "tool", "risk_tier": "soft", "since_tick": 4},
-            "pending_ticks": 3,
-            "pending_user_input": [],
-        }
-    }
-    ok, result = chat.guardian_chat_command_run("kill switch cleared, please resume")
+    events = [{"id": "e{:03d}".format(i), "time": "2026-11-23T10:00:{:02d}.000000Z".format(i % 60), "kind": "chat", "text": "x", "by": "", "args": {}}
+              for i in range(chat.GUARDIAN_INBOX_MAX_EVENTS)]
+    ctx["Guardian"] = dict(_loop(), Inbox=events)
+    ok, result = chat.guardian_chat_command_run("one too many")
+    assert ok is False and "holds 200 messages that the session has not applied yet" in result["error"] and "!DeleteContext key=Guardian.Inbox" in result["error"]
+    ctx["Guardian"]["Inbox"] = events[1:]
+    ok, result = chat.guardian_chat_command_run("room for one")
     assert ok is True
-    assert result["reopened"] is True
-    loop = ctx["Guardian"]["Loop"]
-    assert loop["status"] == "running"
-    # THE fix: pending survives the reopen untouched.
-    assert loop["pending"] == {"approval_id": "abc123", "kind": "tool", "risk_tier": "soft", "since_tick": 4}
-    assert loop["pending_ticks"] == 3
 
 
-def test_reopens_stopped_and_error_statuses_too(monkeypatch):
-    for status in ("stopped", "error"):
-        ctx = _install(monkeypatch)
-        ctx["Guardian"] = {"Loop": {"messages": [{"role": "system", "content": "x"}], "status": status}}
-        ok, result = chat.guardian_chat_command_run("hi")
-        assert ok is True
-        assert result["reopened"] is True
-        assert ctx["Guardian"]["Loop"]["status"] == "running"
-
-
-def test_whole_dict_write_not_a_subpath_write(monkeypatch):
-    # guardian_ctx_write must be called with the WHOLE Loop dict as one call,
-    # never a Loop.<subkey> path (see the module docstring's Context-ownership
-    # rationale) -- assert on the actual setContext path used.
+def test_a_message_longer_than_an_event_can_hold_says_it_was_cut(monkeypatch):
     ctx = _install(monkeypatch)
-    calls = []
-    real_set_context = chat.demisto.setContext
-
-    def recording_set_context(path, value):
-        calls.append(path)
-        return real_set_context(path, value)
-
-    monkeypatch.setattr(chat.demisto, "setContext", recording_set_context)
-    chat.guardian_chat_command_run("hello")
-    assert calls == ["Guardian.Loop"]
-
-
-# --- guardian_chat_narrate ------------------------------------------------------
-
-
-def test_narrate_never_started():
-    lines = chat.guardian_chat_narrate(
-        {"ever_started": False, "reopened": False, "previous_status": None, "pending_count": 1}
-    )
-    assert any("No active Guardian Agent Loop" in line for line in lines)
-    joined = "\n".join(lines)
-    assert "Start GuardianAgentLoop or GuardianInvestigateIssue on this" in joined and "begins a clean session and does not read it" in joined
-
-
-def test_narrate_running_not_reopened():
-    lines = chat.guardian_chat_narrate(
-        {"ever_started": True, "reopened": False, "previous_status": "running", "pending_count": 1}
-    )
-    assert any("next scheduled tick" in line for line in lines)
-    assert not any("RE-OPENED" in line for line in lines)
-
-
-def test_narrate_reopened_mentions_playbook_rerun():
-    lines = chat.guardian_chat_narrate(
-        {"ever_started": True, "reopened": True, "previous_status": "done", "pending_count": 1}
-    )
-    joined = "\n".join(lines)
-    assert "RE-OPENED" in joined
-    assert "marked running again" in joined
-    assert "continues only if it was started by GuardianAgentLoop or GuardianInvestigateIssue" in joined
-    assert "starts a new session and does not read this message" in joined
-    assert "Re-run the `GuardianAgentLoop`" not in joined
-    assert "done" in joined
+    ctx["Guardian"] = _loop()
+    ok, result = chat.guardian_chat_command_run("m" * 5000)
+    assert ok is True and len(result["event"]["text"]) == chat.GUARDIAN_INBOX_TEXT_MAX_CHARS
+    assert "The message was cut to 4000 characters." in chat.guardian_chat_narrate(result)
 
 
 # --- main() smoke tests --------------------------------------------------------
 
 
-def test_main_success_returns_command_results(monkeypatch):
-    _install(monkeypatch)
+def test_main_returns_the_event_as_an_append_to_the_inbox(monkeypatch):
+    ctx = _install(monkeypatch)
+    ctx["Guardian"] = _loop()
     monkeypatch.setattr(chat.demisto, "args", lambda: {"message": "hello"})
 
     import CommonServerPython as csp
@@ -262,13 +149,26 @@ def test_main_success_returns_command_results(monkeypatch):
 
     assert len(csp.RESULTS) == 1
     result = csp.RESULTS[0]
-    assert result.outputs["queued"] is True
-    assert result.outputs["pending_count"] == 1
+    assert result.outputs_prefix == "Guardian.Inbox" and result.outputs_key_field == "id"
+    assert result.outputs["kind"] == "chat" and result.outputs["text"] == "hello"
+    assert "Message recorded" in result.readable_output
+    assert ctx["_writes"] == []
+
+
+def test_main_with_no_session_calls_return_error(monkeypatch):
+    _install(monkeypatch)
+    monkeypatch.setattr(chat.demisto, "args", lambda: {"message": "hello"})
+
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    with pytest.raises(SystemExit) as exc_info:
+        chat.main()
+    assert "No session is running on this incident; start one first." in str(exc_info.value)
+    assert len(csp.RESULTS) == 0
 
 
 def test_main_blank_message_calls_return_error(monkeypatch):
-    import pytest
-
     _install(monkeypatch)
     monkeypatch.setattr(chat.demisto, "args", lambda: {"message": ""})
 
@@ -282,8 +182,6 @@ def test_main_blank_message_calls_return_error(monkeypatch):
 
 
 def test_main_mismatched_incident_id_calls_return_error(monkeypatch):
-    import pytest
-
     _install(monkeypatch, incident_id="123")
     monkeypatch.setattr(chat.demisto, "args", lambda: {"message": "hi", "incident_id": "999"})
 
@@ -294,3 +192,19 @@ def test_main_mismatched_incident_id_calls_return_error(monkeypatch):
         chat.main()
     assert "999" in str(exc_info.value)
     assert len(csp.RESULTS) == 0
+
+
+def test_events_the_session_has_applied_do_not_count_towards_a_full_inbox(monkeypatch):
+    ctx = _install(monkeypatch)
+    events = [{"id": "e{:03d}".format(i), "time": "2026-11-23T10:{:02d}:{:02d}.000000Z".format(*divmod(i, 60)), "kind": "chat", "text": "x", "by": "", "args": {}}
+              for i in range(300)]
+    ctx["Guardian"] = dict(_loop(inbox_seen=[event["id"] for event in events]), Inbox=events)
+    ok, result = chat.guardian_chat_command_run("x")
+    assert ok is True and result["event"]["kind"] == "chat"
+    # 200 that wait are refused, whatever else the session has applied
+    ctx["Guardian"] = dict(_loop(inbox_seen=[event["id"] for event in events[:100]]), Inbox=events[100:])
+    ok, result = chat.guardian_chat_command_run("x")
+    assert ok is False and "holds 200 messages that the session has not applied yet" in result["error"]
+    # 199 that wait are accepted
+    ctx["Guardian"] = dict(_loop(inbox_seen=[event["id"] for event in events[:101]]), Inbox=events[100:])
+    assert chat.guardian_chat_command_run("x")[0] is True

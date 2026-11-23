@@ -18,6 +18,7 @@ PACK_DIR = gp.REPO_ROOT / "Packs" / "Guardian"
 REAL_PLAYBOOKS = PACK_DIR / "Playbooks"
 DEPRECATED_NAMES = [gp.deprecated_name(n) for n in (gp.TURN_PLAYBOOK, gp.SESSION_PLAYBOOK, gp.INVESTIGATE_PLAYBOOK, gp.MAIN, *gp.TYPES)]
 NEW_NAMES = [gp.TURN_PLAYBOOK, gp.SESSION_PLAYBOOK, gp.INVESTIGATE_PLAYBOOK]
+RESUME = gp.RESUME_PLAYBOOK  # a fourth new playbook, with no deprecated copy
 COPIED = [gp.MAIN] + gp.TYPES
 
 
@@ -78,17 +79,17 @@ def test_the_pack_holds_what_the_generator_produces():
     assert gp.stale_files() == []
 
 
-def test_the_generator_owns_the_starters_the_three_playbooks_and_the_eleven_deprecated_copies():
+def test_the_generator_owns_the_starters_the_four_playbooks_and_the_eleven_deprecated_copies():
     files = gp.expected_files()
-    assert len(files) == 10 + 3 + 11
+    assert len(files) == 10 + 4 + 11
     assert {gp.REPO_ROOT / "Packs" / "Guardian" / "Playbooks" / f"playbook-{n}.yml" for n in gp.STARTERS} <= set(files)
     names = sorted(_load(p)["name"] for p in REAL_PLAYBOOKS.glob("playbook-*.yml") if p in files and _load(p)["name"] not in gp.STARTERS)
-    assert names == sorted(NEW_NAMES + DEPRECATED_NAMES)
+    assert names == sorted(NEW_NAMES + [RESUME] + DEPRECATED_NAMES)
     assert not hasattr(gp, "ORIGINALS_USE_NEW_MODE")
 
 
 def test_every_generated_playbook_has_its_name_as_its_id():
-    for name in NEW_NAMES:
+    for name in NEW_NAMES + [RESUME]:
         spec = _new(name)
         assert spec["id"] == spec["name"] == name and spec["marketplaces"] == ["xsoar"] and spec["fromversion"] == "6.10.0"
     for name in NEW_NAMES:
@@ -101,10 +102,10 @@ def test_every_generated_playbook_has_its_name_as_its_id():
 
 def test_no_generated_playbook_shares_a_task_id_with_its_source_or_with_another_playbook():
     """The server keeps one task definition per task id across all playbooks, so a shared id makes one playbook run the task of the other."""
-    generated = {name: _new(name) for name in NEW_NAMES}
+    generated = {name: _new(name) for name in NEW_NAMES + [RESUME]}
     generated.update({gp.deprecated_name(n): _deprecated(n) for n in NEW_NAMES})
     generated.update({gp.deprecated_name(n): _copy(n) for n in COPIED})
-    assert sorted(generated) == sorted(NEW_NAMES + DEPRECATED_NAMES)
+    assert sorted(generated) == sorted(NEW_NAMES + [RESUME] + DEPRECATED_NAMES)
     owner = {}
     for name, spec in generated.items():
         assert all(task["taskid"] == task["task"]["id"] for task in spec["tasks"].values())
@@ -261,6 +262,31 @@ def test_the_investigate_playbook_has_the_kill_switch_check_clears_the_state_run
     inputs = {k: (v or {}).get("simple") for k, v in _inputs(spec).items()}
     original = {k: (v or {}).get("simple") for k, v in _inputs(_starter("GuardianEvalInvestigate")).items()}
     assert inputs["scope_to_incident"] == "true" and inputs["prompt"] == original["prompt"] and inputs["skill"] == original["skill"]
+
+
+def test_the_resume_playbook_has_the_kill_switch_check_clears_nothing_and_continues_the_stored_session():
+    spec = _new(RESUME)
+    tasks = spec["tasks"]
+    loop = _starter("GuardianAgentLoop")["tasks"]
+    check, condition, halted = tasks["1"], tasks["2"], tasks["90"]
+    assert check["task"]["script"] == "GuardianKillSwitchCheck" and condition["conditions"] == loop["2"]["conditions"]
+    assert halted["task"]["name"] == loop["90"]["task"]["name"] and condition["nexttasks"] == {"proceed": ["4"], "#default#": ["90"]}
+    # nothing deletes the stored session, and the only task that runs a script is the kill switch check
+    assert [t["task"]["script"] for t in tasks.values() if t["task"].get("script")] == ["GuardianKillSwitchCheck"]
+    assert "DeleteContext" not in yaml.safe_dump(spec)
+    session = tasks["4"]
+    assert session["task"]["playbookName"] == gp.SESSION_PLAYBOOK and session["scriptarguments"] == {
+        "prompt": {"simple": "(continue the stored session)"}, "scope_to_incident": {"simple": "true"}, "resume": {"simple": "only"}}
+    assert tasks["5"]["nexttasks"] == {"done": ["6"], "#default#": ["91"]} and tasks["6"]["task"]["name"] == "Done"
+    assert spec["inputs"] == [] and "setPlaybook" in spec["description"] and "clears nothing" in spec["description"]
+    assert "resume=only" in spec["description"] and "never starts a new session" in spec["description"]
+    # every other playbook that continues a session passes resume=true (what GuardianAgentLoop does)
+    assert _starter("GuardianAgentLoop")["tasks"]["8"]["scriptarguments"]["resume"] == {"simple": "true"}
+
+
+def test_the_resume_playbook_has_no_deprecated_copy_and_its_arguments_are_ones_the_session_takes():
+    assert gp.deprecated_name(RESUME) not in DEPRECATED_NAMES and RESUME not in gp.DEPRECATED_FILES
+    assert set(_new(RESUME)["tasks"]["4"]["scriptarguments"]) <= set(gp.SESSION_CALL_ARGS)
 
 
 def test_the_layout_puts_the_first_branch_in_the_column_and_every_other_branch_400_px_to_the_right():

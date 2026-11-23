@@ -96,13 +96,18 @@ args:
   auto: PREDEFINED
   predefined:
   - 'true'
+  - only
   - 'false'
   required: false
   isArray: false
   default: false
   secret: false
-  description: 'With session_action=begin only. true: take up the session that ended (stopped or error) where it stopped instead
-    of starting a new one; a session that is done stays done.'
+  description: 'With session_action=begin only. true: keep the stored session instead of starting a new one: a session that
+    is running continues, nothing stored begins a new session, and a session that has ended (done, stopped or error) is re-opened
+    only when a chat message is waiting that it has not applied, and otherwise left as it is. only: the operator''s deliberate
+    continue (Guardian Resume Session): a running session continues, a stopped or errored one is re-opened, a done one is
+    re-opened only for an unapplied chat message, and with nothing stored, or a done session and no message, nothing starts
+    and Guardian.Session.ok is false. false or empty: a new session.'
 - name: loop_max
   required: false
   isArray: false

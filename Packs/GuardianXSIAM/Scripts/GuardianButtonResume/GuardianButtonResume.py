@@ -58,9 +58,9 @@ def guardian_button_resume(reason):
     if not ok:
         return False, result
     return True, (
-        "Guardian runs are resumed (kill switch off). A session that was halted stays stopped: send !guardian-chat to "
-        "reopen it, then run GuardianAgentLoop or GuardianInvestigateIssue again if it was started by one of them. Any other Guardian playbook run again starts a "
-        "new session."
+        "Guardian runs are resumed (kill switch off). A session that was halted stays stopped: to continue it, send a "
+        "message with !guardian-chat first, then run GuardianAgentLoop or GuardianInvestigateIssue again on its incident if one of "
+        "them started it (a run with no message waiting is refused). Any other Guardian playbook run again starts a new session."
     )
 
 

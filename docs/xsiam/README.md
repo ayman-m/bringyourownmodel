@@ -15,7 +15,7 @@ Paths below are relative to the unzipped download (`Guardian-XSIAM-v<version>/`)
 | Indicator fields | 10 | `IndicatorFields/` | installed, used by the SOC Agent indicator layout |
 | Lists | 28 | `Lists/` | installed |
 | Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere), unified YAML | 4 | `Integrations/` | installed |
-| Automations, unified YAML | 86 | `Scripts/` | installed |
+| Automations, unified YAML | 87 | `Scripts/` | installed |
 | Playbooks | **21** | `Playbooks/` | installed, **then adopted** (below) |
 | Layouts (1 issue layout, 1 indicator layout) | 2 | `Layouts/` | installed |
 | Issue (incident) types | 2 | `IncidentTypes/` | installed |
@@ -88,7 +88,7 @@ There are four identities to set up. The permission names below are those of the
 | Permission | Level | Why |
 |---|---|---|
 | Marketplace | View/Edit | Install and upgrade the pack (install script, console or SDK) |
-| Scripts, with *Create Scripts* and *Edit Public Scripts* | Enabled | The 86 automations. Adopting (detaching) a pack object needs both sub-permissions |
+| Scripts, with *Create Scripts* and *Edit Public Scripts* | Enabled | The 87 automations. Adopting (detaching) a pack object needs both sub-permissions |
 | Playbooks, with *Create Playbooks* and *Edit Public Playbooks* | Enabled (Scripts must be enabled first) | The playbooks, and `adopt_playbooks.py` |
 | Jobs | View/Edit | `create_jobs.py`, and switching Jobs on or off |
 | Fields and Types (Object Setup) | View/Edit | The issue fields, the indicator fields and the SOC Agent indicator type |

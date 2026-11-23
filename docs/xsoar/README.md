@@ -191,7 +191,7 @@ types of its own, **Guardian Agent Run** and **Guardian Eval Case**, which never
 
 | Job | What it does | Enable? |
 |---|---|---|
-| `GuardianHousekeeping` (hourly) | Consolidates audit rows, rotates `guardian_audit`, expires old approvals and memory, re-arms or stops a stalled run. No model call | **Yes**: created enabled by `create_jobs.py`; the health check warns while it is off |
+| `GuardianHousekeeping` (hourly) | Consolidates audit rows, rotates `guardian_audit`, expires old approvals and memory, stops a stalled session and wakes a parked one. No model call | **Yes**: created enabled by `create_jobs.py`; the health check warns while it is off |
 | `GuardianModelAdaptation` (daily) | Measures the model (`!guardian-probe-model`) and saves its profile. A few small model calls a day | **Yes** for a self-hosted or private model; optional for a catalogued cloud model |
 | `GuardianCaseCapture` (every 4 hours) | Stores one memory row for each closed incident that has a verdict. No model call | Optional |
 | `GuardianEvalHarvest` (daily), `GuardianEvalScore` (hourly) | Build and score an evaluation set from closed incidents | Only if you run evaluations |

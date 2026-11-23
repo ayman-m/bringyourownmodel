@@ -1012,3 +1012,15 @@ def test_build_tool_catalog_without_either_allowlist_offers_nothing(monkeypatch)
 
     assert result["ok"] is False and "guardian_tool_allowlist" in result["error"]  # no tools at all, never every tool
 
+
+
+def test_build_tool_catalog_never_exposes_guardian_stop(monkeypatch):
+    assert "guardian-stop" in tcb.GUARDIAN_OPERATOR_ONLY_COMMANDS
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"Guardian": [_command("guardian-stop", description="Stop the session.")]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": ["guardian-stop"]})
+
+    result = tcb.guardian_build_tool_catalog()
+
+    assert result["ok"] is True
+    assert result["data"]["catalog"] == []
+    assert result["data"]["excluded_by_operator_boundary"] == ["guardian-stop"]

@@ -4245,3 +4245,13 @@ def test_the_baseline_allowlist_check_is_false_when_the_baseline_cannot_be_read(
     monkeypatch.setattr(gtb, "guardian_bridge_load_list_json", lambda name: gtb.guardian_envelope(True, data={"commands": ["domain"]}))
     assert gtb.guardian_bridge_on_baseline_allowlist("domain") is True
     assert gtb.guardian_bridge_on_baseline_allowlist("ip") is False
+
+
+def test_guardian_stop_is_operator_only_denied_even_when_allowlisted_and_in_neither_shipped_list(monkeypatch):
+    assert "guardian-stop" in gtb.GUARDIAN_OPERATOR_ONLY_COMMANDS
+    audit = _install_gates(monkeypatch, runtime_allowlist={"commands": ["guardian-stop"]}, policy={})
+    result = gtb.guardian_tool_bridge_run("guardian-stop", {"reason": "x"})
+    assert result["data"]["tool_result"]["status"] == "denied"
+    assert "operator-only" in result["data"]["tool_result"]["error"] and len(audit["calls"]) == 1
+    for list_file in ("list-guardian_tool_allowlist.json", "list-guardian_policy.json"):
+        assert "guardian-stop" not in (Path(__file__).resolve().parents[2] / "Lists" / list_file).read_text()

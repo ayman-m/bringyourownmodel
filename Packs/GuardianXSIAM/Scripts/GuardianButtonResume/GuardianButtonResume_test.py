@@ -49,7 +49,7 @@ def test_resume_text_never_claims_a_per_run_effect(monkeypatch):
     _install(monkeypatch)
     text = button.guardian_button_resume("x")[1]
     assert "Guardian runs are resumed" in text
-    assert "stays stopped" in text and "!guardian-chat" in text and "GuardianAgentLoop or GuardianInvestigateIssue again" in text
+    assert "stays stopped" in text and "send a message with !guardian-chat first" in text and "then run GuardianAgentLoop or GuardianInvestigateIssue again" in text and "refused" in text
     assert "Any other Guardian playbook run again starts a new session." in text
 
 

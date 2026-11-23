@@ -1,9 +1,11 @@
 """Guardian Agent Run layout button: reply to the agent.
 
-Asks for a message (mandatory) and queues it through the existing `guardian-chat` command, which
-adds it to the agent's transcript as "[Analyst]: ..." on its next tick. It also answers a question
-the agent paused on. If the loop has already finished, `guardian-chat` re-opens it and its note
-(returned here) says that it continues only if GuardianAgentLoop or GuardianInvestigateIssue started it (run that playbook again), and that any other playbook run again starts a new session.
+Asks for a message (mandatory) and sends it through the existing `guardian-chat` command, which
+adds it to the agent's inbox; the agent adds it to its transcript as "[Analyst]: ..." at its next run.
+It also answers a question the agent paused on. If the session has already ended, `guardian-chat`
+records the message and its note (returned here) says that the session is not running and that
+running the playbook that started it (GuardianAgentLoop or GuardianInvestigateIssue) again re-opens it
+and applies the message. With no session on the incident the command says to start one first.
 
 Operator-only: listed in the code-level GUARDIAN_OPERATOR_ONLY_COMMANDS sets of GuardianToolBridge
 and GuardianToolCatalogBuilder, so the model can neither see nor call it.

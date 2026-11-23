@@ -7,7 +7,8 @@ It applies to all three editions (Cortex XSOAR 6, Cortex XSIAM and the Cortex pl
 |---|---|
 | [1. Lists](#1-lists) | written |
 | [3. Automations (scripts)](#3-automations-scripts) | written |
-| 2. Integrations, 4. Playbooks, 5. Incident fields and types, 6. Layouts, 7. Widgets and dashboard, 8. Jobs, 9. Pre-process rule | written as each is reviewed |
+| [4. Playbooks](#4-playbooks-the-session-playbooks) and [5. Incident fields](#5-incident-fields-the-run-status-fields) | the session playbooks and the run status fields only |
+| 2. Integrations, the rest of 4. Playbooks and 5. Incident fields and types, 6. Layouts, 7. Widgets and dashboard, 8. Jobs, 9. Pre-process rule | written as each is reviewed |
 
 ---
 
@@ -98,7 +99,7 @@ small allowed set) and `GuardianContainmentSimulate` (an inert test action). Eve
 
 **Role.** The knobs every run reads at the start of each tick. Shipped values: no `MAX_TICKS` (the turn limit per run follows the model's size: 25 small, 40 medium, 60 large; an explicit `MAX_TICKS` or `overrides.max_ticks` in `guardian_model_profile` wins), `tick_cadence_seconds` 15, `model_tier` (`auto` by default: the model's size comes from the model catalogue; set `small`, `medium` or `large` only for a model that is not in the catalogue),
 `max_input_tokens` (the fallback context budget: the measured profile from the daily adaptation job overrides it), `output_reserve_tokens`, loop-safety limits (`max_same_call`, `max_repeats`, `max_ask_analyst_per_run`, `awaiting_minutes` 30),
-`compact_after_dropped` (the per-result limit, the incident-details limit and the history rule are derived from the input budget on every run; `evidence_truncate_bytes`, `evidence_head_tail_bytes` and `batch_cap` are optional overrides that are absent by default), `approval_sla_minutes` 60 (a live session waits this long for an approval, then treats the request as denied), `audit_retention_days` 30, `stalled_run_minutes` 15 with the `watchdog_policy`, and `job_guard_max_consecutive_failures` 10. Optional keys you can add: `content_filter_retries` (default 2) and `max_tool_calls_per_turn`
+`compact_after_dropped` (the per-result limit, the incident-details limit and the history rule are derived from the input budget on every run; `evidence_truncate_bytes`, `evidence_head_tail_bytes` and `batch_cap` are optional overrides that are absent by default), `approval_sla_minutes` 60 (a live session waits this long for an approval, then treats the request as denied), `audit_retention_days` 30, `stalled_run_minutes` 15 (a session with no heartbeat for that long is stopped by the hourly sweep; a waiting session is given its wait and an hour more), `session_driver` (XSOAR 6: `loop` or `scheduled`, shipped as `loop`) and `job_guard_max_consecutive_failures` 10. Optional keys you can add: `content_filter_retries` (default 2) and `max_tool_calls_per_turn`
 (default off). The **model itself is not set here**: the provider integration instance is the single source of truth (`!guardian-model`).
 **Changing it.** Edit the JSON and install again. The per-model overrides you can change live are in the runtime list `guardian_model_profile`.
 
@@ -173,7 +174,7 @@ Lists the SOC Agent layout manages (such as a runtime copy of the allowlist writ
 
 ## 3. Automations (scripts)
 
-**What an automation is.** A Python script stored on the server and run in a container. It is called by a command (`!GuardianPing`), by a playbook task, by a layout button, by a dashboard widget, by a Job, or by another script. Guardian ships **85** of them in the XSOAR 6 pack, 86 in the Cortex pack (it adds `GuardianXQL` and has `GuardianIssue...` in place of the four `GuardianIncident...` scripts) and 63 in the Cortex platform package.
+**What an automation is.** A Python script stored on the server and run in a container. It is called by a command (`!GuardianPing`), by a playbook task, by a layout button, by a dashboard widget, by a Job, or by another script. Guardian ships **87** of them in the XSOAR 6 pack, 87 in the Cortex pack (it adds `GuardianXQL` and has `GuardianIssue...` in place of the four `GuardianIncident...` scripts) and 64 in the Cortex platform package.
 They are grouped below by **who runs them**, because that decides which gate a script sits behind. Each script appears once, in its main class; other places it is used are in the *Called by* column.
 *Workflow* refers to the numbered Workflow sections of the animated deck (`docs/Guardian-Overview.html`): 1 Approval policy (the 7 checks), 2 Tool catalogue, 3 The system prompt, 4 One reasoning turn, 5 Skills and knowledge, 6 A run starts and ends, 7 Keeping the system healthy, 8 Install and upgrade.
 
@@ -181,7 +182,7 @@ They are grouped below by **who runs them**, because that decides which gate a s
 |---|---|---|
 | A | The agent: a tool the model calls | 10 |
 | B | The loop engine | 9 |
-| C | An operator, as a War Room command | 11 |
+| C | An operator, as a War Room command | 12 |
 | D | A playbook preflight task, an optional lookup, or the intake gate | 5 |
 | E | A layout section or button | 24 |
 | F | A dashboard widget | 5 |
@@ -220,7 +221,7 @@ These scripts are the machinery of a run. The model never names them; `GuardianR
 | Script | Command (as typed) | Purpose | Called by | Workflow |
 |---|---|---|---|---|
 | `GuardianReasoningTick` | `!GuardianReasoningTick prompt="..." [skill= use_prebuilt=true]` | One step of the loop: kill-switch check, one model turn, cost charge, tool calls through the bridge, state saved, next tick scheduled. | The "Run Guardian model session" task of GuardianAgentLoop and GuardianEvalInvestigate; then itself, once per turn. Do not run it by hand on an incident that has a session running: a run with no `chain_token` takes the session over, never reschedules, and the live chain stops at its next run (by hand on an incident with no session it runs once and does not reschedule) | 4 One reasoning turn; 6 A run starts and ends |
-| `GuardianReasoningTurn` | `!GuardianReasoningTurn [prompt= skill= use_prebuilt=] [session_action=begin\|check\|publish\|reset\|ping]` | One model turn of the same loop, with no scheduled follow-up: generated from `GuardianReasoningTick` by `scripts/generate_turn.py`. It keeps the session state in a List of its own per incident (`guardian_loopstate_<incident id>`) and writes `Guardian.Loop` (with the step result inside it as `step`) last. `session_action` resets that state, publishes it at the end of a session, or only proves the script loads. | The `(no scheduling)` playbooks (`Guardian Session Turn (no scheduling)` and `Guardian Session (no scheduling)`) | 4 One reasoning turn; 6 A run starts and ends |
+| `GuardianReasoningTurn` | `!GuardianReasoningTurn [prompt= skill= use_prebuilt= driver= resume=] [session_action=begin\|check\|publish\|reset\|ping]` | One model turn of the same loop, with no scheduled follow-up (XSOAR 6 pack only): generated from `GuardianReasoningTick` by `scripts/generate_turn.py`. It keeps the session state in a List of its own per incident (`guardian_loopstate_<incident id>`, behind an owner token) and writes `Guardian.Loop` (with the step result inside it as `step`) last. `session_action=begin` starts a session (it chooses the driver and, for the loop, takes the state over; with `resume=true` it keeps and re-opens the stored one), `check` says whether the wait a pass parked on is over, `publish` copies the final state into `Guardian.Loop`. It writes `Guardian.Session`, `Guardian.Wait` and the run status fields. | The playbooks `Guardian Session` and `Guardian Session Turn` (and their deprecated `(no scheduling)` copies) | 4 One reasoning turn; 6 A run starts and ends |
 | `GuardianToolBridge` | `!GuardianToolBridge tool_name= [tool_args= approval_id= ...]` | The single checkpoint for every agent tool call: kill switch, denylist, allowlist, policy, approval, then run, redact, audit. Never raises. | GuardianReasoningTick; GuardianSubagentDispatch | 1 Approval policy |
 | `GuardianPromptBuilder` | `!GuardianPromptBuilder [summary_only=]` | Assembles the system prompt in a fixed order: head, action policy, persona, skills menu, approval mode, tail. | GuardianReasoningTick when a run starts; the "Build system prompt" task of the two run playbooks; `!guardian-plan` | 3 The system prompt |
 | `GuardianToolCatalogBuilder` | `!GuardianToolCatalogBuilder [use_snapshot=]` | Builds the tool definitions offered to the model: live commands, limited to the effective allowlist minus the denylist, trimmed to the token budget. | GuardianReasoningTick; the "Build tool list" task; `!guardian-tools`; GuardianSubagentDispatch | 2 Tool catalogue |
@@ -236,11 +237,12 @@ Typed in a War Room by an analyst. None is on the allowlist or in the policy, so
 
 | Script | Command (as typed) | Purpose | Called by | Workflow |
 |---|---|---|---|---|
-| `GuardianApprovalResolve` | `!guardian-approve approval_id=<id> [action= reason= confirm=CONFIRM]` | Approves a pending request (`action=deny` denies it). The next tick runs it once with a single-use token. Credential-class actions need `confirm=CONFIRM`. | An analyst | 1 Approval policy |
+| `GuardianApprovalResolve` | `!guardian-approve approval_id=<id> [action= reason= confirm=CONFIRM]` | Approves a pending request (`action=deny` denies it). The next tick runs it once with a single-use token. Credential-class actions need `confirm=CONFIRM`. On XSOAR 6 it then wakes the session that is parked on this approval, in the incident the approval belongs to. | An analyst | 1 Approval policy |
 | `GuardianDeny` | `!guardian-deny approval_id=<id> [reason=]` | Denies a pending approval. Nothing runs and the model is told on the next tick. A thin wrapper over the same resolve code. | An analyst | 1 Approval policy |
 | `GuardianKillSwitchToggle` | `!guardian-killswitch state=on\|off [reason=]` | The only writer of `guardian_kill_switch`. `on` halts the agent within one poll cycle; `off` resumes it. The change is audited. | An analyst; GuardianSocAgentSetState | 1 Approval policy |
-| `GuardianChatCommand` | `!guardian-chat message="..." [incident_id=]` | Queues an analyst message for the next tick and answers a paused question. A finished loop is re-opened but must be run again. | An analyst | 4 One reasoning turn |
-| `GuardianCompactCommand` | `!guardian-compact [incident_id= keep_recent=]` | Compacts this incident's transcript now instead of waiting for the threshold, and charges the summary call to the cost ledger. | An analyst | 4 One reasoning turn |
+| `GuardianChatCommand` | `!guardian-chat message="..." [incident_id=]` | Adds an analyst message to the session's inbox (`Guardian.Inbox`); the session adds it to the transcript at its next pass and answers a paused question with it. A session parked on its question is woken (XSOAR 6). It writes no `Guardian.Loop`. A session that has ended records the message and says how to continue it (XSOAR 6: the playbook `Guardian Resume Session`); with no session it asks you to start one first. | An analyst | 4 One reasoning turn |
+| `GuardianCompactCommand` | `!guardian-compact [incident_id= keep_recent=]` | Asks the session to compact its transcript at its next pass (an inbox event; no model call and no `Guardian.Loop` write here). The summary call is charged to the cost ledger when the session makes it. An error when no session is running. | An analyst | 4 One reasoning turn |
+| `GuardianStop` | `!guardian-stop [reason=] [incident_id=]` | Stops the session on this incident: adds a `stop` event to the inbox, which the session applies at its next pass (status `stopped`, a pending approval expired). A session parked on a wait is woken (XSOAR 6). When the session's heartbeat is missing or older than `stalled_run_minutes` no pass can be running and the command writes the final state itself. A session that has already ended is left as it is. | An analyst | 6 A run starts and ends |
 | `GuardianCostCommand` | `!guardian-cost` | Shows spend per day and per model from `guardian_cost_ledger`, plus this run's cost. Read-only; works with no model configured. | An analyst | 4 One reasoning turn |
 | `GuardianPlanCommand` | `!guardian-plan [incident_id=]` | Makes one billed model call with no tools to draft an investigation plan, posts it to the War Room and records the cost. | An analyst | 4 One reasoning turn |
 | `GuardianToolsCommand` | `!guardian-tools` | Shows the tools the model can actually call: the allowlist after live discovery, denylist filtering and the token trim, with dropped or missing commands. | An analyst | 2 Tool catalogue |
@@ -338,14 +340,14 @@ All five belong to the GuardianObservability dashboard. Each only reads, never c
 | `GuardianPing` | `!GuardianPing` | Liveness check. Always returns "pong", confirming that Guardian automations run on this server. | An operator | 8 Install and upgrade |
 | `GuardianHealthCheck` | `!GuardianHealthCheck [test_model= test_routing= test_bridge= max_model_calls= verbose=]` (Cortex platform also `include_xql=`) | Read-only self-test: checks the package content, the Lists, the integrations, the model (a tiny call), the core scripts and the tool chokepoint, and returns one report with PASS, WARN or FAIL for every check and the likely cause and fix for every problem. It never writes a List, toggles the kill switch or runs a Job or playbook. | An operator after an install or an upgrade | 8 Install and upgrade |
 | `GuardianContentBackup` | `!GuardianContentBackup` | Exports all custom content as a tar.gz attached to the War Room, with item counts by type. For backup or comparison with the pack files. | An operator | 8 Install and upgrade |
-| `GuardianHousekeeping` | `!GuardianHousekeeping [probe_key=]` | The hourly sweep of five independent steps (below). Also answers `probe_key=<key>` so a widget can read another incident's context. | The GuardianHousekeeping job, through its playbook; an operator; GuardianWidgetLoopHealth | 7 Keeping the system healthy |
+| `GuardianHousekeeping` | `!GuardianHousekeeping [probe_key=]` | The hourly sweep of independent steps (below). Also answers `probe_key=<key>` so a widget can read another incident's context. | The GuardianHousekeeping job, through its playbook; an operator; GuardianWidgetLoopHealth | 7 Keeping the system healthy |
 | `GuardianModelProfileUpdate` | `!GuardianModelProfileUpdate [force=]` | Saves the latest probe result (`Guardian.ModelProbe`) to `guardian_model_profile` as a `documented`, `confirmed`, `measured` or `quota` record (the 20% rule against `guardian_model_catalog`). Keeps the old profile if the result is untrustworthy; applies `guardian_settings.max_input_tokens_cap` when set; never touches `overrides`. | The "Save the model profile" task of GuardianModelAdaptation; an operator | 7 Keeping the system healthy |
 | `GuardianCaseCapture` | `!GuardianCaseCapture` | Writes one `guardian_memory` case record per incident closed in the last 30 hours with a verdict, updated in place, independent of the model. | The GuardianCaseCapture job (every four hours), through its playbook | 5 Skills and knowledge |
 
 **What `GuardianBootstrap` creates.** Ten Lists: `guardian_kill_switch`, `guardian_audit`, `guardian_cost_ledger`, `guardian_memory`, `guardian_approvals_ledger`, `guardian_jobs_registry`, `guardian_seed_version`, `guardian_skills_crud_index`, `guardian_model_calibration` and `guardian_model_profile`.
 **What `GuardianSeedContent` does on a normal install.** The configuration Lists delivered by the pack are protected, so for them it only verifies and records them as the baseline. It writes a placeholder only to restore a List that is missing, and it does not recreate skills listed in `guardian_seed_version.deleted_skills`.
-**The five steps of `GuardianHousekeeping`.** Each runs on its own, so one failure does not stop the others: (1) consolidate each active run's audit buffer into `guardian_audit`; (2) move `guardian_audit` rows older than `audit_retention_days` (30) into per-day archive Lists;
-(3) mark approvals still pending after `approval_sla_minutes` (60) as expired; (4) remove `guardian_memory` rows past their time to live; (5) the stalled-run watchdog: find runs still marked running whose incident has not changed for `stalled_run_minutes` (15), then restart the loop or stop it and release any pending approval, as `watchdog_policy` says.
+**The steps of `GuardianHousekeeping`.** Each runs on its own, so one failure does not stop the others: (1) consolidate each active run's audit buffer into `guardian_audit`; (2) move `guardian_audit` rows older than `audit_retention_days` (30) into per-day archive Lists;
+(3) mark approvals still pending after `approval_sla_minutes` (60) as expired; (4) remove `guardian_memory` rows past their time to live; (5) the stalled-run watchdog: find the sessions that are still going by their `guardianrunstatus` field (on any incident type, oldest first, at most 500 looked at and 50 acted on per sweep), stop the ones whose `guardianheartbeat` is older than `stalled_run_minutes` (15; a waiting session gets its wait plus an hour more), release any pending approval and mark them `stalled`, and, under the loop driver, wake a parked session whose approval is resolved or whose wait has passed its deadline; (6) on XSOAR 6 only, delete the `guardian_loopstate_<incident id>` List of every closed incident (at most 200 per sweep).
 
 ### H. Evaluation and testing
 
@@ -397,7 +399,7 @@ Every script exists in both editions under the same name, except the four incide
 | Script | XSOAR 6 | Cortex platform |
 |---|---|---|
 | `GuardianIntakeHygiene` | Runs from the pre-process rule and drops runs while the kill switch is on. | The script ships, but no pre-process rule is installed because pre-process rules do not run. The tick and the bridge still check the kill switch. |
-| `GuardianHousekeeping` | The watchdog sees every stalled "Guardian Agent Run" incident. | The watchdog sees only runs that have an issue; a Job run has none. |
+| `GuardianHousekeeping` | The watchdog sees every session on any incident type, wakes a parked session and deletes the state Lists of closed incidents. | The watchdog sees only sessions that have an issue (a Job run has none); there are no parked sessions to wake and no state Lists. |
 | `GuardianSimulateIncidents` | Creates the incident with `createNewIncident`. | Creates an issue by inserting an alert, then finds it by name (up to about a minute). The `incidenttype` argument has no effect. |
 | `GuardianSocAgentCreateInvestigation` | Creates a "Guardian Agent Run" incident. | Creates an issue by inserting an alert through the Core REST API integration, then finds it by name. The returned id is empty if the issue is not visible after about a minute. |
 | `GuardianReasoningTick`, `GuardianCompact`, `GuardianCompactCommand`, `GuardianPlanCommand`, `GuardianProbeModel`, `GuardianSubagentDispatch` | Send the model call's JSON arguments as plain text. | Send `messages`, `tools`, `response_format` and the compaction transcript as `b64:` base64 JSON. The model integrations and `GuardianCompact` accept both forms. |
@@ -418,3 +420,29 @@ The Cortex pack also adds six read commands to the allowlist (`core-get-issues`,
 ### Scripts not yet in a workflow
 
 These have no natural step in the eight flows and can be added later: `GuardianHelpCommand`, `GuardianSocAgentExportConfiguration`, `GuardianWidgetLoopHealth` (a dashboard widget, left out on purpose), `GuardianEval`, `GuardianEvalHarvest`, `GuardianSimulateIncidents` and `GuardianCommon`.
+
+---
+
+## 4. Playbooks (the session playbooks)
+
+Only the playbooks that run a model session are described here. Every playbook that starts a session (`GuardianTriageAndInvestigateIncident`, the seven `GuardianTriage<Type>` playbooks, `GuardianAgentLoop`, `GuardianEvalInvestigate`) calls `Guardian Session` where it once ran `GuardianReasoningTick`. XSOAR 6 pack only.
+
+| Playbook | What it is |
+|---|---|
+| `Guardian Session` | One model session as a sub-playbook. It takes the arguments of `GuardianReasoningTick` plus `driver` and `resume`. It begins the session (`GuardianReasoningTurn session_action=begin`), then branches on the driver: `loop` repeats `Guardian Session Turn` (3 seconds apart, at most 500 passes) and publishes the final state; `scheduled` runs one `GuardianReasoningTick` task. A session that could not begin runs nothing. |
+| `Guardian Session Turn` | One pass of the loop driver: the turn, a check whether a wait is over, and, while the session waits for an approval or an analyst, a manual task tagged `guardian-wait` that whoever resolves the wait completes. |
+| `Guardian Resume Session` | Continues the stored session of the incident with its transcript, started by hand (`!setPlaybook name="Guardian Resume Session"`). It checks the kill switch, then runs `Guardian Session` with `resume=only` and clears nothing. A stopped or failed session is re-opened; a session that ended `done` is re-opened only for a chat message it has not applied yet, and otherwise (or with no stored session) nothing starts. It never starts a new session. |
+| `Guardian Investigate This Incident` | The per-incident investigation, started by hand: kill switch check, clears the old session state, runs `Guardian Session`. |
+
+The eleven playbooks named `... (no scheduling)` are deprecated copies of these and of the triage playbooks, kept for one release; the health check names every incident type that still runs one.
+
+---
+
+## 5. Incident fields (the run status fields)
+
+| Field (`cliName`) | Type | What it holds |
+|---|---|---|
+| `guardianrunstatus` | short text | How the session is doing: `queued`, `running`, `waiting_approval`, `waiting_analyst`, `done`, `error`, `stopped` or `stalled`. One token, so a search needs no quoting. Associated to every incident type. Written when the status changes; `stalled` is written by the hourly sweep. |
+| `guardianheartbeat` | date | The time of the session's last sign of life: written with the status and with every model turn's cost. Associated to every incident type. The watchdog and `!guardian-stop` use it to tell a dead session from a live one. |
+
+Both are written only when `incident_fields_enabled` is true in `guardian_settings`. They are shown in the Guardian Agent Run layout next to `guardiantickcount`.

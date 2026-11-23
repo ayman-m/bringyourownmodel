@@ -157,7 +157,8 @@ def test_load_settings_defaults_when_missing(monkeypatch):
     assert settings["approval_sla_minutes"] == 60
     assert settings["audit_retention_days"] == 30
     assert settings["stalled_run_minutes"] == 15
-    assert settings["watchdog_policy"] == {"pending": "rearm", "awaiting_analyst": "rearm", "running": "reap"}
+    assert settings["awaiting_minutes"] == 30
+    assert "watchdog_policy" not in settings
 
 
 def test_load_settings_honors_overrides(monkeypatch):
@@ -171,6 +172,7 @@ def test_load_settings_honors_overrides(monkeypatch):
                             "approval_sla_minutes": 30,
                             "audit_retention_days": 7,
                             "stalled_run_minutes": 5,
+                            "awaiting_minutes": 10,
                             "watchdog_policy": {"running": "rearm"},
                         }
                     )
@@ -182,17 +184,8 @@ def test_load_settings_honors_overrides(monkeypatch):
     assert settings["approval_sla_minutes"] == 30
     assert settings["audit_retention_days"] == 7
     assert settings["stalled_run_minutes"] == 5
-    assert settings["watchdog_policy"]["running"] == "rearm"
-    assert settings["watchdog_policy"]["pending"] == "rearm"  # untouched default
-
-
-def test_load_settings_ignores_invalid_policy_value(monkeypatch):
-    _install(
-        monkeypatch,
-        {"getList": _get_list_router({"guardian_settings": json.dumps({"watchdog_policy": {"running": "banana"}})})},
-    )
-    settings = hk.guardian_hk_load_settings()
-    assert settings["watchdog_policy"]["running"] == "reap"  # falls back to default
+    assert settings["awaiting_minutes"] == 10
+    assert "watchdog_policy" not in settings  # an old key is ignored
 
 
 def test_load_settings_ignores_non_positive_numbers(monkeypatch):
@@ -273,7 +266,7 @@ def test_release_approval_marks_expired(monkeypatch):
 
 
 def test_release_approval_no_op_when_already_resolved(monkeypatch):
-    ledger = [{"approval_id": "a1", "status": "approved"}]
+    ledger = [{"approval_id": "a1", "status": "denied"}]
 
     def boom_set_list(args):
         raise AssertionError("must not write when nothing to release")
@@ -687,184 +680,7 @@ def test_read_incident_context_no_loop_state_yet(monkeypatch):
     assert result["data"] is None
 
 
-# --- guardian_hk_classify_stall ----------------------------------------------------
-
-
-def test_classify_stall_no_loop_state():
-    assert hk.guardian_hk_classify_stall(None) == (False, None)
-    assert hk.guardian_hk_classify_stall({}) == (False, None)
-
-
-def test_classify_stall_terminal_status_not_a_candidate():
-    assert hk.guardian_hk_classify_stall({"status": "done"}) == (False, None)
-    assert hk.guardian_hk_classify_stall({"status": "error"}) == (False, None)
-    assert hk.guardian_hk_classify_stall({"status": "stopped"}) == (False, None)
-
-
-def test_classify_stall_pending():
-    is_candidate, sub_state = hk.guardian_hk_classify_stall({"status": "running", "pending": {"approval_id": "a1"}})
-    assert is_candidate is True
-    assert sub_state == "pending"
-
-
-def test_classify_stall_awaiting_analyst():
-    is_candidate, sub_state = hk.guardian_hk_classify_stall(
-        {"status": "running", "pending": None, "awaiting_analyst": {"question": "q"}}
-    )
-    assert is_candidate is True
-    assert sub_state == "awaiting_analyst"
-
-
-def test_classify_stall_bare_running():
-    is_candidate, sub_state = hk.guardian_hk_classify_stall({"status": "running", "pending": None, "awaiting_analyst": None})
-    assert is_candidate is True
-    assert sub_state == "running"
-
-
-def test_classify_stall_pending_takes_precedence_over_awaiting():
-    is_candidate, sub_state = hk.guardian_hk_classify_stall(
-        {"status": "running", "pending": {"approval_id": "a1"}, "awaiting_analyst": {"question": "q"}}
-    )
-    assert sub_state == "pending"
-
-
-# --- guardian_hk_reap_incident ------------------------
-
-
-def test_reap_incident_success(monkeypatch):
-    calls = []
-
-    def api_post(args):
-        calls.append(args["uri"])
-        body = json.loads(args["body"])
-        calls.append(body.get("data"))
-        return [{"Type": 1, "Contents": {"response": "ok"}}]
-
-    _install(monkeypatch, {"demisto-api-post": api_post})
-    result = hk.guardian_hk_reap_incident("42", "running")
-    assert result["ok"] is True
-    assert result["state_mutated"] is True
-    assert any("Guardian.Loop.status value=stopped" in str(c) for c in calls)
-    assert any("Guardian.Loop.stall_reason" in str(c) for c in calls)
-
-
-def test_reap_incident_partial_failure(monkeypatch):
-    call_count = {"n": 0}
-
-    def api_post(args):
-        call_count["n"] += 1
-        if call_count["n"] == 1:
-            return [{"Type": 1, "Contents": {"response": "ok"}}]
-        return [{"Type": 4, "Contents": "boom"}]
-
-    _install(monkeypatch, {"demisto-api-post": api_post})
-    result = hk.guardian_hk_reap_incident("42", "running")
-    assert result["ok"] is False
-    assert result["state_mutated"] is False
-
-
-# --- guardian_hk_run_watchdog (end to end fixtures) --------------------------------
-
-
-def _recording_router(probe_map, posted):
-    """`_entry_execute_sync_router` that also records every command posted to an incident."""
-    inner = _entry_execute_sync_router(probe_map)
-
-    def handler(args):
-        posted.append(json.loads(args["body"])["data"])
-        return inner(args)
-
-    return handler
-
-
-@pytest.mark.parametrize("state,sub_state", [({"approval_id": "a1"}, "pending"), (None, "awaiting_analyst")])
-def test_run_watchdog_leaves_a_waiting_run_alone_and_counts_it(monkeypatch, state, sub_state):
-    incidents = [{"id": "1", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "1"}]  # 60m stale
-    loop = {"status": "running", "pending": state} if state else {"status": "running", "awaiting_analyst": {"question": "q"}}
-    posted = []
-    _install(monkeypatch, {"demisto-api-post": _recording_router({"1": loop}, posted)})
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result["ok"] is True and result["reaped"] == [] and result["skipped"] == [] and set(result) == {"ok", "waiting", "reaped", "skipped", "errors"}
-    assert [(w["incident_id"], w["sub_state"]) for w in result["waiting"]] == [("1", sub_state)]
-    # nothing but the read of the run's state was posted: no tick, no Set, no audit row
-    assert posted and all("probe_key=" in data for data in posted)
-
-
-def test_run_watchdog_policy_rearm_for_a_running_stall_means_leave_alone_too(monkeypatch):
-    incidents = [{"id": "1", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "1"}]
-    posted = []
-    _install(monkeypatch, {"demisto-api-post": _recording_router({"1": {"status": "running"}}, posted)})
-    policy = {"pending": "rearm", "awaiting_analyst": "rearm", "running": "rearm"}
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, policy)
-    assert result["reaped"] == [] and result["waiting"] == [] and len(result["skipped"]) == 1
-    assert "leave alone" in result["skipped"][0]["reason"] and all("probe_key=" in data for data in posted)
-
-
-def test_housekeeping_has_no_function_that_posts_a_tick():
-    assert not hasattr(hk, "guardian_hk_rearm_incident")
-
-
-def test_run_watchdog_reaps_bare_running_stall_and_releases_pending(monkeypatch):
-    incidents = [{"id": "2", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "2"}]
-    ledger = [{"approval_id": "a9", "status": "pending"}]
-    set_calls = {}
-
-    # sub_state "pending" here (Loop.pending set) -- exercised with the
-    # policy override below forcing "pending" -> "reap" so the release-path
-    # (Loop.pending.approval_id -> guardian_approvals_ledger release) fires.
-    _install(
-        monkeypatch,
-        {
-            "demisto-api-post": _entry_execute_sync_router({"2": {"status": "running", "pending": {"approval_id": "a9"}}}),
-            "getList": _get_list_router({"guardian_approvals_ledger": json.dumps(ledger)}),
-            "setList": _capturing_set_list(set_calls),
-        },
-    )
-    policy = {"pending": "reap", "awaiting_analyst": "rearm", "running": "reap"}
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, policy)
-    assert result["ok"] is True
-    assert len(result["reaped"]) == 1
-    assert result["reaped"][0]["approval_released"] is True
-    saved = json.loads(set_calls["calls"][0]["listData"])
-    assert saved[0]["status"] == "expired"
-
-
-def test_run_watchdog_skips_incident_not_stale_enough(monkeypatch):
-    incidents = [{"id": "3", "modified": "2026-07-06T11:50:00.000Z", "investigation_id": "3"}]  # only 10m stale
-
-    def boom(args):
-        raise AssertionError("must not read context for a fresh incident")
-
-    _install(monkeypatch, {"demisto-api-post": boom})
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result == {"ok": True, "waiting": [], "reaped": [], "skipped": [], "errors": []}
-
-
-def test_run_watchdog_skips_incident_with_unknown_age(monkeypatch):
-    incidents = [{"id": "4", "modified": None, "investigation_id": "4"}]
-
-    def boom(args):
-        raise AssertionError("must not read context when age is unknown")
-
-    _install(monkeypatch, {"demisto-api-post": boom})
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result["waiting"] == [] and result["reaped"] == []
-
-
-def test_run_watchdog_skips_uninvestigated_incident_silently(monkeypatch):
-    # status:0/Pending -> empty investigation_id -> never started ticking ->
-    # not a stall candidate, and NOT an error (nothing there to watch).
-    incidents = [
-        {"id": "8", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": ""},
-        {"id": "9", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": None},
-    ]
-
-    def boom(args):
-        raise AssertionError("must not probe an un-investigated incident")
-
-    _install(monkeypatch, {"demisto-api-post": boom})
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result == {"ok": True, "waiting": [], "reaped": [], "skipped": [], "errors": []}
+# --- the incidents of the Guardian Agent Run type ---------------------------------------------------------------
 
 
 def test_search_active_runs_excludes_pending_and_sorts_newest_first(monkeypatch):
@@ -891,36 +707,486 @@ def test_search_active_runs_excludes_pending_and_sorts_newest_first(monkeypatch)
     assert flt["size"] == 200 and flt["page"] == 0
 
 
-def test_run_watchdog_skips_terminal_incident(monkeypatch):
-    incidents = [{"id": "5", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "5"}]
-
-    _install(monkeypatch, {"demisto-api-post": _entry_execute_sync_router({"5": {"status": "done"}})})
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result == {"ok": True, "waiting": [], "reaped": [], "skipped": [], "errors": []}
 
 
-def test_run_watchdog_records_unrecognized_policy_as_skipped_not_reaped(monkeypatch):
-    incidents = [{"id": "6", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "6"}]
+# --- the watchdog's fake tenant ------------------------------------------------------------------------------------------
 
-    _install(
-        monkeypatch,
-        {"demisto-api-post": _entry_execute_sync_router({"6": {"status": "running", "pending": {"approval_id": "a1"}}})},
-    )
-    bad_policy = {"pending": "banana", "awaiting_analyst": "rearm", "running": "reap"}
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, bad_policy)
-    assert result["waiting"] == []
-    assert result["reaped"] == []
-    assert len(result["skipped"]) == 1
-    assert result["skipped"][0]["incident_id"] == "6"
+NOW_TS = "2026-07-06T12:00:00.000Z"
+NOW_EPOCH = 1783339200  # NOW_TS in seconds since the epoch
+SETTINGS = {"stalled_run_minutes": 15, "approval_sla_minutes": 60, "awaiting_minutes": 30}
 
 
-def test_run_watchdog_records_context_read_error(monkeypatch):
-    incidents = [{"id": "7", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "7"}]
+def ago(minutes):
+    """The ISO time `minutes` before NOW_TS."""
+    import datetime
 
-    _install(monkeypatch, {"demisto-api-post": _entry_execute_sync_router({"7": _PROBE_ERROR})})
-    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result["ok"] is False
-    assert result["errors"][0]["incident_id"] == "7"
+    when = datetime.datetime(2026, 7, 6, 12, 0, 0, tzinfo=datetime.timezone.utc) - datetime.timedelta(minutes=minutes)
+    return when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class Tenant:
+    """What the sweep talks to: incidents (searched by field query, or by id), their custom fields, the Lists, `taskComplete`, remote
+    entries (`probe_key=` reads, `Set`, audit notes), `/lists/names` and `/lists/delete`. Everything it was asked is kept for assertions."""
+
+    def __init__(self, monkeypatch, lists=None, probes=None, task_reply=None, names=None, closed=(), list_names_command="demisto-api-get"):
+        self.incidents = {}
+        self.lists = dict(lists or {})
+        self.probes = dict(probes or {})
+        self.inboxes = {}       # investigationId -> the value of Guardian.Inbox a `probe_key=Inbox` read answers
+        self.task_reply = task_reply
+        self.tasks = []
+        self.searches = []      # the filter of every /incidents/search
+        self.remote = []        # (investigationId, data) of every /entry/execute/sync that is not a probe
+        self.probed = []
+        self.deleted = []
+        self.names = list(names or [])
+        self.closed = set(closed)
+        self.calls = []
+        self.list_names_command = list_names_command
+        handlers = {
+            "GetTime": _get_time_handler(NOW_TS),
+            "getList": self.get_list,
+            "setList": self.set_list,
+            "createList": self.set_list,
+            "demisto-api-post": self.api_post,
+            "demisto-api-get": self.api_get,
+            "core-api-get": self.api_get,
+            "taskComplete": self.task_complete,
+        }
+        monkeypatch.setattr(hk.demisto, "executeCommand", self.execute_with(handlers))
+        monkeypatch.setattr(hk.demisto, "error", lambda msg: None)
+        monkeypatch.setattr(hk.demisto, "debug", lambda msg: None)
+        monkeypatch.setattr(hk.demisto, "incident", lambda: {"id": "999"})
+
+    def execute_with(self, handlers):
+        def execute(command, args):
+            self.calls.append(command)
+            if command not in handlers:
+                raise AssertionError("unexpected command: {} {}".format(command, args))
+            return handlers[command](args)
+
+        return execute
+
+    def add_run(self, incident_id, run_status, heartbeat_minutes_ago=None, modified_minutes_ago=0, status=1, name="run"):
+        custom = {"guardianrunstatus": run_status}
+        if heartbeat_minutes_ago is not None:
+            custom["guardianheartbeat"] = ago(heartbeat_minutes_ago)
+        self.incidents[str(incident_id)] = {"id": str(incident_id), "name": name, "version": 1, "status": status,
+                                            "modified": ago(modified_minutes_ago), "CustomFields": custom}
+
+    def add_loop_list(self, incident_id, state, heartbeat_minutes_ago=None, token="tok-1", **header):
+        stamped = dict(state, heartbeat=ago(heartbeat_minutes_ago)) if heartbeat_minutes_ago is not None else state
+        self.lists["guardian_loopstate_{}".format(incident_id)] = hk.guardian_loopstate_pack(
+            stamped, dict({"token": token, "driver": "loop", "begun_at": ago(300), "passes": 3}, **header))
+
+    def get_list(self, args):
+        name = args["listName"]
+        if name not in self.lists:
+            return [{"Type": 4, "Contents": "Item not found (8) on list [{}]".format(name)}]
+        value = self.lists[name]
+        return [{"Type": 1, "Contents": value if isinstance(value, str) else json.dumps(value)}]
+
+    def set_list(self, args):
+        self.lists[args["listName"]] = args["listData"]
+        return [{"Type": 1, "Contents": "Done"}]
+
+    def task_complete(self, args):
+        self.tasks.append(dict(args))
+        return self.task_reply if self.task_reply is not None else [{"Type": 1, "Contents": '{"id":["7"]}'}]
+
+    def api_get(self, args):
+        assert args["uri"] == "/lists/names"
+        return [{"Type": 1, "Contents": {"response": list(self.names)}}]
+
+    def watch_results(self):
+        live = [inc for inc in self.incidents.values() if inc["CustomFields"].get("guardianrunstatus") in hk.GUARDIAN_HK_LIVE_STATUSES and inc["status"] != 2]
+        return sorted(live, key=lambda inc: inc["modified"])
+
+    def api_post(self, args):
+        uri, body = args["uri"], json.loads(args["body"])
+        if uri == "/incidents/search":
+            flt = body["filter"]
+            self.searches.append(flt)
+            if "query" in flt:
+                results = self.watch_results()
+                size, page = flt["size"], flt["page"]
+                return [{"Type": 1, "Contents": {"response": {"total": len(results), "data": results[page * size:(page + 1) * size]}}}]
+            found = [dict(self.incidents[i]) for i in flt["id"] if i in self.incidents]
+            found += [{"id": i, "status": 2} for i in flt["id"] if i in self.closed and i not in self.incidents]
+            return [{"Type": 1, "Contents": {"response": {"total": len(found), "data": found}}}]
+        if uri == "/incident":
+            self.incidents[body["id"]] = body
+            return [{"Type": 1, "Contents": {"response": body}}]
+        if uri == "/lists/delete":
+            self.deleted.append(body["id"])
+            self.lists.pop(body["id"], None)
+            return [{"Type": 1, "Contents": {"response": "{}"}}]
+        if uri == "/entry/execute/sync":
+            inv, data = body["investigationId"], body["data"]
+            if "probe_key=" in data:
+                self.probed.append(inv)
+                value = self.inboxes.get(inv) if "probe_key=Inbox" in data else self.probes.get(inv)
+                if value is _PROBE_ERROR:
+                    return [{"Type": 1, "Contents": {"response": [{"type": 4, "contents": "boom"}]}}]
+                return [{"Type": 1, "Contents": {"response": [{"type": 1, "contents": json.dumps(value)}]}}]
+            self.remote.append((inv, data))
+            return [{"Type": 1, "Contents": {"response": [{"type": 1, "contents": "ok"}]}}]
+        raise AssertionError("unrouted uri {}".format(uri))
+
+    def status_of(self, incident_id):
+        return self.incidents[str(incident_id)]["CustomFields"].get("guardianrunstatus")
+
+    def sweep(self, settings=None):
+        found = hk.guardian_hk_search_watchdog_runs()
+        return hk.guardian_hk_run_watchdog(found["runs"], NOW_TS, dict(SETTINGS, **(settings or {})))
+
+
+# --- the search of the sessions that are still going -------------------------------------------------------------------------------
+
+
+def test_the_search_asks_for_the_live_statuses_oldest_first_100_per_page(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    tenant.add_run(1, "running", 0)
+    found = hk.guardian_hk_search_watchdog_runs()
+    assert found["error"] is None and [run["id"] for run in found["runs"]] == ["1"]
+    flt = tenant.searches[0]
+    assert flt["query"] == "guardianrunstatus:(queued running waiting_approval waiting_analyst) and -status:closed"
+    assert flt["sort"] == [{"field": "modified", "asc": True}] and flt["size"] == 100 and flt["page"] == 0
+    assert found["runs"][0]["run_status"] == "running" and found["runs"][0]["heartbeat"]
+
+
+def test_the_search_pages_one_call_at_a_time_and_stops_at_five_pages(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    for number in range(620):
+        tenant.add_run(number, "running", 0, modified_minutes_ago=1000 - number)
+    found = hk.guardian_hk_search_watchdog_runs()
+    assert len(found["runs"]) == 500 and [flt["page"] for flt in tenant.searches] == [0, 1, 2, 3, 4]
+    assert found["runs"][0]["id"] == "0"  # the oldest first
+
+
+def test_the_search_stops_at_a_short_page(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    for number in range(130):
+        tenant.add_run(number, "running", 0)
+    found = hk.guardian_hk_search_watchdog_runs()
+    assert len(found["runs"]) == 130 and [flt["page"] for flt in tenant.searches] == [0, 1]
+
+
+def test_a_page_that_fails_ends_the_search_with_what_was_found(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    for number in range(150):
+        tenant.add_run(number, "running", 0)
+    original = tenant.api_post
+
+    def failing(args):
+        if json.loads(args["body"]).get("filter", {}).get("page") == 1:
+            return [{"Type": 4, "Contents": "the server is busy"}]
+        return original(args)
+
+    monkeypatch.setattr(hk.demisto, "executeCommand", tenant.execute_with({"demisto-api-post": failing}))
+    found = hk.guardian_hk_search_watchdog_runs()
+    assert len(found["runs"]) == 100 and "busy" in found["error"]
+
+
+# --- the watchdog ------------------------------------------------------------------------------------------------------------------
+
+
+def test_a_run_that_works_is_not_read_at_all(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    tenant.add_run(1, "running", 3)
+    tenant.add_run(2, "queued", 14)
+    out = tenant.sweep()
+    assert out["ok"] is True and out["stalled"] == [] and out["woken"] == [] and out["skipped"] == [] and out["errors"] == []
+    assert tenant.probed == [] and tenant.remote == [] and tenant.tasks == [] and "getList" not in tenant.calls
+    assert set(out) == {"ok", "stalled", "woken", "skipped", "errors", "corrected", "capped"}
+
+
+def test_a_run_with_no_heartbeat_uses_the_incident_modified_time(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    tenant.add_run(1, "running", None, modified_minutes_ago=5)
+    tenant.add_run(2, "running", None, modified_minutes_ago=40)
+    tenant.probes["2"] = {"status": "running"}
+    out = tenant.sweep()
+    assert [item["incident_id"] for item in out["stalled"]] == ["2"]
+
+
+def test_a_run_whose_age_cannot_be_read_is_left_alone(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    tenant.add_run(1, "running", None)
+    tenant.incidents["1"]["modified"] = "garbage"
+    out = tenant.sweep()
+    assert out["stalled"] == [] and [item["incident_id"] for item in out["skipped"]] == ["1"] and tenant.remote == []
+
+
+def test_a_stalled_running_run_is_stopped_in_its_context_marked_stalled_and_its_approval_released(monkeypatch):
+    ledger = [{"approval_id": "a9", "status": "pending"}]
+    tenant = Tenant(monkeypatch, lists={"guardian_approvals_ledger": json.dumps(ledger)},
+                    probes={"2": {"status": "running", "pending": {"approval_id": "a9"}}})
+    tenant.add_run(2, "running", 47)
+    out = tenant.sweep()
+    assert out["ok"] is True and len(out["stalled"]) == 1
+    item = out["stalled"][0]
+    assert (item["incident_id"], item["minutes_stale"], item["driver"], item["approval_released"]) == ("2", 47, "scheduled", True)
+    closes = [data for inv, data in tenant.remote if inv == "2" and data.startswith("!GuardianHousekeeping")]
+    assert closes == ['!GuardianHousekeeping close_reason="stalled: no heartbeat for 47 minutes"']
+    assert any(data.startswith("!GuardianAuditWrite") for _inv, data in tenant.remote)
+    assert tenant.status_of(2) == "stalled"
+    assert json.loads(tenant.lists["guardian_approvals_ledger"])[0]["status"] == "expired"
+
+
+def test_a_run_whose_session_has_ended_is_not_stalled_its_status_is_corrected(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"3": {"status": "done"}})
+    tenant.add_run(3, "running", 90)
+    out = tenant.sweep()
+    assert out["stalled"] == [] and out["corrected"] == [{"incident_id": "3", "from": "running", "to": "done"}]
+    assert tenant.remote == [] and tenant.status_of(3) == "done"
+    assert tenant.sweep()["corrected"] == []  # it left the search
+
+
+def test_a_run_with_no_loop_state_anywhere_only_gets_its_status_changed(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"4": None})
+    tenant.add_run(4, "queued", 90)
+    out = tenant.sweep()
+    assert [item["incident_id"] for item in out["stalled"]] == ["4"] and tenant.remote == [] and tenant.status_of(4) == "stalled"
+
+
+@pytest.mark.parametrize("status,minutes,stalled", [
+    ("waiting_approval", 134, False), ("waiting_approval", 136, True),   # 60 + 15 + 60 = 135 minutes
+    ("waiting_analyst", 104, False), ("waiting_analyst", 106, True),     # 30 + 15 + 60 = 105 minutes
+])
+def test_a_waiting_scheduled_run_is_given_its_wait_plus_the_stall_limit_plus_an_hour(monkeypatch, status, minutes, stalled):
+    tenant = Tenant(monkeypatch, probes={"5": {"status": "running"}})
+    tenant.add_run(5, status, minutes)
+    out = tenant.sweep()
+    assert bool(out["stalled"]) is stalled and tenant.tasks == []  # a scheduled session polls for itself: never woken
+
+
+def test_the_limits_follow_the_settings(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"5": {"status": "running"}})
+    tenant.add_run(5, "waiting_approval", 100)
+    assert tenant.sweep(dict(approval_sla_minutes=10))["stalled"][0]["incident_id"] == "5"  # 10 + 15 + 60 = 85 < 100
+    tenant = Tenant(monkeypatch, probes={"6": {"status": "running"}})
+    tenant.add_run(6, "running", 20)
+    assert tenant.sweep(dict(stalled_run_minutes=30))["stalled"] == []
+
+
+def test_one_sweep_acts_on_at_most_fifty_runs_and_says_so(monkeypatch):
+    tenant = Tenant(monkeypatch)
+    for number in range(60):
+        tenant.add_run(number, "running", 90, modified_minutes_ago=500 - number)
+        tenant.probes[str(number)] = {"status": "running"}
+    out = tenant.sweep()
+    assert len(out["stalled"]) == 50 and out["capped"] is True
+    assert [item["incident_id"] for item in out["stalled"]] == [str(number) for number in range(50)]  # the oldest first
+    assert tenant.status_of(55) == "running"
+
+
+def test_a_failure_on_one_run_does_not_stop_the_others(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"1": _PROBE_ERROR, "2": {"status": "running"}})
+    tenant.add_run(1, "running", 90, modified_minutes_ago=100)
+    tenant.add_run(2, "running", 90, modified_minutes_ago=50)
+    out = tenant.sweep()
+    assert out["ok"] is False and out["errors"][0]["incident_id"] == "1" and out["errors"][0]["stage"] == "context_read"
+    assert [item["incident_id"] for item in out["stalled"]] == ["2"]
+    assert tenant.status_of(1) == "running"  # nothing was changed on the run that could not be read
+
+
+def test_a_run_whose_state_was_closed_but_whose_status_write_failed_is_corrected_by_the_next_sweep(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"7": {"status": "stopped", "stall_reason": "stalled: no heartbeat for 20 minutes"}})
+    tenant.add_run(7, "running", 90)
+    assert tenant.sweep()["corrected"][0]["to"] == "stopped"
+
+
+def test_the_watchdog_never_posts_a_tick_and_the_policy_is_gone():
+    assert not hasattr(hk, "guardian_hk_rearm_incident") and not hasattr(hk, "guardian_hk_classify_stall")
+    assert not hasattr(hk, "GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY") and "watchdog_policy" not in hk.guardian_hk_load_settings.__doc__
+
+
+def test_the_watchdog_reports_an_unreadable_clock_as_an_error(monkeypatch):
+    out = hk.guardian_hk_run_watchdog([{"id": "1"}], "garbage", SETTINGS)
+    assert out["ok"] is False and out["errors"][0]["stage"] == "clock"
+
+
+# --- a session that is alive is never closed: the newest of three heartbeats ---------------------------------------------------------
+
+
+def test_a_run_whose_field_is_old_but_whose_state_saved_seconds_ago_is_left_alone(monkeypatch):
+    # field writes were switched off: the field never moves again, while every save of the session writes its heartbeat to the context
+    ledger = {"guardian_approvals_ledger": json.dumps([{"approval_id": "a9", "status": "pending"}])}
+    tenant = Tenant(monkeypatch, lists=ledger, probes={"2": {"status": "running", "pending": {"approval_id": "a9"}, "heartbeat": ago(0.5)}})
+    tenant.add_run(2, "running", 40)
+    out = tenant.sweep()
+    assert out["stalled"] == [] and out["corrected"] == [] and out["errors"] == [] and tenant.remote == []
+    assert tenant.status_of(2) == "running" and json.loads(tenant.lists["guardian_approvals_ledger"])[0]["status"] == "pending"
+
+
+def test_a_waiting_run_with_an_old_field_and_a_fresh_state_heartbeat_is_left_alone(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"3": {"status": "running", "driver": "scheduled", "heartbeat": ago(1)}})
+    tenant.add_run(3, "waiting_analyst", 400)
+    out = tenant.sweep()
+    assert out["stalled"] == [] and tenant.status_of(3) == "waiting_analyst" and tenant.remote == []
+
+
+def test_a_run_with_no_field_at_all_and_a_fresh_state_heartbeat_is_left_alone(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"4": {"status": "running", "heartbeat": ago(2)}})
+    tenant.add_run(4, "running", None, modified_minutes_ago=300)
+    assert tenant.sweep()["stalled"] == [] and tenant.remote == []
+
+
+def test_a_run_is_stalled_only_when_all_three_heartbeats_are_old(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"5": {"status": "running", "heartbeat": ago(40)}})
+    tenant.add_run(5, "running", 40)
+    out = tenant.sweep()
+    assert [item["incident_id"] for item in out["stalled"]] == ["5"] and out["stalled"][0]["minutes_stale"] == 40
+
+
+def test_the_minutes_in_the_stall_reason_come_from_the_newest_of_the_three(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"6": {"status": "running", "heartbeat": ago(20)}})
+    tenant.add_run(6, "running", 90)
+    out = tenant.sweep()
+    assert out["stalled"][0]["minutes_stale"] == 20
+    assert ("6", '!GuardianHousekeeping close_reason="stalled: no heartbeat for 20 minutes"') in tenant.remote
+
+
+def test_a_run_whose_context_cannot_be_read_is_skipped_as_an_error_and_never_stalled(monkeypatch):
+    ledger = {"guardian_approvals_ledger": json.dumps([{"approval_id": "a9", "status": "pending"}])}
+    tenant = Tenant(monkeypatch, lists=ledger, probes={"7": _PROBE_ERROR})
+    tenant.add_run(7, "running", 90)
+    out = tenant.sweep()
+    assert out["stalled"] == [] and [(e["incident_id"], e["stage"]) for e in out["errors"]] == [("7", "context_read")]
+    assert tenant.remote == [] and tenant.status_of(7) == "running" and json.loads(tenant.lists["guardian_approvals_ledger"])[0]["status"] == "pending"
+
+
+# --- an approval that a person gave and that will never run is not left approved -------------------------------------------------------
+
+
+def _stall_with_approval(monkeypatch, row):
+    tenant = Tenant(monkeypatch, lists={"guardian_approvals_ledger": json.dumps([row])},
+                    probes={"8": {"status": "running", "pending": {"approval_id": "a-1"}, "heartbeat": ago(90)}})
+    tenant.add_run(8, "running", 90)
+    return tenant, tenant.sweep()
+
+
+def test_a_stalled_run_marks_an_approved_action_that_never_ran_and_names_the_approval_and_the_approver(monkeypatch):
+    tenant, out = _stall_with_approval(monkeypatch, {"approval_id": "a-1", "status": "approved", "resolved_by": "alice", "consumed": False})
+    row = json.loads(tenant.lists["guardian_approvals_ledger"])[0]
+    assert row["status"] == "expired" and row["resolved_by"] == "alice" and row["reason"].startswith("approved but not run")
+    assert out["stalled"][0]["approval_not_run_by"] == "alice" and out["stalled"][0]["approval_released"] is False
+    assert any("close_reason=\"stalled: no heartbeat for 90 minutes; approval a-1 (approved by alice) was not run\"" in data for _inv, data in tenant.remote)
+
+
+@pytest.mark.parametrize("row", [
+    {"approval_id": "a-1", "status": "approved", "resolved_by": "alice", "consumed": True},
+    {"approval_id": "a-1", "status": "approved", "kind": "plan", "steps": [{"consumed": False}, {"consumed": True}]},
+    {"approval_id": "a-1", "status": "denied"},
+])
+def test_a_consumed_or_otherwise_resolved_approval_is_never_touched_by_a_stalled_run(monkeypatch, row):
+    tenant, out = _stall_with_approval(monkeypatch, row)
+    assert json.loads(tenant.lists["guardian_approvals_ledger"])[0] == row and out["stalled"][0]["approval_not_run_by"] is None
+
+
+def test_a_pending_approval_of_a_stalled_run_is_still_released(monkeypatch):
+    tenant, out = _stall_with_approval(monkeypatch, {"approval_id": "a-1", "status": "pending"})
+    assert json.loads(tenant.lists["guardian_approvals_ledger"])[0]["status"] == "expired" and out["stalled"][0]["approval_released"] is True
+
+
+def test_release_approval_marks_an_approved_unconsumed_row_as_not_run_and_never_a_consumed_one(monkeypatch):
+    saved = {}
+    ledger = [{"approval_id": "a1", "status": "approved", "resolved_by": "alice", "consumed": False}, {"approval_id": "a2", "status": "approved", "consumed": True}]
+    _install(monkeypatch, {"getList": _get_list_router({"guardian_approvals_ledger": json.dumps(ledger)}), "setList": _capturing_set_list(saved)})
+    assert hk.guardian_hk_release_approval("a1", NOW_TS) == {"ok": True, "released": False, "unrun_by": "alice"}
+    rows = json.loads(saved["calls"][0]["listData"])
+    assert rows[0]["status"] == "expired" and rows[0]["expired_by"] == "system" and rows[0]["resolved_by"] == "alice" and rows[1]["status"] == "approved"
+    saved.clear()
+    assert hk.guardian_hk_release_approval("a2", NOW_TS) == {"ok": True, "released": False} and saved == {}
+
+
+# --- closing a session from outside closes its inbox too -----------------------------------------------------------------------------
+
+
+def _chat(event_id, minutes_ago=5, text="please look again"):
+    return {"id": event_id, "time": ago(minutes_ago), "kind": "chat", "text": text, "by": "alice", "args": {}}
+
+
+def _unapplied_chats(state, inbox):
+    """The chat events of `inbox` that the session `state` has not applied: what the tick's own reopen rule and `resume` look at."""
+    seen = set(state.get("inbox_seen") or [])
+    return [event["id"] for event in hk.guardian_inbox_events(inbox) if event["kind"] == "chat" and event["text"].strip() and event["id"] not in seen]
+
+
+def test_the_context_close_marks_every_event_in_the_inbox_as_applied_and_a_later_chat_is_not(monkeypatch):
+    inbox = [_chat("c1", 30), _chat("c2", 20, "answer"), {"id": "w1", "time": ago(10), "kind": "wake", "text": "", "by": "", "args": {}}]
+    loop = {"status": "running", "tick": 3, "messages": [{"role": "user", "content": "x"}], "inbox_seen": ["c0"], "pending": {"approval_id": "a-1"},
+            "awaiting_analyst": {"question": "q"}}
+    written = {}
+    monkeypatch.setattr(hk.demisto, "context", lambda: {"Guardian": {"Loop": loop, "Inbox": inbox}})
+    monkeypatch.setattr(hk.demisto, "setContext", lambda path, value: written.update({path: json.loads(json.dumps(value))}) or {"status": True})
+    assert hk.guardian_hk_close_context("stalled: no heartbeat for 40 minutes") == {"closed": True, "why": ""}
+    state = written["Guardian.Loop"]
+    assert state["status"] == "stopped" and state["stall_reason"] == "stalled: no heartbeat for 40 minutes" and state["tick"] == 3 and state["messages"]
+    assert state["pending"] is None and state["awaiting_analyst"] is None and state["inbox_seen"] == ["c0", "c1", "c2", "w1"]
+    assert _unapplied_chats(state, inbox) == [] and _unapplied_chats(state, inbox + [_chat("c3", 0)]) == ["c3"]
+
+
+def test_the_context_close_leaves_an_ended_session_and_an_empty_context_alone(monkeypatch):
+    written = {}
+    monkeypatch.setattr(hk.demisto, "setContext", lambda path, value: written.update({path: value}) or {"status": True})
+    for loop, why in (({"status": "done", "messages": ["m"]}, "the session has ended already"), (None, "the incident has no session state"), ({}, "the incident has no session state")):
+        monkeypatch.setattr(hk.demisto, "context", lambda loop=loop: {"Guardian": {"Loop": loop, "Inbox": [_chat("c1")]}} if loop is not None else {})
+        assert hk.guardian_hk_close_context("x") == {"closed": False, "why": why}
+    assert written == {}
+
+
+def test_main_in_close_mode_closes_the_session_state_and_never_runs_the_sweep(monkeypatch):
+    hk.RESULTS.clear()
+    written = {}
+    monkeypatch.setattr(hk.demisto, "args", lambda: {"close_reason": "stalled: no heartbeat for 30 minutes"})
+    monkeypatch.setattr(hk.demisto, "context", lambda: {"Guardian": {"Loop": {"status": "running", "messages": ["m"]}, "Inbox": [_chat("c1")]}})
+    monkeypatch.setattr(hk.demisto, "setContext", lambda path, value: written.update({path: value}) or {"status": True})
+    monkeypatch.setattr(hk, "guardian_housekeeping_run", lambda: (_ for _ in ()).throw(AssertionError("the sweep must not run")))
+    hk.main()
+    assert json.loads(hk.RESULTS[0].readable_output) == {"closed": True, "why": ""} and written["Guardian.Loop"]["inbox_seen"] == ["c1"]
+    assert hk.RESULTS[0].to_context()["IgnoreAutoExtract"] is True
+
+
+def test_a_stalled_scheduled_run_is_closed_by_a_remote_run_in_its_own_incident_and_a_failure_of_it_is_an_error(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"9": {"status": "running", "heartbeat": ago(90), "inbox_seen": []}})
+    tenant.add_run(9, "running", 90)
+    original = tenant.api_post
+
+    def refusing(args):
+        body = json.loads(args["body"]) if args.get("body") else {}
+        if args["uri"] == "/entry/execute/sync" and "close_reason" in body.get("data", ""):
+            return [{"Type": 1, "Contents": {"response": [{"type": 4, "contents": "script failed"}]}}]
+        return original(args)
+
+    monkeypatch.setattr(hk.demisto, "executeCommand", tenant.execute_with({
+        "getList": tenant.get_list, "setList": tenant.set_list, "demisto-api-post": refusing, "GetTime": _get_time_handler(NOW_TS)}))
+    out = tenant.sweep()
+    assert out["stalled"] == [] and [(e["incident_id"], e["stage"]) for e in out["errors"]] == [("9", "reap")] and tenant.status_of(9) == "running"
+
+
+# --- this edition has no state Lists and no parked sessions ------------------------------------------------------------------------------
+
+
+def test_the_cleanup_of_state_lists_does_nothing_on_this_edition(monkeypatch):
+    tenant = Tenant(monkeypatch, names=["guardian_loopstate_1"], closed={"1"})
+    out = hk.guardian_hk_cleanup_state_lists()
+    assert out["supported"] is False and out["deleted"] == 0 and tenant.calls == [] and tenant.deleted == []
+
+
+def test_a_session_that_the_watchdog_closes_is_never_released_from_a_wait_task_on_this_edition(monkeypatch):
+    tenant = Tenant(monkeypatch, probes={"64": {"status": "running", "heartbeat": ago(500)}})
+    tenant.add_run(64, "waiting_approval", 500)
+    out = tenant.sweep()
+    assert out["stalled"][0]["wait_released"] is False and tenant.tasks == [] and hk.guardian_hk_wake_closed("64") == {"tried": False}
+
+
+def test_a_waiting_run_is_never_woken_on_this_edition(monkeypatch):
+    tenant = Tenant(monkeypatch, lists={"guardian_approvals_ledger": json.dumps([{"approval_id": "a-1", "status": "approved"}])}, probes={"1": {"status": "running"}})
+    tenant.add_run(1, "waiting_approval", 20)
+    out = tenant.sweep()
+    assert out["woken"] == [] and out["stalled"] == [] and tenant.tasks == [] and hk.guardian_hk_wake("1") == {"tried": False}
 
 
 # --- guardian_housekeeping_run / main() (full orchestration smoke) ----------------
@@ -969,6 +1235,7 @@ def test_housekeeping_run_full_sweep_with_everything_mocked(monkeypatch):
     assert ops["reap_approvals"]["ok"] is True
     assert ops["reap_memory"]["ok"] is True
     assert ops["watchdog"]["ok"] is True
+    assert ops["cleanup_state_lists"]["supported"] is False
 
 
 def test_main_smoke(monkeypatch):
@@ -990,6 +1257,7 @@ def test_main_smoke(monkeypatch):
     assert len(hk.RESULTS) == 1
     cr = hk.RESULTS[0]
     assert "GuardianHousekeeping sweep" in cr.readable_output
+    assert "- watchdog: stalled=0 woken=0 skipped=0 errors=0" in cr.readable_output
 
 
 def test_main_probe_mode_returns_raw_json_and_skips_sweep(monkeypatch):

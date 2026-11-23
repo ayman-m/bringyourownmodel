@@ -61,7 +61,7 @@ Among incidents classified `"running"` (the bare stall shape, not `"awaiting"`: 
 approval or analyst pause is expected to sit for a while and is not itself a stall signal),
 one whose own `modified` timestamp is older than `guardian_settings.stalled_run_minutes`
 (default 15, the same setting and threshold `GuardianHousekeeping`'s watchdog uses) counts
-as stalled. This widget only counts and reports stalled runs. It never rearms or reaps
+as stalled. This widget only counts and reports stalled runs. It never stops or wakes
 anything (that remains exclusively Housekeeping's job, on its own hourly schedule); this is
 read-only observability, not a second watchdog actor.
 
@@ -3070,6 +3070,18 @@ def guardian_inbox_results(event, readable):
     """The command result that appends `event` to `Guardian.Inbox`."""
     return CommandResults(outputs_prefix="{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_INBOX_CONTEXT_KEY), outputs_key_field="id",
                           outputs=event, readable_output=readable, ignore_auto_extract=True)
+
+
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    context copy `Guardian.Loop`. Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}`` in the shape the
+    Cortex XSOAR 6 pack's version has, where the session may live in a List: here `found` is False when there is no session, `owned`
+    and `record` are always False and ``None``, `state` is the context copy and `heartbeat` is when it last saved."""
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"]:
+        return {"found": True, "readable": True, "status": loop["status"], "owned": False, "record": None, "state": loop,
+                "heartbeat": loop.get("heartbeat")}
+    return {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
 
 
 # </GUARDIAN_COMMON>

@@ -3137,6 +3137,107 @@ def guardian_loopstate_write_fenced(incident_id, value, token):
     return guardian_loopstate_write(incident_id, value)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    List `guardian_loopstate_<incident id>` when a loop session owns it (it has a token and is not the stub that a published
+    session leaves), else the context copy `Guardian.Loop`, else, when the List holds only a stub, the status the stub says.
+    Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}``: `found` is False when there is no session
+    (`readable` is False when the List could not be read, so that nothing is known), `status` is the session's status, `owned` says
+    that the List is the source of truth, `record` is the List header and `state` the session state (the context copy when the
+    session is not owned), `heartbeat` is when the session last started a pass (``None``: never, or not known). A List that holds
+    an earlier loop session never hides a session of the scheduled driver that is running in the context now."""
+    record, state, read_ok = guardian_loopstate_read_record(incident_id)
+    record = record if isinstance(record, dict) else {}
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    loop = loop if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"] else None
+    view = {"found": False, "readable": bool(read_ok), "status": None, "owned": False, "record": record or None, "state": None,
+            "heartbeat": None}
+    # a loop session always mirrors `driver: loop` into the context, so a context copy that says `scheduled` is a session of the scheduled
+    # driver that began after the session the List belongs to
+    if record.get("token") and not record.get("stub") and not (loop and loop.get("driver") == "scheduled"):
+        held = state if isinstance(state, dict) else {}
+        view.update(found=True, readable=True, owned=True, state=state, status=held.get("status") or record.get("status") or "running",
+                    heartbeat=record.get("heartbeat") or held.get("heartbeat"))
+    elif loop:
+        view.update(found=True, readable=True, state=loop, status=loop["status"], heartbeat=loop.get("heartbeat"))
+    elif record.get("token") and isinstance(record.get("status"), str) and record["status"]:
+        view.update(found=True, readable=True, status=record["status"], heartbeat=record.get("heartbeat"))
+    return view
+
+
+# --- Waking a session that is parked on a wait -----------------------------------------------------------------------------
+#: A session driven by the playbook loop that has to wait for a person parks on a manual task tagged `guardian-wait` (in the
+#: playbook `Guardian Session Turn`). Whatever resolves the wait (an approval, an answer, a stop, the hourly sweep) completes that
+#: task by its tag, and the next pass reads the resolution. `taskComplete` with this tag completes the task of the current
+#: incident, or of another one with `incidentId` (measured on a 6.14 server, from a script of any incident, a Job's included).
+GUARDIAN_WAIT_TAG = "guardian-wait"
+
+
+def _guardian_wait_completed(entries):
+    """Whether the entries of one `taskComplete` call say that a task was completed: an entry of Type 1 whose Contents (JSON text
+    or an object) holds `id` as a non-empty list. `{"id": null}` is a tag with nothing waiting, and a Type 4 entry is a tag that
+    does not exist (or an incident with no playbook): neither is completed."""
+    for entry in entries or []:
+        if not isinstance(entry, dict) or entry.get("Type") != 1:
+            continue
+        contents = entry.get("Contents")
+        if isinstance(contents, str):
+            try:
+                contents = json.loads(contents)
+            except ValueError:
+                continue
+        ids = contents.get("id") if isinstance(contents, dict) else None
+        if isinstance(ids, list) and ids:
+            return True
+    return False
+
+
+def guardian_wait_complete(incident_id, kind=None, approval_id=None, attempts=4, pause_seconds=3, closed=False):
+    """Complete the wait task of a session that is parked on one: `!taskComplete id=guardian-wait`, for the current incident or, with
+    `incidentId`, for another one. Does nothing (``{"tried": False, "reason": ...}``) unless the incident's List header says the
+    session is owned by the loop driver, running, and waiting, for what `kind` (``"approval"`` or ``"analyst"``) and `approval_id`
+    name when they are given. A resolution can land between the pass's last check and the moment its manual task becomes active, and
+    `taskComplete` then answers that nothing is waiting: it is tried up to `attempts` times, `pause_seconds` apart, and stops at the
+    first completion. Each attempt is one command. Never raises; returns ``{"tried": True, "completed", "attempts"}``.
+
+    `closed` is for the one caller that has just closed a session that was parked (the hourly sweep): the header no longer says that it
+    waits, so none of the checks above is made and the wait task is completed by its tag. Every other caller leaves it False."""
+    import time
+
+    try:
+        if not closed:
+            record, _state, _ok = guardian_loopstate_read_record(incident_id)
+            held = record if isinstance(record, dict) else {}
+            waiting = held.get("waiting") if isinstance(held.get("waiting"), dict) else None
+            if held.get("driver") != "loop" or held.get("status") != "running" or not waiting:
+                return {"tried": False, "reason": "the session is not a running one that waits on the loop driver"}
+            if kind and waiting.get("kind") != kind:
+                return {"tried": False, "reason": "the session waits for {}, not for {}".format(waiting.get("kind"), kind)}
+            if approval_id and waiting.get("approval_id") != approval_id:
+                return {"tried": False, "reason": "the session waits for another approval"}
+        try:
+            current = str((demisto.incident() or {}).get("id") or "")
+        except Exception:
+            current = ""
+        command_args = {"id": GUARDIAN_WAIT_TAG}
+        if str(incident_id) != current:
+            command_args["incidentId"] = str(incident_id)
+        done = 0
+        for number in range(max(int(attempts), 1)):
+            if number:
+                time.sleep(pause_seconds)
+            done += 1
+            try:
+                if _guardian_wait_completed(demisto.executeCommand("taskComplete", dict(command_args))):
+                    return {"tried": True, "completed": True, "attempts": done}
+            except Exception as exc:  # a failed attempt is a task that was not completed
+                demisto.debug("Guardian: taskComplete for incident {} failed: {}".format(incident_id, exc))
+        return {"tried": True, "completed": False, "attempts": done}
+    except Exception as exc:
+        demisto.debug("Guardian: could not wake the session of incident {}: {}".format(incident_id, exc))
+        return {"tried": False, "reason": "the wake-up failed: {}".format(str(exc)[:120])}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3155,7 +3256,10 @@ GUARDIAN_HC_BUDGET_SECONDS = 200
 GUARDIAN_HC_MODEL_CALL_RESERVE_SECONDS = 10
 #: The routing table of the pack (its skills must exist) and the settings keys every shipped `guardian_settings` has.
 GUARDIAN_HC_ROUTES_LIST = "guardian_incident_routes"
-GUARDIAN_HC_SETTINGS_KEYS = ("model_tier", "max_repeats", "approval_sla_minutes", "audit_retention_days", "job_guard_max_consecutive_failures")
+GUARDIAN_HC_SETTINGS_KEYS = ("model_tier", "max_repeats", "approval_sla_minutes", "audit_retention_days", "job_guard_max_consecutive_failures",
+                             "session_driver", "awaiting_minutes")
+#: The values `guardian_settings.session_driver` may take.
+GUARDIAN_HC_SESSION_DRIVERS = ("loop", "scheduled")
 
 #: The triage skill the read-only skill check loads, and the same skill the bridge probe asks for.
 GUARDIAN_HC_TRIAGE_SKILL = "xsoar_triage"
@@ -3190,7 +3294,7 @@ GUARDIAN_HC_RUNTIME_LISTS = frozenset((
     "guardian_seed_snapshots",
 ))
 #: Prefixes of lists an operator adds on purpose (their own skills) and of run-time shards (one audit List per day).
-GUARDIAN_HC_OPERATOR_LIST_PREFIXES = ("guardian_skill_", "guardian_audit_shard_")
+GUARDIAN_HC_OPERATOR_LIST_PREFIXES = ("guardian_skill_", "guardian_audit_shard_", "guardian_loopstate_")
 
 #: Everything the pack ships, by name. A test compares each constant with the pack's folders and fails on drift.
 GUARDIAN_HC_SCRIPTS = (
@@ -3214,12 +3318,12 @@ GUARDIAN_HC_SCRIPTS = (
     "GuardianToolRegistryRefresh", "GuardianTriageApply", "GuardianTriageResult", "GuardianWidgetApprovalsQueue",
     "GuardianWidgetCost", "GuardianWidgetEventFeed", "GuardianWidgetLoopHealth", "GuardianWidgetToolLedger",
     "guardian-approve", "guardian-chat", "guardian-compact", "guardian-cost", "guardian-deny", "guardian-help",
-    "guardian-killswitch", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-tools"
+    "guardian-killswitch", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-stop", "guardian-tools"
 )
 
 GUARDIAN_HC_PLAYBOOKS = (
-    "Guardian Investigate This Incident", "Guardian Investigate This Incident (no scheduling)", "Guardian Session",
-    "Guardian Session (no scheduling)", "Guardian Session Turn", "Guardian Session Turn (no scheduling)", "GuardianAgentLoop", "GuardianApprovalGate", "GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalInvestigate",
+    "Guardian Investigate This Incident", "Guardian Investigate This Incident (no scheduling)", "Guardian Resume Session",
+    "Guardian Session", "Guardian Session (no scheduling)", "Guardian Session Turn", "Guardian Session Turn (no scheduling)", "GuardianAgentLoop", "GuardianApprovalGate", "GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalInvestigate",
     "GuardianEvalScore", "GuardianHousekeeping", "GuardianModelAdaptation", "GuardianSubagentRunner",
     "GuardianTriageAndInvestigateIncident", "GuardianTriageAndInvestigateIncident (no scheduling)",
     "GuardianTriageDataExposure", "GuardianTriageDataExposure (no scheduling)", "GuardianTriageEndpointThreat",
@@ -3228,6 +3332,10 @@ GUARDIAN_HC_PLAYBOOKS = (
     "GuardianTriageOther (no scheduling)", "GuardianTriagePhishing", "GuardianTriagePhishing (no scheduling)",
     "GuardianTriageVulnerability", "GuardianTriageVulnerability (no scheduling)"
 )
+
+#: The playbooks that stay for one release as deprecated copies; an incident type that still runs one is named by the check.
+GUARDIAN_HC_DEPRECATED_SUFFIX = " (no scheduling)"
+GUARDIAN_HC_DEPRECATED_PLAYBOOKS = tuple(name for name in GUARDIAN_HC_PLAYBOOKS if name.endswith(GUARDIAN_HC_DEPRECATED_SUFFIX))
 
 GUARDIAN_HC_JSON_LISTS = (
     "guardian_incident_routes", "guardian_kb_soc_investigation", "guardian_model_catalog", "guardian_model_routing",
@@ -3243,9 +3351,9 @@ GUARDIAN_HC_MARKDOWN_LISTS = (
 
 GUARDIAN_HC_FIELDS = (
     "guardianapprovalmode", "guardianapprovalsrequested", "guardianattacktechniques", "guardianblastradius",
-    "guardianconfidence", "guardiancostusd", "guardianevalrunlabel", "guardiangateaction", "guardianmodel",
-    "guardiantickcount", "guardiantoolcalls", "guardiantoolfailures", "guardiantoolsused", "guardiantriggersource",
-    "guardianverdict"
+    "guardianconfidence", "guardiancostusd", "guardianevalrunlabel", "guardiangateaction", "guardianheartbeat",
+    "guardianmodel", "guardianrunstatus", "guardiantickcount", "guardiantoolcalls", "guardiantoolfailures",
+    "guardiantoolsused", "guardiantriggersource", "guardianverdict"
 )
 
 GUARDIAN_HC_TYPES = (
@@ -3379,9 +3487,23 @@ GUARDIAN_HC_PROBLEMS = {
         "Look at the item in the console. If everything else passes, this line can be ignored."),
     "housekeeping_off": (
         "The GuardianHousekeeping Job is not enabled. It is the only thing that expires approvals, rotates the audit list, "
-        "reaps old memory rows and re-arms or stops a run whose loop stopped.",
+        "reaps old memory rows and stops a session that has stopped making progress or wakes one whose wait is over.",
         "Enable the GuardianHousekeeping Job on the Jobs page. Until then, run !GuardianHousekeeping by hand (from the "
         "Playground or an incident's War Room) on a regular schedule."),
+    "session_driver_invalid": (
+        "guardian_settings.session_driver is neither loop nor scheduled, so Guardian uses the loop driver.",
+        "Set session_driver to loop (a session runs as passes of the playbook Guardian Session Turn) or to scheduled (the reasoning script "
+        "schedules its own follow-up turns) in the pack's guardian_settings file and upload the List again."),
+    "incident_fields_off": (
+        "guardian_settings.incident_fields_enabled is false, so Guardian writes no run status and no heartbeat to the incident: the hourly "
+        "watchdog finds sessions by the run status field, so it finds none, and the run status field and the heartbeat are not there for "
+        "your own searches. !guardian-stop still works, from the session's own record.",
+        "Set incident_fields_enabled to true in the pack's guardian_settings file and upload the List again, unless this tenant cannot "
+        "store custom incident fields."),
+    "deprecated_playbook": (
+        "An incident type runs one of the '(no scheduling)' playbooks. They are deprecated copies kept for one release and are removed "
+        "after it, which would leave that incident type with no playbook.",
+        "Point the incident type at the playbook the detail names (Settings > Incident types), then run this check again."),
     "job_missing": (
         "A Guardian Job is not on the server (Jobs are not created by a pack upload alone).",
         "Create the Jobs as the install guide describes (scripts/deploy_jobs.py, or by hand from the Jobs folder)."),
@@ -3705,10 +3827,26 @@ def guardian_hc_check_get(section, label, uri, expected, name_keys, keys=(), pro
 GUARDIAN_HC_TYPE_URIS = ("/incidenttype", "/incidenttypes/export")
 
 
+def guardian_hc_deprecated_playbook_results(section, rows):
+    """A WARN for each incident type (of `rows`, the type objects of the answers) whose `playbookId` is one of the deprecated
+    playbooks, naming the playbook to use in its place."""
+    results, seen = [], set()
+    for row in rows:
+        playbook = row.get("playbookId")
+        name = str(row.get("name") or row.get("id") or "")
+        if playbook in GUARDIAN_HC_DEPRECATED_PLAYBOOKS and name and name not in seen:
+            seen.add(name)
+            results.append(guardian_hc_result(
+                section, "Incident type playbook", "WARN", "the incident type '{}' runs '{}', a deprecated playbook; use '{}'".format(
+                    name, playbook, playbook[:-len(GUARDIAN_HC_DEPRECATED_SUFFIX)]), "deprecated_playbook"))
+    return results
+
+
 def guardian_hc_check_types(section, label, expected):
     """Ask both type URIs, one after the other, and compare the union of the names. An answer that fails or has an unknown shape
-    is skipped; only when neither can be used is the result the "unverified" WARN, never a FAIL."""
-    names, errors = None, []
+    is skipped; only when neither can be used is the result the "unverified" WARN, never a FAIL. The playbook each type runs is read
+    from the same answers: a deprecated one is a WARN of its own."""
+    names, errors, rows = None, [], []
     for uri in GUARDIAN_HC_TYPE_URIS:
         reply = guardian_hc_rest_get(uri)
         if not reply["ok"]:
@@ -3718,10 +3856,14 @@ def guardian_hc_check_types(section, label, expected):
         if found is None:
             continue
         names = (names or set()) | found
+        listed = reply["data"]
+        if isinstance(listed, dict):
+            listed = next((listed[key] for key in ("IncidentTypes", "incidentTypes", "incidenttypes", "data") if isinstance(listed.get(key), list)), None)
+        rows += [row for row in listed if isinstance(row, dict)] if isinstance(listed, list) else []
     if names is None:
         detail = "could not ask the tenant: {}".format("; ".join(e for e in errors if e)) if errors else "the tenant answered in a shape this check does not know"
         return [guardian_hc_result(section, label, "WARN", detail, "unverified")]
-    return guardian_hc_compare(section, label, expected, names, "item_missing")
+    return guardian_hc_compare(section, label, expected, names, "item_missing") + guardian_hc_deprecated_playbook_results(section, rows)
 
 
 def guardian_hc_job_enabled(row):
@@ -3911,6 +4053,17 @@ def guardian_hc_section_lists(state):
         else:
             results.append(guardian_hc_result(section, "Settings, policy and approvals", "PASS",
                                               "settings, policy, preapproved, allowlist and denylist have their required keys"))
+        settings = guardian_hc_get_list(state, "guardian_settings")
+        if usable("guardian_settings") and isinstance(settings["data"], dict):
+            driver = settings["data"].get("session_driver")
+            if "session_driver" in settings["data"] and str(driver).strip().lower() not in GUARDIAN_HC_SESSION_DRIVERS:
+                results.append(guardian_hc_result(section, "Session driver", "WARN",
+                                                  "session_driver is '{}', which is neither loop nor scheduled; the loop driver is used".format(
+                                                      str(driver)[:40]), "session_driver_invalid"))
+            if settings["data"].get("incident_fields_enabled") is False:
+                results.append(guardian_hc_result(section, "Run status fields", "WARN",
+                                                  "incident_fields_enabled is false: no run status or heartbeat is written, so the watchdog "
+                                                  "finds no session and the run status field is empty", "incident_fields_off"))
         return results
     out += guardian_hc_guard(section, "Settings, policy and approvals", settings_policy)
 

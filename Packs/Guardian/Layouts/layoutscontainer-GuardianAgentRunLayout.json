@@ -146,8 +146,26 @@
                                 "height": 22
                             },
                             {
-                                "id": "guardian-field-guardiantriggersource",
+                                "id": "guardian-field-guardianrunstatus",
                                 "index": 5,
+                                "fieldId": "guardianrunstatus",
+                                "sectionItemType": "field",
+                                "startCol": 0,
+                                "endCol": 2,
+                                "height": 22
+                            },
+                            {
+                                "id": "guardian-field-guardianheartbeat",
+                                "index": 6,
+                                "fieldId": "guardianheartbeat",
+                                "sectionItemType": "field",
+                                "startCol": 0,
+                                "endCol": 2,
+                                "height": 22
+                            },
+                            {
+                                "id": "guardian-field-guardiantriggersource",
+                                "index": 7,
                                 "fieldId": "guardiantriggersource",
                                 "sectionItemType": "field",
                                 "startCol": 0,
@@ -156,7 +174,7 @@
                             },
                             {
                                 "id": "guardian-field-guardianattacktechniques",
-                                "index": 6,
+                                "index": 8,
                                 "fieldId": "guardianattacktechniques",
                                 "sectionItemType": "field",
                                 "startCol": 0,

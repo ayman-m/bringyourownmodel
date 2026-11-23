@@ -3004,6 +3004,18 @@ def guardian_inbox_results(event, readable):
                           outputs=event, readable_output=readable, ignore_auto_extract=True)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    context copy `Guardian.Loop`. Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}`` in the shape the
+    Cortex XSOAR 6 pack's version has, where the session may live in a List: here `found` is False when there is no session, `owned`
+    and `record` are always False and ``None``, `state` is the context copy and `heartbeat` is when it last saved."""
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"]:
+        return {"found": True, "readable": True, "status": loop["status"], "owned": False, "record": None, "state": loop,
+                "heartbeat": loop.get("heartbeat")}
+    return {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3022,7 +3034,8 @@ GUARDIAN_HC_BUDGET_SECONDS = 200
 GUARDIAN_HC_MODEL_CALL_RESERVE_SECONDS = 10
 #: The routing table of the pack (its skills must exist) and the settings keys every shipped `guardian_settings` has.
 GUARDIAN_HC_ROUTES_LIST = "guardian_issue_routes"
-GUARDIAN_HC_SETTINGS_KEYS = ("model_tier", "max_repeats", "approval_sla_minutes", "audit_retention_days", "job_guard_max_consecutive_failures")
+GUARDIAN_HC_SETTINGS_KEYS = ("model_tier", "max_repeats", "approval_sla_minutes", "audit_retention_days", "job_guard_max_consecutive_failures",
+                             "awaiting_minutes")
 
 #: The triage skill the read-only skill check loads, and the same skill the bridge probe asks for.
 GUARDIAN_HC_TRIAGE_SKILL = "cortex_triage"
@@ -3083,7 +3096,7 @@ GUARDIAN_HC_SCRIPTS = (
     "GuardianToolRegistryRefresh", "GuardianTriageApply", "GuardianTriageResult", "GuardianWidgetApprovalsQueue",
     "GuardianWidgetCost", "GuardianWidgetEventFeed", "GuardianWidgetLoopHealth", "GuardianWidgetToolLedger",
     "GuardianXQL", "guardian-approve", "guardian-chat", "guardian-compact", "guardian-cost", "guardian-deny",
-    "guardian-help", "guardian-killswitch", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-tools"
+    "guardian-help", "guardian-killswitch", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-stop", "guardian-tools"
 )
 
 GUARDIAN_HC_PLAYBOOKS = (
@@ -3094,6 +3107,10 @@ GUARDIAN_HC_PLAYBOOKS = (
     "GuardianTriageExcessivePrivilege", "GuardianTriageIdentityThreat", "GuardianTriageMisconfiguration",
     "GuardianTriageOther", "GuardianTriageVulnerability"
 )
+
+#: The playbooks that stay for one release as deprecated copies; an incident type that still runs one is named by the check.
+GUARDIAN_HC_DEPRECATED_SUFFIX = " (no scheduling)"
+GUARDIAN_HC_DEPRECATED_PLAYBOOKS = tuple(name for name in GUARDIAN_HC_PLAYBOOKS if name.endswith(GUARDIAN_HC_DEPRECATED_SUFFIX))
 
 GUARDIAN_HC_JSON_LISTS = (
     "guardian_issue_routes", "guardian_kb_soc_investigation", "guardian_model_catalog", "guardian_model_routing",
@@ -3112,9 +3129,9 @@ GUARDIAN_HC_MARKDOWN_LISTS = (
 
 GUARDIAN_HC_FIELDS = (
     "guardianapprovalmode", "guardianapprovalsrequested", "guardianattacktechniques", "guardianblastradius",
-    "guardianconfidence", "guardiancostusd", "guardianevalrunlabel", "guardiangateaction", "guardianmodel",
-    "guardiantickcount", "guardiantoolcalls", "guardiantoolfailures", "guardiantoolsused", "guardiantriggersource",
-    "guardianverdict"
+    "guardianconfidence", "guardiancostusd", "guardianevalrunlabel", "guardiangateaction", "guardianheartbeat",
+    "guardianmodel", "guardianrunstatus", "guardiantickcount", "guardiantoolcalls", "guardiantoolfailures",
+    "guardiantoolsused", "guardiantriggersource", "guardianverdict"
 )
 
 GUARDIAN_HC_TYPES = (
@@ -3286,14 +3303,28 @@ GUARDIAN_HC_PROBLEMS = {
         "Read the error text. Check the Core REST API user's permissions and the quota."),
     "housekeeping_off": (
         "The GuardianHousekeeping Job is not enabled. It is the only thing that expires approvals, rotates the audit list, "
-        "reaps old memory rows and re-arms or stops a run whose loop stopped.",
+        "reaps old memory rows and stops a session that has stopped making progress or wakes one whose wait is over.",
         "Enable the GuardianHousekeeping Job on the Jobs page. Until then, run !GuardianHousekeeping by hand (from the "
         "Playground or an incident's War Room) on a regular schedule."),
     "housekeeping_not_scheduled": (
         "This edition has no Jobs, so nothing runs GuardianHousekeeping on a schedule: approvals are expired, the audit list "
-        "rotated, old memory rows reaped and stalled runs re-armed or stopped only when someone runs it.",
+        "rotated, old memory rows reaped and stalled runs stopped only when someone runs it.",
         "Run !GuardianHousekeeping by hand (from the Playground or an issue's War Room): monthly, weekly on a busy tenant, and "
         "whenever this check warns that guardian_audit is large."),
+    "session_driver_invalid": (
+        "guardian_settings.session_driver is neither loop nor scheduled, so Guardian uses the loop driver.",
+        "Set session_driver to loop (a session runs as passes of the playbook Guardian Session Turn) or to scheduled (the reasoning script "
+        "schedules its own follow-up turns) in the pack's guardian_settings file and upload the List again."),
+    "incident_fields_off": (
+        "guardian_settings.incident_fields_enabled is false, so Guardian writes no run status and no heartbeat to the incident: the hourly "
+        "watchdog finds sessions by the run status field, so it finds none, and the run status field and the heartbeat are not there for "
+        "your own searches. !guardian-stop still works, from the session's own record.",
+        "Set incident_fields_enabled to true in the pack's guardian_settings file and upload the List again, unless this tenant cannot "
+        "store custom incident fields."),
+    "deprecated_playbook": (
+        "An incident type runs one of the '(no scheduling)' playbooks. They are deprecated copies kept for one release and are removed "
+        "after it, which would leave that incident type with no playbook.",
+        "Point the incident type at the playbook the detail names (Settings > Incident types), then run this check again."),
     "job_missing": (
         "A Guardian Job is not on the server (Jobs are not created by a pack upload alone).",
         "Create the Jobs as the install guide describes (scripts/deploy_jobs.py, or by hand from the Jobs folder)."),
@@ -3662,10 +3693,26 @@ def guardian_hc_check_get(section, label, uri, expected, name_keys, keys=(), pro
 GUARDIAN_HC_TYPE_URIS = ("/incidenttype", "/incidenttypes/export")
 
 
+def guardian_hc_deprecated_playbook_results(section, rows):
+    """A WARN for each incident type (of `rows`, the type objects of the answers) whose `playbookId` is one of the deprecated
+    playbooks, naming the playbook to use in its place."""
+    results, seen = [], set()
+    for row in rows:
+        playbook = row.get("playbookId")
+        name = str(row.get("name") or row.get("id") or "")
+        if playbook in GUARDIAN_HC_DEPRECATED_PLAYBOOKS and name and name not in seen:
+            seen.add(name)
+            results.append(guardian_hc_result(
+                section, "Incident type playbook", "WARN", "the incident type '{}' runs '{}', a deprecated playbook; use '{}'".format(
+                    name, playbook, playbook[:-len(GUARDIAN_HC_DEPRECATED_SUFFIX)]), "deprecated_playbook"))
+    return results
+
+
 def guardian_hc_check_types(section, label, expected):
     """Ask both type URIs, one after the other, and compare the union of the names. An answer that fails or has an unknown shape
-    is skipped; only when neither can be used is the result the "unverified" WARN, never a FAIL."""
-    names, errors = None, []
+    is skipped; only when neither can be used is the result the "unverified" WARN, never a FAIL. The playbook each type runs is read
+    from the same answers: a deprecated one is a WARN of its own."""
+    names, errors, rows = None, [], []
     for uri in GUARDIAN_HC_TYPE_URIS:
         reply = guardian_hc_rest_get(uri)
         if not reply["ok"]:
@@ -3675,10 +3722,14 @@ def guardian_hc_check_types(section, label, expected):
         if found is None:
             continue
         names = (names or set()) | found
+        listed = reply["data"]
+        if isinstance(listed, dict):
+            listed = next((listed[key] for key in ("IncidentTypes", "incidentTypes", "incidenttypes", "data") if isinstance(listed.get(key), list)), None)
+        rows += [row for row in listed if isinstance(row, dict)] if isinstance(listed, list) else []
     if names is None:
         detail = "could not ask the tenant: {}".format("; ".join(e for e in errors if e)) if errors else "the tenant answered in a shape this check does not know"
         return [guardian_hc_result(section, label, "WARN", detail, "unverified")]
-    return guardian_hc_compare(section, label, expected, names, "item_missing")
+    return guardian_hc_compare(section, label, expected, names, "item_missing") + guardian_hc_deprecated_playbook_results(section, rows)
 
 
 def guardian_hc_job_enabled(row):
@@ -3885,6 +3936,11 @@ def guardian_hc_section_lists(state):
         else:
             results.append(guardian_hc_result(section, "Settings, policy and approvals", "PASS",
                                               "settings, policy, preapproved, allowlist and denylist have their required keys"))
+        settings = guardian_hc_get_list(state, "guardian_settings")
+        if usable("guardian_settings") and isinstance(settings["data"], dict) and settings["data"].get("incident_fields_enabled") is False:
+            results.append(guardian_hc_result(section, "Run status fields", "WARN",
+                                              "incident_fields_enabled is false: no run status or heartbeat is written, so the watchdog "
+                                              "finds no session and the run status field is empty", "incident_fields_off"))
         return results
     out += guardian_hc_guard(section, "Settings, policy and approvals", settings_policy)
 

@@ -1,60 +1,21 @@
-"""GuardianCompactCommand -- `!guardian-compact`, force real transcript compaction on this
-incident's Guardian Agent Loop right now.
+"""GuardianCompactCommand -- `!guardian-compact`, ask the session on this incident to compact its transcript.
 
-Why a separate command, not just waiting for the tick
---------------------------------------------------------------------------
-`GuardianReasoningTick.py`'s `guardian_tick_attempt_compaction` already calls
-`GuardianCompact` automatically, but only when its boundary-aware plan decides at least
-`compact_after_dropped` messages need dropping and no `compact_cooldown` is active. An
-operator watching a long-running investigation may want a checkpoint summarized now (e.g.
-before manually reviewing the transcript, or to shrink the next tick's prompt ahead of a
-token-budget-tight turn) rather than waiting for the tick's own threshold. This command
-runs the same underlying engine (`GuardianCompact`) directly and synchronously, outside
-any tick.
+An operator watching a long investigation may want the transcript summarized now (before reviewing it, or to shrink the next
+prompt) instead of waiting for the automatic threshold. The command does not summarize anything itself: it appends one `compact`
+event to `Guardian.Inbox` (the entry it returns does it; the key field `id` makes the server append instead of replace), with the
+optional `keep_recent` as the event's argument. The session applies the event at its next pass, as the tick's own forced compaction: the
+same engine (`GuardianCompact`), the cost charged to the run, the system prompt, the incident pin and the task kept as they are.
 
-Context ownership
---------------------------------------------------------------------------
-`Guardian.Loop` must never be touched through a mix of whole-dict and sub-path writes (see
-`GuardianReasoningTick.py`'s "state lives in Context" section). Like `GuardianChatCommand`,
-this command reads the whole `Guardian.Loop` dict fresh (`guardian_ctx_read`), mutates an
-in-memory copy, and writes it back whole (`guardian_ctx_write("Loop", loop)`) in one call --
-never a `Loop.messages` sub-path write. Since this command runs standalone (no enclosing tick
-execution in the same process), the only remaining exposure is a narrow race against a
-concurrently running tick's own read-through-persist window (the pack has no Context-level
-locking; see `guardian_set_incident_fields`'s "read-then-write, not atomic" note). If a
-tick's end-of-tick persist lands between this command's read and write, the earlier writer's
-changes are overwritten; this is very unlikely for a human running a War Room command
-against a 10-15s tick cadence.
+The command makes no model call and writes no `Guardian.Loop`: only the session writes its own state. A session that is not running
+(none was started, or it has ended) has nothing to compact, and the command says so as an error. A session that waits for an approval or
+for an answer compacts when it next runs.
 
-What gets passed to GuardianCompact
---------------------------------------------------------------------------
-`GuardianCompact`'s `messages` arg excludes the system prompt. This command strips
-`Guardian.Loop.messages[0]` (the system message) before calling it, and re-prepends the same
-system message unchanged when rebuilding the transcript afterward
-(`[system_message, checkpoint] + kept_messages`), as
-`GuardianReasoningTick.guardian_tick_attempt_compaction` does. `keep_recent` is optional;
-when omitted, `GuardianCompact` applies its own default (10).
+The inbox keeps the newest GUARDIAN_INBOX_MAX_EVENTS events. The command refuses to add one when that many are waiting that the session has
+not applied yet (what the session has applied, in its `inbox_seen`, is not counted).
 
-Cost accounting: a summarization call is a real, billable `guardian-llm-chat` turn.
-`GuardianCostLedger` is called as the tick's own `guardian_tick_charge_turn_cost` does
-(in a simplified form), under trigger `"guardian-compact-command"` (a distinct rollup
-bucket from the tick's automatic compactions), and this run's
-`cost_usd`/`cost_tokens_total`/`guardiancostusd` are updated the same way an automatic
-compaction's cost would be, so `!guardian-cost`'s "this run" total stays accurate
-regardless of who triggered the compaction.
-
-Limitation: unlike the tick's `guardian_tick_prune_executed_calls`, this command does not
-prune `Guardian.Loop.executed_calls` (the per-fingerprint memory of already-executed tool
-calls) down to the fingerprints still referenced by the rebuilt transcript. Pruning is only
-a memory-growth optimization (a stale entry has no correctness cost), and the tick's next
-automatic compaction prunes from its own rebuilt transcript.
-
-Operator-only, not an agent tool: not curated onto `guardian_tool_allowlist` -- forcing
-compaction is a War Room affordance for a human managing the run, not something
-mid-investigation reasoning needs to trigger on itself.
+Operator-only, not an agent tool: not curated onto `guardian_tool_allowlist` -- asking for a compaction is a War Room affordance for a
+human managing the run, not something mid-investigation reasoning needs to trigger on itself.
 """
-
-import json
 
 import demistomock as demisto  # noqa: F401
 from CommonServerPython import *  # noqa: F401
@@ -3156,25 +3117,120 @@ def guardian_loopstate_write_fenced(incident_id, value, token):
     return guardian_loopstate_write(incident_id, value)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    List `guardian_loopstate_<incident id>` when a loop session owns it (it has a token and is not the stub that a published
+    session leaves), else the context copy `Guardian.Loop`, else, when the List holds only a stub, the status the stub says.
+    Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}``: `found` is False when there is no session
+    (`readable` is False when the List could not be read, so that nothing is known), `status` is the session's status, `owned` says
+    that the List is the source of truth, `record` is the List header and `state` the session state (the context copy when the
+    session is not owned), `heartbeat` is when the session last started a pass (``None``: never, or not known). A List that holds
+    an earlier loop session never hides a session of the scheduled driver that is running in the context now."""
+    record, state, read_ok = guardian_loopstate_read_record(incident_id)
+    record = record if isinstance(record, dict) else {}
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    loop = loop if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"] else None
+    view = {"found": False, "readable": bool(read_ok), "status": None, "owned": False, "record": record or None, "state": None,
+            "heartbeat": None}
+    # a loop session always mirrors `driver: loop` into the context, so a context copy that says `scheduled` is a session of the scheduled
+    # driver that began after the session the List belongs to
+    if record.get("token") and not record.get("stub") and not (loop and loop.get("driver") == "scheduled"):
+        held = state if isinstance(state, dict) else {}
+        view.update(found=True, readable=True, owned=True, state=state, status=held.get("status") or record.get("status") or "running",
+                    heartbeat=record.get("heartbeat") or held.get("heartbeat"))
+    elif loop:
+        view.update(found=True, readable=True, state=loop, status=loop["status"], heartbeat=loop.get("heartbeat"))
+    elif record.get("token") and isinstance(record.get("status"), str) and record["status"]:
+        view.update(found=True, readable=True, status=record["status"], heartbeat=record.get("heartbeat"))
+    return view
+
+
+# --- Waking a session that is parked on a wait -----------------------------------------------------------------------------
+#: A session driven by the playbook loop that has to wait for a person parks on a manual task tagged `guardian-wait` (in the
+#: playbook `Guardian Session Turn`). Whatever resolves the wait (an approval, an answer, a stop, the hourly sweep) completes that
+#: task by its tag, and the next pass reads the resolution. `taskComplete` with this tag completes the task of the current
+#: incident, or of another one with `incidentId` (measured on a 6.14 server, from a script of any incident, a Job's included).
+GUARDIAN_WAIT_TAG = "guardian-wait"
+
+
+def _guardian_wait_completed(entries):
+    """Whether the entries of one `taskComplete` call say that a task was completed: an entry of Type 1 whose Contents (JSON text
+    or an object) holds `id` as a non-empty list. `{"id": null}` is a tag with nothing waiting, and a Type 4 entry is a tag that
+    does not exist (or an incident with no playbook): neither is completed."""
+    for entry in entries or []:
+        if not isinstance(entry, dict) or entry.get("Type") != 1:
+            continue
+        contents = entry.get("Contents")
+        if isinstance(contents, str):
+            try:
+                contents = json.loads(contents)
+            except ValueError:
+                continue
+        ids = contents.get("id") if isinstance(contents, dict) else None
+        if isinstance(ids, list) and ids:
+            return True
+    return False
+
+
+def guardian_wait_complete(incident_id, kind=None, approval_id=None, attempts=4, pause_seconds=3, closed=False):
+    """Complete the wait task of a session that is parked on one: `!taskComplete id=guardian-wait`, for the current incident or, with
+    `incidentId`, for another one. Does nothing (``{"tried": False, "reason": ...}``) unless the incident's List header says the
+    session is owned by the loop driver, running, and waiting, for what `kind` (``"approval"`` or ``"analyst"``) and `approval_id`
+    name when they are given. A resolution can land between the pass's last check and the moment its manual task becomes active, and
+    `taskComplete` then answers that nothing is waiting: it is tried up to `attempts` times, `pause_seconds` apart, and stops at the
+    first completion. Each attempt is one command. Never raises; returns ``{"tried": True, "completed", "attempts"}``.
+
+    `closed` is for the one caller that has just closed a session that was parked (the hourly sweep): the header no longer says that it
+    waits, so none of the checks above is made and the wait task is completed by its tag. Every other caller leaves it False."""
+    import time
+
+    try:
+        if not closed:
+            record, _state, _ok = guardian_loopstate_read_record(incident_id)
+            held = record if isinstance(record, dict) else {}
+            waiting = held.get("waiting") if isinstance(held.get("waiting"), dict) else None
+            if held.get("driver") != "loop" or held.get("status") != "running" or not waiting:
+                return {"tried": False, "reason": "the session is not a running one that waits on the loop driver"}
+            if kind and waiting.get("kind") != kind:
+                return {"tried": False, "reason": "the session waits for {}, not for {}".format(waiting.get("kind"), kind)}
+            if approval_id and waiting.get("approval_id") != approval_id:
+                return {"tried": False, "reason": "the session waits for another approval"}
+        try:
+            current = str((demisto.incident() or {}).get("id") or "")
+        except Exception:
+            current = ""
+        command_args = {"id": GUARDIAN_WAIT_TAG}
+        if str(incident_id) != current:
+            command_args["incidentId"] = str(incident_id)
+        done = 0
+        for number in range(max(int(attempts), 1)):
+            if number:
+                time.sleep(pause_seconds)
+            done += 1
+            try:
+                if _guardian_wait_completed(demisto.executeCommand("taskComplete", dict(command_args))):
+                    return {"tried": True, "completed": True, "attempts": done}
+            except Exception as exc:  # a failed attempt is a task that was not completed
+                demisto.debug("Guardian: taskComplete for incident {} failed: {}".format(incident_id, exc))
+        return {"tried": True, "completed": False, "attempts": done}
+    except Exception as exc:
+        demisto.debug("Guardian: could not wake the session of incident {}: {}".format(incident_id, exc))
+        return {"tried": False, "reason": "the wake-up failed: {}".format(str(exc)[:120])}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
 
-#: The Context sub-path (under the `Guardian` namespace) GuardianReasoningTick.py owns for its
-#: whole loop state. Each script keeps its own copy, because XSOAR 6 scripts cannot import
-#: each other.
+#: The Context sub-path (under the `Guardian` namespace) the session owns for its whole state. Each script keeps its own copy, because
+#: XSOAR 6 scripts cannot import each other.
 GUARDIAN_LOOP_CONTEXT_KEY = "Loop"
 
-#: Trigger label this command's own compaction cost rolls up under in the shared
-#: `guardian_cost_ledger` -- distinct from the tick's own `GUARDIAN_COST_DEFAULT_TRIGGER`/
-#: skill-scoped trigger, so an operator reading `!guardian-cost`'s per-trigger breakdown can
-#: tell a manually-forced compaction apart from an automatic one.
-GUARDIAN_COMPACT_CMD_TRIGGER = "guardian-compact-command"
-
-#: Error-text substring `GuardianCompact` uses for its own "nothing to compact" outcome (see
-#: that script's `guardian_compact_run`) -- matched here to turn that specific, expected
-#: outcome into a friendly message rather than a scary raw error.
-GUARDIAN_COMPACT_CMD_NOTHING_TO_COMPACT_HINT = "nothing to compact"
+GUARDIAN_COMPACT_CMD_NOTHING = "Nothing to compact: {}."
+GUARDIAN_COMPACT_CMD_INBOX_FULL = (
+    "The inbox of this incident holds {} messages that the session has not applied yet, so this request was not recorded. A session "
+    "applies the messages that wait for it when it runs; `!DeleteContext key=Guardian.Inbox` empties the inbox.".format(GUARDIAN_INBOX_MAX_EVENTS)
+)
 
 
 def guardian_compact_cmd_resolve_incident_id(requested_incident_id):
@@ -3200,202 +3256,61 @@ def guardian_compact_cmd_resolve_incident_id(requested_incident_id):
             False,
             None,
             "NEEDS_CONTEXT: 'incident_id' ({}) does not match the incident this command is running in "
-            "({}). GuardianCompactCommand can only compact the CURRENT incident's Context (XSOAR's "
+            "({}). GuardianCompactCommand can only ask the CURRENT incident's session (XSOAR's "
             "Context API is investigation-scoped) -- run this command from within incident {}'s own War "
             "Room instead of passing a different incident_id.".format(requested, current_id, requested),
         )
     return True, current_id, None
 
 
-def _guardian_compact_cmd_last_contents(entries):
-    """Pull the last non-``None`` ``Contents`` value out of an `executeCommand` entry list.
-    Each Guardian script keeps its own copy of this reducer.
-    """
-    contents = None
-    for entry in entries or []:
-        if isinstance(entry, dict) and entry.get("Contents") is not None:
-            contents = entry["Contents"]
-    return contents
-
-
-def guardian_compact_cmd_call_engine(messages, keep_recent):
-    """Call `GuardianCompact` (the summarization engine) and
-    normalize the result.
-
-    :param messages: `Guardian.Loop.messages` WITHOUT the leading system message (see module
-        docstring).
-    :type messages: ``list``
-    :param keep_recent: Optional override; ``None`` lets `GuardianCompact` apply its own default.
-    :return: A :func:`guardian_envelope`; ``data`` on success is GuardianCompact's own
-        `Guardian.Compact` payload (`checkpoint`, `kept_messages`, `messages_summarized`,
-        `had_prior_checkpoint`, `usage`, `model`).
-    :rtype: ``dict``
-    """
-    call_args = {"messages": messages}
-    if keep_recent is not None:
-        call_args["keep_recent"] = keep_recent
-
-    result = guardian_execute("GuardianCompact", call_args)
-    if not result["ok"]:
-        return guardian_envelope(False, error=result["error"])
-
-    contents = _guardian_compact_cmd_last_contents(result["data"])
-    if not isinstance(contents, dict):
-        return guardian_envelope(False, error="GuardianCompact ran but returned no usable Contents.")
-
-    checkpoint = contents.get("checkpoint")
-    kept_messages = contents.get("kept_messages")
-    if not isinstance(checkpoint, dict) or not isinstance(kept_messages, list):
-        return guardian_envelope(
-            False, error="GuardianCompact succeeded but returned a malformed checkpoint/kept_messages."
-        )
-
-    return guardian_envelope(True, data=contents)
-
-
-def guardian_compact_cmd_charge_cost(usage, model, run_id, loop, trigger):
-    """Charge this compaction's LLM summarization cost via `GuardianCostLedger`, mirroring
-    `GuardianReasoningTick.guardian_tick_charge_turn_cost` (in a simplified form). Rolls the cost into the shared `guardian_cost_ledger` rollup, accumulates it
-    onto `loop["cost_usd"]`/`loop["cost_tokens_total"]` in place, and persists
-    `guardiancostusd` via `guardian_set_incident_fields` (bypassing GuardianToolBridge/
-    `guardian_policy` -- this is harness bookkeeping, not a model-issued tool call). Never
-    raises/blocks: any failure here is logged and this returns ``""`` (no narration fragment),
-    never turning a real compaction success into a reported command failure.
-
-    :param usage: The summarization call's own `usage` dict (may be falsy/empty).
-    :param model: The model that served the summarization call.
-    :param run_id: The current incident id (for `GuardianCostLedger`'s forensic-only `run_id`
-        and for the `guardiancostusd` field write).
-    :param loop: The in-memory `Guardian.Loop` dict being rebuilt -- mutated in place.
-    :type loop: ``dict``
-    :param trigger: The rollup trigger label (:data:`GUARDIAN_COMPACT_CMD_TRIGGER`).
-    :return: A short narration fragment (e.g. ``" (compaction cost: $0.0012, 340 tokens)"``),
-        or ``""`` if nothing was charged.
-    :rtype: ``str``
-    """
-    if not usage:
-        return ""
-
-    result = guardian_execute(
-        "GuardianCostLedger",
-        {"usage": json.dumps(usage), "model": model or "", "run_id": run_id, "trigger": trigger},
-    )
-    if not result["ok"]:
-        demisto.error("GuardianCompactCommand: GuardianCostLedger call failed: {}".format(result["error"]))
-        return ""
-
-    contents = _guardian_compact_cmd_last_contents(result["data"])
-    cost = contents if isinstance(contents, dict) else {}
-    usd = cost.get("usd")
-    if not isinstance(usd, (int, float)) or isinstance(usd, bool):
-        return ""
-
-    loop["cost_usd"] = round((loop.get("cost_usd") or 0.0) + usd, 6)
-    tokens = cost.get("tokens") or {}
-    total_tokens = tokens.get("total_tokens")
-    if isinstance(total_tokens, (int, float)) and not isinstance(total_tokens, bool):
-        loop["cost_tokens_total"] = int(loop.get("cost_tokens_total") or 0) + int(total_tokens)
-
-    if run_id:
-        set_result = guardian_set_incident_fields(run_id, {"guardiancostusd": loop["cost_usd"]})
-        if not set_result["ok"]:
-            demisto.error(
-                "GuardianCompactCommand: guardiancostusd field write failed: {}".format(set_result["error"])
-            )
-
-    return " (compaction cost: ${:.6f}, {} tokens)".format(usd, int(total_tokens or 0))
-
-
 def guardian_compact_cmd_run(requested_incident_id=None, keep_recent=None):
     """Top-level orchestration for one GuardianCompactCommand call. Never raises.
 
-    :param requested_incident_id: The raw `incident_id` argument (``None``/blank for "current
-        incident").
-    :param keep_recent: The raw `keep_recent` argument (``None``/blank lets GuardianCompact
-        apply its own default).
-    :return: ``(ok, result)``. ``ok`` is ``False`` for a usage error (mismatched incident_id, no
-        active loop, nothing to compact, or GuardianCompact itself failing); `result` is either
-        ``{"error": str}`` or the success payload.
+    :param requested_incident_id: The raw `incident_id` argument (``None``/blank for "current incident").
+    :param keep_recent: The raw `keep_recent` argument (``None``/blank lets the session apply its own default).
+    :return: ``(ok, result)``. ``ok`` is ``False`` for a usage error (mismatched incident_id, a `keep_recent` that is not a whole
+        number) and for a refusal (no running session, a full inbox); `result` is then ``{"error": str}``. Otherwise `result` holds
+        the `event` to append to the inbox.
     :rtype: ``tuple(bool, dict)``
     """
     ok, incident_id, error = guardian_compact_cmd_resolve_incident_id(requested_incident_id)
     if not ok:
         return False, {"error": error}
 
-    loop = guardian_ctx_read(GUARDIAN_LOOP_CONTEXT_KEY)
-    loop = dict(loop) if isinstance(loop, dict) else {}
-    messages = loop.get("messages")
-
-    if not isinstance(messages, list) or not messages:
-        return False, {
-            "error": "NEEDS_CONTEXT: no active Guardian Agent Loop found on this incident (Guardian.Loop.messages "
-            "is empty) -- nothing to compact."
-        }
-
-    # The system prompt, the incident pin and the task stay as they are; only what follows them is summarized.
-    head, rest = guardian_split_protected_head(messages)
-
     keep_recent_int = None
     if keep_recent not in (None, ""):
         try:
             keep_recent_int = int(keep_recent)
         except (TypeError, ValueError):
-            return False, {"error": "NEEDS_CONTEXT: 'keep_recent' must be an integer, got '{}'.".format(keep_recent)}
+            keep_recent_int = -1
+        if keep_recent_int < 0:
+            return False, {"error": "NEEDS_CONTEXT: 'keep_recent' must be a whole number, got '{}'.".format(keep_recent)}
 
-    engine_result = guardian_compact_cmd_call_engine(rest, keep_recent_int)
-    if not engine_result["ok"]:
-        error_text = (engine_result["error"] or "").lower()
-        if GUARDIAN_COMPACT_CMD_NOTHING_TO_COMPACT_HINT in error_text:
-            return False, {
-                "error": "Nothing to compact: the transcript ({} message(s), excluding the system prompt) "
-                "already fits within the keep-recent window.".format(len(rest))
-            }
-        return False, {"error": "GuardianCompact failed: {}".format(engine_result["error"])}
+    view = guardian_session_view(incident_id)
+    if not view["found"] and not view["readable"]:
+        return False, {"error": "The session state of this incident could not be read just now, so the request was not recorded. Try again."}
+    if view["status"] != "running":
+        why = ("no session is running on this incident" if not view["found"]
+               else "the session on this incident has ended (status {})".format(view["status"]))
+        return False, {"error": GUARDIAN_COMPACT_CMD_NOTHING.format(why)}
+    applied = set(view["state"].get("inbox_seen") or []) if isinstance(view["state"], dict) else set()
+    if len([event for event in guardian_inbox_events(guardian_ctx_read(GUARDIAN_INBOX_CONTEXT_KEY)) if event["id"] not in applied]) >= GUARDIAN_INBOX_MAX_EVENTS:
+        return False, {"error": GUARDIAN_COMPACT_CMD_INBOX_FULL}
 
-    data = engine_result["data"]
-    checkpoint = data["checkpoint"]
-    kept_messages = data["kept_messages"]
-    messages_summarized = data.get("messages_summarized")
-    if not isinstance(messages_summarized, int):
-        messages_summarized = len(rest) - len(kept_messages)
-
-    cost_note = guardian_compact_cmd_charge_cost(
-        data.get("usage"), data.get("model"), incident_id, loop, GUARDIAN_COMPACT_CMD_TRIGGER
-    )
-
-    new_messages = head + [checkpoint] + kept_messages
-    loop["messages"] = new_messages
-    loop["dropped_count"] = int(loop.get("dropped_count") or 0) + messages_summarized
-
-    guardian_ctx_write(GUARDIAN_LOOP_CONTEXT_KEY, loop)
-
-    return True, {
-        "incident_id": incident_id,
-        "messages_summarized": messages_summarized,
-        "kept_count": len(kept_messages),
-        "had_prior_checkpoint": bool(data.get("had_prior_checkpoint")),
-        "model": data.get("model"),
-        "cost_note": cost_note.strip(" ()") if cost_note else None,
-        "new_message_count": len(new_messages),
-    }
+    event = guardian_inbox_event("compact", args={"keep_recent": str(keep_recent_int)} if keep_recent_int is not None else None)
+    return True, {"event": event, "incident_id": incident_id, "keep_recent": keep_recent_int}
 
 
 def guardian_compact_cmd_narrate(result):
-    """Build the human-readable narration for one call's success. Pure (no I/O).
+    """The human-readable line for one call's success. Pure (no I/O).
 
     :param result: A :func:`guardian_compact_cmd_run` success payload.
     :type result: ``dict``
     :return: Narration text.
     :rtype: ``str``
     """
-    line = "Guardian compaction: summarized {} message(s){} into a checkpoint; {} message(s) preserved verbatim.".format(
-        result["messages_summarized"],
-        " (superseding a prior checkpoint)" if result["had_prior_checkpoint"] else "",
-        result["kept_count"],
-    )
-    if result.get("cost_note"):
-        line += " ({})".format(result["cost_note"])
-    return line
+    kept = " keeping the {} newest message(s) as they are,".format(result["keep_recent"]) if result.get("keep_recent") is not None else ""
+    return "Compaction requested. The agent summarizes the older part of its transcript{} at its next pass.".format(kept)
 
 
 def main():
@@ -3412,18 +3327,7 @@ def main():
         return_error(result.get("error") or "GuardianCompactCommand failed.")
         return
 
-    # "Guardian.CompactSummary", not "Guardian.Compact" -- the nested GuardianCompact call this
-    # command makes has already written its own raw payload under Guardian.Compact.* as a side
-    # effect of that separate executeCommand invocation; using the same prefix here would mix
-    # this command's own summary keys into that namespace.
-    return_results(
-        CommandResults(
-            readable_output=guardian_compact_cmd_narrate(result),
-            outputs_prefix="Guardian.CompactSummary",
-            outputs=result,
-            raw_response=result,
-        )
-    )
+    return_results(guardian_inbox_results(result["event"], guardian_compact_cmd_narrate(result)))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

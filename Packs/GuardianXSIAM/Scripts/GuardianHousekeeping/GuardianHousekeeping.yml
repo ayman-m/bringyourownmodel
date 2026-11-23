@@ -1,4 +1,11 @@
 args:
+- name: close_reason
+  description: >-
+    Internal use only. Used by the sweep to close the session state in another incident's context. Do not set it by hand.
+  required: false
+  isArray: false
+  default: false
+  secret: false
 - name: probe_key
   description: >-
     Internal use only. Used by the sweep to read another incident's context. Do not set it by hand.
@@ -11,10 +18,11 @@ comment: >-
   others. (1) Consolidates each active agent run's audit buffer into the `guardian_audit` List. (2) Moves
   `guardian_audit` rows older than `audit_retention_days` (default 30) into per-day archive Lists. (3) Marks
   approvals still pending after `approval_sla_minutes` (default 60) as expired. (4) Removes `guardian_memory`
-  rows past their time to live. (5) Stalled-run watchdog: finds agent runs still marked running whose incident
-  has not changed for `stalled_run_minutes` (default 15), and either leaves it alone (a run that waits for
-  an approval or an analyst polls for itself) or stops it and releases any pending approval, as set by `watchdog_policy`. In this edition the watchdog sees only runs that
-  have an issue. Runs from the GuardianHousekeeping job, or on demand from anywhere, including the Playground.
+  rows past their time to live. (5) Stalled-run watchdog: finds sessions by their `guardianrunstatus` field on
+  any incident type (queued, running, waiting for an approval or an analyst), stops those whose heartbeat is
+  older than `stalled_run_minutes` (default 15; a waiting session gets its wait and 60 minutes more), releases
+  their pending approval and marks them stalled; a session driven by the playbook loop whose wait is over is woken.
+  Runs from the GuardianHousekeeping job, or on demand from anywhere, including the Playground.
 commonfields:
   id: GuardianHousekeeping
   version: -1
@@ -40,7 +48,7 @@ outputs:
   description: "Result of removing expired memory rows."
   type: Unknown
 - contextPath: Guardian.Housekeeping.ops.watchdog
-  description: "Result of the stalled-run watchdog (waiting and left alone, stopped, skipped and errors)."
+  description: "Result of the stalled-run watchdog (stalled, woken, skipped, errors, corrected)."
   type: Unknown
 script: '-'
 system: false

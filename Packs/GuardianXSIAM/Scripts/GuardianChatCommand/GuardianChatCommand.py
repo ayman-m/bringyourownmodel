@@ -1,65 +1,26 @@
 """GuardianChatCommand -- the analyst's turn (analyst -> agent).
 
-An analyst types `!guardian-chat message="..."` in a Guardian Agent Run incident's War
-Room. This command appends that message to `Guardian.Loop.pending_user_input` (a queue --
-plain strings, oldest first) in the current incident's Context. GuardianReasoningTick.py
-drains that queue at the top of its next tick, before any model turn, folding each queued
-message in as a `{"role": "user", "content": "[Analyst]: <message>"}` transcript entry.
-Draining fresh input also resumes a loop paused on its own `GuardianAskAnalyst` question
-(`Guardian.Loop.awaiting_analyst`).
+An analyst types `!guardian-chat message="..."` in the War Room of an incident that has a Guardian session. The command adds the
+message to the inbox: one `chat` event is appended to `Guardian.Inbox` (the entry this command returns does it; the key field `id`
+makes the server append instead of replace). The session applies each event once, at the start of its next run, before any model
+turn, as a `{"role": "user", "content": "[Analyst]: <message>"}` transcript entry. An applied message also ends a pause for an answer
+to the agent's own question (`awaiting_analyst`); a session that waits for an answer polls once a minute and sees it then.
 
-Latency: one poll cycle. The message is visible to the model only once the next tick
-runs (`guardian_settings.tick_cadence_seconds`, default 15s, floor 10s). This command
-cannot force an immediate tick (see "Re-opening a concluded loop" below).
+This command writes no `Guardian.Loop`: only the session writes its own state. Because of that nothing can race the session's
+writes, and a message is never lost to a session that saves at the same moment.
 
-Context ownership: the command reads the whole `Guardian.Loop` dict fresh via
-`guardian_ctx_read`, mutates the in-memory copy, and writes it back whole in one
-`guardian_ctx_write` call -- never a sub-path write to `Loop.pending_user_input` alone.
-This follows GuardianReasoningTick.py's "one whole-dict replace" discipline:
-`Guardian.Loop` must never be touched through a mix of whole-dict and sub-path writes.
-Unlike GuardianAskAnalyst (which runs nested inside a live tick's own execution), this
-command runs standalone, so there is no enclosing tick execution to race against in the
-same process. A narrow race remains against a concurrently running tick's own
-read-through-persist window (the pack has no Context-level locking; see
-`guardian_set_incident_fields`'s "read-then-write, not atomic" note). It is very
-unlikely for a human typing a War Room command against a 10-15s tick cadence, and no
-locking is added to close it.
+States of the session on the incident (the context copy `Guardian.Loop`):
+- no session: nothing is recorded and the command says to start one first;
+- running (including waiting): the message is recorded;
+- ended (done, stopped, error): the message is recorded, and the command says the session is not running and that running the playbook
+  that started it (GuardianAgentLoop or GuardianInvestigateIssue) again re-opens it and applies the message (a run with no message
+  waiting is refused).
 
-Re-opening a concluded loop (status done/stopped/error)
---------------------------------------------------------------------------
-If the loop already concluded, this command flips `status` back to `"running"` and clears
-the terminal-adjacent flags (`force_conclude`/`force_conclude_reason`/`awaiting_analyst`/
-`awaiting_ticks`) so a stale flag cannot re-trip on the very next tick.
-`pending`/`pending_ticks` are deliberately left untouched -- see
-`GUARDIAN_CHAT_REOPEN_RESET_FIELDS` for why clearing them would orphan a real,
-already-`approved`-but-not-yet-`consumed` ledger row when an analyst resumes a
-kill-switch-halted run. The command does not re-arm the tick's own self-rescheduling
-`ScheduledCommand` chain: on Cortex platform, a bare War Room command's `ScheduledCommand`
-result never auto-re-invokes (only a task running the script inside a playbook does), so
-returning a `scheduled_command` from here would silently never fire. Instead, the analyst
-(or an automated job) runs GuardianAgentLoop or GuardianInvestigateIssue again on the incident (a triage playbook run again starts a new session and does not read the message). Because
-`messages`/`tick`/cost history are all preserved by this command, that re-run's tick 0
-sees `Guardian.Loop.messages` already populated, skips its init branch and continues as an
-ordinary re-entrant tick on the same transcript (including this queued message, now
-drained) rather than starting over. Ticks already spent still count against `MAX_TICKS`
-(this command never resets `tick`, so an analyst cannot extend the budget just by
-chatting); if the run had already reached `MAX_TICKS`, the re-run's next tick forces one
-more no-tools summary turn and re-concludes, which still lets the model react to the
-analyst's reply in that summary's text, just without further tool calls.
+The inbox keeps the newest GUARDIAN_INBOX_MAX_EVENTS events. The command refuses to add one when that many are waiting that the session has
+not applied yet (what the session has applied, in its `inbox_seen`, is not counted, so a long-running session cannot lock chat out).
 
-If the loop is still `"running"` (the common case -- including a loop currently paused on
-`awaiting_analyst`), no re-arm is needed: its self-rescheduling chain is alive and will
-drain this message on its own next tick.
-
-If no `Guardian.Loop` exists yet (no Guardian playbook was ever started on this incident),
-the message is still queued (creating a minimal `{"pending_user_input": [...]}`
-skeleton) so it is not dropped; GuardianReasoningTick.py's tick-0 init carries any
-pre-existing `pending_user_input` forward into the new loop state.
-
-Incident scoping (the optional `incident_id` arg): `demisto.context()`/`setContext()` are
-scoped to the current investigation only, so `incident_id` may only name the current
-incident. A caller-supplied `incident_id` that names a different incident is reported as
-a usage error (never a silent no-op, never a cross-incident Context write).
+Incident scoping (the optional `incident_id` arg): `demisto.context()` and the entry a command returns are scoped to the current
+investigation only, so `incident_id` may only name the current incident. A different one is a usage error.
 """
 
 import demistomock as demisto  # noqa: F401
@@ -3029,46 +2990,42 @@ def guardian_inbox_results(event, readable):
                           outputs=event, readable_output=readable, ignore_auto_extract=True)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    context copy `Guardian.Loop`. Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}`` in the shape the
+    Cortex XSOAR 6 pack's version has, where the session may live in a List: here `found` is False when there is no session, `owned`
+    and `record` are always False and ``None``, `state` is the context copy and `heartbeat` is when it last saved."""
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"]:
+        return {"found": True, "readable": True, "status": loop["status"], "owned": False, "record": None, "state": loop,
+                "heartbeat": loop.get("heartbeat")}
+    return {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
 
-#: The Context sub-path (under the `Guardian` namespace `guardian_ctx_read`/
-#: `guardian_ctx_write` already apply) GuardianReasoningTick.py owns for its whole loop
-#: state. Each script keeps its own copy of the constants it needs, because Cortex platform scripts
-#: cannot import each other.
+#: The Context sub-path (under the `Guardian` namespace `guardian_ctx_read` already applies) the session owns for its whole state. Each
+#: script keeps its own copy of the constants it needs, because Cortex platform scripts cannot import each other.
 GUARDIAN_LOOP_CONTEXT_KEY = "Loop"
 
-#: `Guardian.Loop.status` values a loop can conclude with -- reaching any of these means
-#: GuardianReasoningTick.py's own self-reschedule chain has already stopped (a terminal
-#: tick never reschedules), so THIS command is the only thing that can bring the loop back
-#: to life at all.
+#: `Guardian.Loop.status` values of a session that has ended.
 GUARDIAN_CHAT_TERMINAL_STATUSES = ("done", "stopped", "error")
 
-#: `Guardian.Loop` fields reset when re-opening a concluded loop, so a stale flag from the
-#: previous run cannot immediately re-trip on the very next (re-armed) tick:
-#:   - force_conclude/force_conclude_reason: left set, the very next tick would force another
-#:     no-tools summary and re-conclude immediately, never letting the analyst's new message
-#:     reach a real reasoning turn.
-#:   - awaiting_analyst/awaiting_ticks: the pause for an analyst answer -- if the run concluded
-#:     while still waiting, a re-open should not resume already paused on a stale question.
-#:
-#: `pending`/`pending_ticks` are deliberately not in this reset set. The only way a "stopped"
-#: loop can still have `pending` set is the kill-switch halt path
-#: (`guardian_tick_check_kill_switch` -> `guardian_tick_mark_status_only("stopped")`, a
-#: status-only overlay that never touches `pending`); the other "stopped" producer, the
-#: pending-approval SLA/cap-breach path, already clears `pending` itself as part of that stop
-#: transition. Clearing `pending` here would orphan a real, already-`approved` (but not yet
-#: `consumed`) ledger row the first time an analyst resumes a kill-switch-halted run with
-#: `!guardian-chat`: the resumed tick would proceed with an ordinary model turn instead of
-#: re-dispatching the approved action, and the ledger row would never execute. Silently
-#: dropping an approved action is worse than leaving a flag that is otherwise already `None`.
-GUARDIAN_CHAT_REOPEN_RESET_FIELDS = {
-    "force_conclude": False,
-    "force_conclude_reason": None,
-    "awaiting_analyst": None,
-    "awaiting_ticks": 0,
-}
+GUARDIAN_CHAT_NO_SESSION = "No session is running on this incident; start one first."
+GUARDIAN_CHAT_UNREADABLE = "The session state of this incident could not be read just now, so the message was not recorded. Try again."
+GUARDIAN_CHAT_INBOX_FULL = (
+    "The inbox of this incident holds {} messages that the session has not applied yet, so this one was not recorded. A session "
+    "applies the messages that wait for it when it runs; `!DeleteContext key=Guardian.Inbox` empties the inbox.".format(GUARDIAN_INBOX_MAX_EVENTS)
+)
+
+#: How an analyst runs the agent on an incident whose session has ended.
+GUARDIAN_CHAT_CONTINUE = (
+    "To continue it, run the playbook that started the session again (GuardianAgentLoop or GuardianInvestigateIssue): that run "
+    "re-opens the session and applies this message. A run with no message waiting is refused, so send the message first. A triage "
+    "playbook run again starts a new session."
+)
 
 
 def guardian_chat_resolve_incident_id(requested_incident_id):
@@ -3078,7 +3035,7 @@ def guardian_chat_resolve_incident_id(requested_incident_id):
         to mean "current incident".
     :return: ``(ok, incident_id, error)``. ``ok`` is ``False`` only when `requested_incident_id`
         was given and does not match the current investigation's own id (see the module
-        docstring's "INCIDENT SCOPING" section) -- there is no cross-incident write path.
+        docstring's "Incident scoping" section) -- there is no cross-incident write path.
     :rtype: ``tuple(bool, str or None, str or None)``
     """
     try:
@@ -3107,12 +3064,10 @@ def guardian_chat_command_run(message, requested_incident_id=None):
     """Top-level orchestration for one GuardianChatCommand call. Never raises.
 
     :param message: The raw `message` argument.
-    :param requested_incident_id: The raw `incident_id` argument (``None``/blank for
-        "current incident").
-    :return: ``(ok, result)``. ``ok`` is ``False`` only for a caller-usage error (blank
-        `message`, or a mismatched `incident_id`); `result` is either ``{"error": str}`` or
-        the success payload (see :func:`main` for the exact shape read into
-        ``CommandResults``).
+    :param requested_incident_id: The raw `incident_id` argument (``None``/blank for "current incident").
+    :return: ``(ok, result)``. ``ok`` is ``False`` for a caller-usage error (blank `message`, a mismatched `incident_id`) and for a
+        refusal (no session, an unreadable session, a full inbox); `result` is then ``{"error": str}``. Otherwise `result` holds the
+        `event` to append to the inbox, the session's `status`, whether it has `ended`.
     :rtype: ``tuple(bool, dict)``
     """
     text = message.strip() if isinstance(message, str) else ""
@@ -3123,66 +3078,40 @@ def guardian_chat_command_run(message, requested_incident_id=None):
     if not ok:
         return False, {"error": error}
 
-    loop = guardian_ctx_read(GUARDIAN_LOOP_CONTEXT_KEY)
-    loop = dict(loop) if isinstance(loop, dict) else {}
+    view = guardian_session_view(incident_id)
+    if not view["found"]:
+        return False, {"error": GUARDIAN_CHAT_NO_SESSION if view["readable"] else GUARDIAN_CHAT_UNREADABLE}
+    status = view["status"]
+    applied = set(view["state"].get("inbox_seen") or []) if isinstance(view["state"], dict) else set()
+    if len([event for event in guardian_inbox_events(guardian_ctx_read(GUARDIAN_INBOX_CONTEXT_KEY)) if event["id"] not in applied]) >= GUARDIAN_INBOX_MAX_EVENTS:
+        return False, {"error": GUARDIAN_CHAT_INBOX_FULL}
 
-    previous_status = loop.get("status")
-    reopened = previous_status in GUARDIAN_CHAT_TERMINAL_STATUSES
-    ever_started = "status" in loop or "messages" in loop
-
-    if reopened:
-        loop["status"] = "running"
-        for field, reset_value in GUARDIAN_CHAT_REOPEN_RESET_FIELDS.items():
-            loop[field] = reset_value
-
-    pending = list(loop.get("pending_user_input") or [])
-    pending.append(text)
-    loop["pending_user_input"] = pending
-
-    guardian_ctx_write(GUARDIAN_LOOP_CONTEXT_KEY, loop)
-
+    event = guardian_inbox_event("chat", text)
     return True, {
-        "queued": True,
+        "event": event,
         "incident_id": incident_id,
-        "pending_count": len(pending),
-        "ever_started": ever_started,
-        "reopened": reopened,
-        "previous_status": previous_status,
+        "status": status,
+        "ended": status in GUARDIAN_CHAT_TERMINAL_STATUSES,
+        "cut": len(text) > len(event["text"]),
     }
 
 
 def guardian_chat_narrate(result):
-    """Build the human-readable narration lines for one call's outcome. Pure (no I/O) so
-    it's trivially unit-testable independent of :func:`guardian_chat_command_run`'s
-    Context side effects.
+    """The human-readable lines for one call's outcome. Pure (no I/O), so it is testable apart from the command's side effects.
 
     :param result: The success payload from :func:`guardian_chat_command_run`.
-    :type result: ``dict``
     :return: Narration lines (join with ``"\\n"`` for `readable_output`).
     :rtype: ``list``
     """
-    if not result["ever_started"]:
-        return [
-            "No active Guardian Agent Loop found on this incident yet -- your message has been queued "
-            "anyway. Start GuardianAgentLoop or GuardianInvestigateIssue on this incident and it will pick this up "
-            "as part of its first tick; a triage playbook "
-            "started instead begins a clean session and does not read it."
-        ]
-    if result["reopened"]:
-        return [
-            "Message queued. The loop (previously status={}) has been RE-OPENED (status=running).".format(
-                result["previous_status"]
-            ),
-            "IMPORTANT: a bare War Room command cannot re-arm GuardianReasoningTick's self-rescheduling "
-            "chain. The session is marked running again, but it continues only if it was started by GuardianAgentLoop or GuardianInvestigateIssue: "
-            "run that playbook again on this incident and it picks up where it stopped, including this message "
-            "(the transcript, tick count and cost history are kept). A triage playbook run again starts a new "
-            "session and does not read this message.",
-        ]
-    return [
-        "Message queued -- it will be added to the transcript on the loop's next scheduled tick "
-        "(one poll cycle latency)."
-    ]
+    lines = []
+    if result["ended"]:
+        lines.append("The session on this incident has ended (status {}). Your message is recorded but the session is not running. {}".format(
+            result["status"], GUARDIAN_CHAT_CONTINUE))
+    else:
+        lines.append("Message recorded. The agent adds it to the transcript at its next run (a session that waits for an answer looks once a minute).")
+    if result["cut"]:
+        lines.append("The message was cut to {} characters.".format(GUARDIAN_INBOX_TEXT_MAX_CHARS))
+    return lines
 
 
 def main():
@@ -3199,14 +3128,7 @@ def main():
         return_error(result.get("error") or "GuardianChatCommand failed.")
         return
 
-    return_results(
-        CommandResults(
-            readable_output="\n".join(guardian_chat_narrate(result)),
-            outputs_prefix="Guardian.Chat",
-            outputs=result,
-            raw_response=result,
-        )
-    )
+    return_results(guardian_inbox_results(result["event"], "\n".join(guardian_chat_narrate(result))))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

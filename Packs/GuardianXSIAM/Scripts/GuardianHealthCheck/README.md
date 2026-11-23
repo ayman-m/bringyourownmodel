@@ -93,7 +93,7 @@ A tenant that works, with an extra automation, a routed model that is not in the
 - PASS Layouts: all 2 present
 - SKIP Jobs: not in this edition: neither it nor the playbooks that only a Job runs installed with it is on this tenant
 - WARN Jobs enabled: this edition has no scheduled housekeeping, so nothing expires pending approvals, rotates the audit list, reaps old memory rows or watches for stalled runs unless someone runs !GuardianHousekeeping by hand
-    - Likely cause: This edition has no Jobs, so nothing runs GuardianHousekeeping on a schedule: approvals are expired, the audit list rotated, old memory rows reaped and stalled runs re-armed or stopped only when someone runs it.
+    - Likely cause: This edition has no Jobs, so nothing runs GuardianHousekeeping on a schedule: approvals are expired, the audit list rotated, old memory rows reaped and stalled runs stopped only when someone runs it.
     - Fix: Run !GuardianHousekeeping by hand (from the Playground or an issue's War Room): monthly, weekly on a busy tenant, and whenever this check warns that guardian_audit is large.
 - PASS Audit list size: guardian_audit holds 12 KB
 

@@ -893,3 +893,15 @@ def test_the_report_names_the_size_with_its_source_and_the_derived_limits(monkey
     assert "Model profile: size large (catalogue (gpt-5-mini)); input budget 28,258;" in text
     assert "tool result limit 22,606 bytes" in text and "incident details 5,651 characters" in text
     assert "history compacted by tokens at 28,258" in text
+
+
+def test_build_tool_catalog_never_exposes_guardian_stop(monkeypatch):
+    assert "guardian-stop" in tcb.GUARDIAN_OPERATOR_ONLY_COMMANDS
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"Guardian": [_command("guardian-stop", description="Stop the session.")]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": ["guardian-stop"]})
+
+    result = tcb.guardian_build_tool_catalog()
+
+    assert result["ok"] is True
+    assert result["data"]["catalog"] == []
+    assert result["data"]["excluded_by_operator_boundary"] == ["guardian-stop"]

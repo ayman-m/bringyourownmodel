@@ -1,0 +1,258 @@
+id: Guardian Resume Session
+version: -1
+name: Guardian Resume Session
+description: 'Continues the Guardian session that is stored for THIS incident, with its transcript: checks the kill switch,
+  then runs ''Guardian Session'' with resume=only and ends at a task that says whether the session finished. It clears nothing,
+  so the stored session is what runs. A session that was stopped or ended in error is re-opened; a session that ended done
+  is re-opened only when it has a chat message (!guardian-chat) that it has not applied yet, and without one, or with no stored
+  session, nothing starts. It never starts a new session. Start it with !setPlaybook name="Guardian Resume Session"; it replaces
+  the playbook that is attached to the incident now. Do not start it while another Guardian session runs on the incident.'
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: 325d3581-a6f4-56df-8682-b8f1d095983f
+    type: start
+    task:
+      id: 325d3581-a6f4-56df-8682-b8f1d095983f
+      version: -1
+      name: ''
+      iscommand: false
+      brand: ''
+      description: ''
+    nexttasks:
+      '#none#':
+      - '1'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+  '1':
+    id: '1'
+    taskid: d3dade19-dc58-5f11-8d54-699794dce9e6
+    type: regular
+    task:
+      id: d3dade19-dc58-5f11-8d54-699794dce9e6
+      version: -1
+      name: Check kill switch
+      description: Reads guardian_kill_switch. Read-only; a failed read lets the run continue (fail-open). The reasoning loop
+        re-checks the switch on every tick, so a switch thrown mid-run still halts it.
+      script: GuardianKillSwitchCheck
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+  '2':
+    id: '2'
+    taskid: 2417a329-8a64-55d0-b8f6-6ae75d932840
+    type: condition
+    task:
+      id: 2417a329-8a64-55d0-b8f6-6ae75d932840
+      version: -1
+      name: Kill switch on?
+      description: Ends the playbook at the Halted task when the kill switch is on.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      proceed:
+      - '4'
+      '#default#':
+      - '90'
+    separatecontext: false
+    conditions:
+    - label: proceed
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Preflight.KillSwitch.proceed
+            iscontext: true
+          right:
+            value:
+              simple: 'true'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 400
+        }
+      }
+  '90':
+    id: '90'
+    taskid: 843313de-efab-52a9-9bf4-b8fea9533505
+    type: title
+    task:
+      id: 843313de-efab-52a9-9bf4-b8fea9533505
+      version: -1
+      name: Halted - kill switch is on or could not be checked
+      type: title
+      iscommand: false
+      brand: ''
+      description: 'The Guardian kill switch is on, or the check could not be completed, so no model session was started.
+        Open the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch state=off
+        (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task''s error says what) and
+        start a new run.'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1250,
+          "y": 575
+        }
+      }
+  '4':
+    id: '4'
+    taskid: 66faf505-9e0d-5b43-92ac-c8bb1e738bd0
+    type: playbook
+    task:
+      id: 66faf505-9e0d-5b43-92ac-c8bb1e738bd0
+      version: -1
+      name: Continue the stored session
+      description: 'Runs ''Guardian Session'' with resume=only: the session that is stored for this incident continues with
+        its transcript (a session that was stopped or ended in error is re-opened; a session that ended done is re-opened
+        only when it has a chat message it has not applied yet). With no stored session, or a finished one and no message,
+        nothing starts: the session does not begin and the next task says so. The prompt is ignored when a session exists;
+        it is a placeholder because the argument must not be empty.'
+      playbookName: Guardian Session
+      type: playbook
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '5'
+    scriptarguments:
+      prompt:
+        simple: (continue the stored session)
+      scope_to_incident:
+        simple: 'true'
+      resume:
+        simple: only
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+  '5':
+    id: '5'
+    taskid: 38f8e697-2a7b-5a65-87ea-a8178af2e779
+    type: condition
+    task:
+      id: 38f8e697-2a7b-5a65-87ea-a8178af2e779
+      version: -1
+      name: Did the session finish?
+      description: Continues only when the session ended done. A session that was stopped, ended in error or could not start
+        leaves Guardian.Loop without that status; the reason was posted to the War Room by the session itself.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      done:
+      - '6'
+      '#default#':
+      - '91'
+    separatecontext: false
+    conditions:
+    - label: done
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+  '91':
+    id: '91'
+    taskid: ef36b35b-2680-573e-9024-04f9eac3a92b
+    type: title
+    task:
+      id: ef36b35b-2680-573e-9024-04f9eac3a92b
+      version: -1
+      name: Ended - the session did not finish
+      description: The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the
+        session.
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 925
+        }
+      }
+  '6':
+    id: '6'
+    taskid: 1e4fde17-3133-5901-bc4d-4884ffeb2378
+    type: title
+    task:
+      id: 1e4fde17-3133-5901-bc4d-4884ffeb2378
+      version: -1
+      name: Done
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 925
+        }
+      }
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 1050,
+        "width": 1180,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs: []
+outputs:
+- contextPath: Guardian.Loop
+  description: 'The state of the session: status (running, done, stopped, error), the conversation, the cost and the verdict.'
+  type: unknown
+- contextPath: Guardian.Step
+  description: 'The last pass''s result: run_id, status, turns_run, continue, reason and elapsed_seconds.'
+  type: unknown
+fromversion: 6.10.0
+marketplaces:
+- xsoar

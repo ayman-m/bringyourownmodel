@@ -1,6 +1,6 @@
 """GuardianHousekeeping -- the hourly cross-incident maintenance sweep,
-including the **stalled-run watchdog** that recovers a self-rescheduling
-reasoning loop whose re-invocation chain has died.
+including the **stalled-run watchdog**, which finds Guardian sessions that
+stopped making progress and wakes the ones whose wait is over.
 
 Runs standalone (no incident-scoped state of its own is required -- every
 operation below either mutates a SHARED runtime List directly, or reaches
@@ -10,7 +10,7 @@ ANOTHER incident's Context/War Room via the Core REST API's
 GuardianHousekeeping.yml` -> this script), and runnable ad hoc via
 `!GuardianHousekeeping` from anywhere (the Playground included).
 
-FIVE OPERATIONS, EACH BEST-EFFORT (never crash the whole sweep)
+SIX OPERATIONS, EACH BEST-EFFORT (never crash the whole sweep)
 --------------------------------------------------------------------------
 :func:`guardian_housekeeping_run` wraps EVERY operation below in its own
 `try/except` -- one operation raising an unexpected exception is recorded as
@@ -50,71 +50,39 @@ operations unattempted.
    time to live disappears on its own once it expires.
 5. **The stalled-run watchdog** (:func:`guardian_hk_run_watchdog`) --
    see "THE WATCHDOG" section below.
+6. **Delete the state Lists of closed incidents** (:func:`guardian_hk_cleanup_state_lists`) --
+   a session driven by the playbook loop keeps its state in a List `guardian_loopstate_<incident id>`. The sweep lists the List
+   names once (`/lists/names`), asks which of those incidents are closed (one search per 100 ids) and deletes the Lists of the closed
+   ones (`/lists/delete`), at most 200 per sweep. An incident that the search does not return keeps its List.
 
 THE WATCHDOG (the operationally important one)
 --------------------------------------------------------------------------
-`GuardianReasoningTick` is a self-rescheduling `ScheduledCommand` loop. A
-recurring platform condition can leave the re-invocation chain silently dead:
-the incident's `Guardian.Loop.status` stays `"running"` (or a sub-state of it
--- see below) forever, with no further ticks ever firing. Nothing about a
-`status:"ok"` last tick proves the NEXT one will happen.
+A Guardian session writes two incident fields (`guardianrunstatus`: queued, running, waiting_approval, waiting_analyst, done,
+error, stopped or stalled; and `guardianheartbeat`, the time of its last sign of life), and the watchdog finds the sessions that are
+still going by the status, on ANY incident type: `guardianrunstatus:(queued running waiting_approval waiting_analyst) and
+-status:closed`, oldest `modified` first, 100 per page and at most 5 pages, one call at a time
+(:func:`guardian_hk_search_watchdog_runs`). It looks at each run (:func:`guardian_hk_watch_run`) and acts on at most 50 runs per sweep,
+stalled and woken ones together; the rest wait for the next sweep. A run that works (queued or running, with a heartbeat younger than
+`guardian_settings.stalled_run_minutes`, default 15) is not read at all.
 
-Detection: search all non-closed `Guardian Agent Run` incidents
-(:func:`guardian_hk_search_active_agent_run_incidents`); for each whose own
-`modified` timestamp is older than `guardian_settings.stalled_run_minutes`
-(default 15) -- a reliable proxy for "no tick has touched this incident
-recently": EVERY tick either writes `GuardianCostUSD`/`GuardianTickCount`
-via a full incident-object REST upsert (`guardian_set_incident_fields`,
-called from `guardian_tick_charge_turn_cost` on every real model turn) or
-posts its own narration via `return_results` (which itself creates a War
-Room entry) -- both bump `modified`. So a genuinely-dead re-schedule chain
-is exactly what a stale `modified` on a `status:"running"` incident
-indicates. The incident's `Guardian.Loop` Context is then read remotely
-(:func:`guardian_hk_read_incident_context` -- via a REMOTE SELF-INVOCATION,
-`POST /entry/execute/sync {"investigationId": <target>, "data":
-"!GuardianHousekeeping probe_key=Loop"}`, NOT a `${...}` DT-query through
-`/investigation/{id}/context`; see :func:`guardian_hk_read_incident_context`'s
-docstring for why the `${...}`-query approach cannot work) to sub-classify
-the stall. `Loop.status` is only ever `"running"` while the loop is live, or
-a terminal `"done"`/`"error"`/`"stopped"`, so the stall shapes are three
-MUTUALLY EXCLUSIVE flavors of a `status:"running"` incident
-(:func:`guardian_hk_classify_stall`):
-    - `"pending"` -- `Loop.pending` is set (a GuardianToolBridge/
-      GuardianPlanApprove approval gate is open).
-    - `"awaiting_analyst"` -- `Loop.awaiting_analyst` is set (the model
-      paused on `GuardianAskAnalyst`).
-    - `"running"` -- neither flag set (a bare mid-turn/mid-tool-dispatch
-      stall).
+The heartbeat is the newest of the incident field and the session's own record (the header of its state List, for a session driven by
+the playbook loop); a run with neither uses the incident's `modified`, and a run whose age cannot be read is left alone.
 
-Policy (`guardian_settings.watchdog_policy`, a `{sub_state: "rearm"|"reap"}`
-map, default `{"pending": "rearm", "awaiting_analyst": "rearm", "running":
-"reap"}`) decides the action per sub-state. `"rearm"` now means LEAVE ALONE:
-a run that waits for an approval or for an analyst polls for itself, quietly,
-until its time limit, and a bare `!GuardianReasoningTick` posted from outside
-would take its session over and end its chain. Such a run is counted as
-waiting; housekeeping never posts a tick. An unrecognized policy value for
-a sub-state is treated as a MISCONFIGURATION, not genuine uncertainty about
-the incident -- this operation SKIPS that incident entirely rather than
-guessing a default action ("if unsure, don't reap").
-    - **LEAVE ALONE** (`"rearm"`): nothing is run on the incident. A run in
-      the `pending` or `awaiting_analyst` sub-state is listed under `waiting`;
-      a `running` run whose policy says `"rearm"` is listed under `skipped`. A scheduled session that dies while it
-      waits is therefore neither re-armed nor reaped until the watchdog is rewritten.
-    - **REAP** (:func:`guardian_hk_reap_incident`): remotely runs the
-      built-in `!Set key=Guardian.Loop.status value=stopped` (and a second
-      `Set` for `Guardian.Loop.stall_reason value=stalled-watchdog`) on the
-      target incident; `Set` writes Context exactly like `demisto.setContext`
-      would. Also releases any tracked `Loop.pending` approval (marks that
-      `guardian_approvals_ledger` row `"expired"`, reason
-      `"stalled-watchdog-reap"` -- see :func:`guardian_hk_release_approval`)
-      so an analyst doesn't see a phantom actionable approval forever.
-    - Both actions ALSO post a War Room note directly onto the TARGET
-      incident (via a remote `!GuardianAuditWrite` call -- since that
-      command's own `addEntries` call lands wherever it's "currently"
-      executing) AND write a full-detail audit row locally, from
-      Housekeeping's own execution context, with an explicit `run_id`
-      override -- `GuardianAuditWrite`'s shared-List write doesn't care
-      which investigation is "current", only the War Room note does.
+- **Stalled**: a queued or running run whose heartbeat is older than `stalled_run_minutes`; a waiting run whose heartbeat is older than
+  its wait (the deadline minus the start from the session's record, else `approval_sla_minutes` or `awaiting_minutes` by status) plus
+  `stalled_run_minutes` plus 60 minutes. Its state is closed as `stopped` with `stall_reason` "stalled: no heartbeat for N minutes"
+  (:func:`guardian_hk_stall_run`): a loop-driven session by a write to its state List behind the token of the header that was read
+  (:func:`guardian_hk_close_loop_state`), and every session in the context copy by the remote built-in `!Set` of `Guardian.Loop.status`
+  and `Guardian.Loop.stall_reason` (:func:`guardian_hk_reap_incident`); a pending approval is released
+  (:func:`guardian_hk_release_approval`); and `guardianrunstatus` becomes `stalled`, which takes the run out of the search. A run whose
+  session turns out to have ended (its record or its context copy says done, stopped or error) is not stalled: its `guardianrunstatus` is
+  corrected to the real status.
+- **Woken** (sessions driven by the playbook loop only): a session parked on a wait whose approval is no longer pending in the ledger, or whose
+  deadline has passed, gets its wait task completed (one `taskComplete` attempt, `guardian_wait_complete`) and reads the resolution at its next
+  pass. A session of the scheduled driver polls for itself and is never woken.
+
+The watchdog never posts a reasoning turn: a turn posted from outside would take the session over and end it. It reports `stalled`,
+`woken`, `skipped` (runs it could not or should not act on, with the reason), `errors` and `corrected`.
 
 CONSERVATIVE BY DESIGN (if unsure, don't act)
 --------------------------------------------------------------------------
@@ -3251,6 +3219,107 @@ def guardian_loopstate_write_fenced(incident_id, value, token):
     return guardian_loopstate_write(incident_id, value)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    List `guardian_loopstate_<incident id>` when a loop session owns it (it has a token and is not the stub that a published
+    session leaves), else the context copy `Guardian.Loop`, else, when the List holds only a stub, the status the stub says.
+    Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}``: `found` is False when there is no session
+    (`readable` is False when the List could not be read, so that nothing is known), `status` is the session's status, `owned` says
+    that the List is the source of truth, `record` is the List header and `state` the session state (the context copy when the
+    session is not owned), `heartbeat` is when the session last started a pass (``None``: never, or not known). A List that holds
+    an earlier loop session never hides a session of the scheduled driver that is running in the context now."""
+    record, state, read_ok = guardian_loopstate_read_record(incident_id)
+    record = record if isinstance(record, dict) else {}
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    loop = loop if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"] else None
+    view = {"found": False, "readable": bool(read_ok), "status": None, "owned": False, "record": record or None, "state": None,
+            "heartbeat": None}
+    # a loop session always mirrors `driver: loop` into the context, so a context copy that says `scheduled` is a session of the scheduled
+    # driver that began after the session the List belongs to
+    if record.get("token") and not record.get("stub") and not (loop and loop.get("driver") == "scheduled"):
+        held = state if isinstance(state, dict) else {}
+        view.update(found=True, readable=True, owned=True, state=state, status=held.get("status") or record.get("status") or "running",
+                    heartbeat=record.get("heartbeat") or held.get("heartbeat"))
+    elif loop:
+        view.update(found=True, readable=True, state=loop, status=loop["status"], heartbeat=loop.get("heartbeat"))
+    elif record.get("token") and isinstance(record.get("status"), str) and record["status"]:
+        view.update(found=True, readable=True, status=record["status"], heartbeat=record.get("heartbeat"))
+    return view
+
+
+# --- Waking a session that is parked on a wait -----------------------------------------------------------------------------
+#: A session driven by the playbook loop that has to wait for a person parks on a manual task tagged `guardian-wait` (in the
+#: playbook `Guardian Session Turn`). Whatever resolves the wait (an approval, an answer, a stop, the hourly sweep) completes that
+#: task by its tag, and the next pass reads the resolution. `taskComplete` with this tag completes the task of the current
+#: incident, or of another one with `incidentId` (measured on a 6.14 server, from a script of any incident, a Job's included).
+GUARDIAN_WAIT_TAG = "guardian-wait"
+
+
+def _guardian_wait_completed(entries):
+    """Whether the entries of one `taskComplete` call say that a task was completed: an entry of Type 1 whose Contents (JSON text
+    or an object) holds `id` as a non-empty list. `{"id": null}` is a tag with nothing waiting, and a Type 4 entry is a tag that
+    does not exist (or an incident with no playbook): neither is completed."""
+    for entry in entries or []:
+        if not isinstance(entry, dict) or entry.get("Type") != 1:
+            continue
+        contents = entry.get("Contents")
+        if isinstance(contents, str):
+            try:
+                contents = json.loads(contents)
+            except ValueError:
+                continue
+        ids = contents.get("id") if isinstance(contents, dict) else None
+        if isinstance(ids, list) and ids:
+            return True
+    return False
+
+
+def guardian_wait_complete(incident_id, kind=None, approval_id=None, attempts=4, pause_seconds=3, closed=False):
+    """Complete the wait task of a session that is parked on one: `!taskComplete id=guardian-wait`, for the current incident or, with
+    `incidentId`, for another one. Does nothing (``{"tried": False, "reason": ...}``) unless the incident's List header says the
+    session is owned by the loop driver, running, and waiting, for what `kind` (``"approval"`` or ``"analyst"``) and `approval_id`
+    name when they are given. A resolution can land between the pass's last check and the moment its manual task becomes active, and
+    `taskComplete` then answers that nothing is waiting: it is tried up to `attempts` times, `pause_seconds` apart, and stops at the
+    first completion. Each attempt is one command. Never raises; returns ``{"tried": True, "completed", "attempts"}``.
+
+    `closed` is for the one caller that has just closed a session that was parked (the hourly sweep): the header no longer says that it
+    waits, so none of the checks above is made and the wait task is completed by its tag. Every other caller leaves it False."""
+    import time
+
+    try:
+        if not closed:
+            record, _state, _ok = guardian_loopstate_read_record(incident_id)
+            held = record if isinstance(record, dict) else {}
+            waiting = held.get("waiting") if isinstance(held.get("waiting"), dict) else None
+            if held.get("driver") != "loop" or held.get("status") != "running" or not waiting:
+                return {"tried": False, "reason": "the session is not a running one that waits on the loop driver"}
+            if kind and waiting.get("kind") != kind:
+                return {"tried": False, "reason": "the session waits for {}, not for {}".format(waiting.get("kind"), kind)}
+            if approval_id and waiting.get("approval_id") != approval_id:
+                return {"tried": False, "reason": "the session waits for another approval"}
+        try:
+            current = str((demisto.incident() or {}).get("id") or "")
+        except Exception:
+            current = ""
+        command_args = {"id": GUARDIAN_WAIT_TAG}
+        if str(incident_id) != current:
+            command_args["incidentId"] = str(incident_id)
+        done = 0
+        for number in range(max(int(attempts), 1)):
+            if number:
+                time.sleep(pause_seconds)
+            done += 1
+            try:
+                if _guardian_wait_completed(demisto.executeCommand("taskComplete", dict(command_args))):
+                    return {"tried": True, "completed": True, "attempts": done}
+            except Exception as exc:  # a failed attempt is a task that was not completed
+                demisto.debug("Guardian: taskComplete for incident {} failed: {}".format(incident_id, exc))
+        return {"tried": True, "completed": False, "attempts": done}
+    except Exception as exc:
+        demisto.debug("Guardian: could not wake the session of incident {}: {}".format(incident_id, exc))
+        return {"tried": False, "reason": "the wake-up failed: {}".format(str(exc)[:120])}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3262,7 +3331,7 @@ GUARDIAN_APPROVALS_LEDGER_LIST_NAME = "guardian_approvals_ledger"
 GUARDIAN_MEMORY_LIST_NAME = "guardian_memory"
 GUARDIAN_SETTINGS_LIST_NAME = "guardian_settings"
 
-#: The incident type the watchdog scans -- same constant
+#: The incident type whose audit buffers the ledger consolidation reads -- same constant
 #: `GuardianIntakeHygiene`/`GuardianPlaybookMonitor` use.
 GUARDIAN_AGENT_RUN_INCIDENT_TYPE = "Guardian Agent Run"
 
@@ -3277,19 +3346,12 @@ GUARDIAN_HK_NOT_FOUND_HINT = "item not found"
 GUARDIAN_HK_APPROVAL_SLA_KEY = "approval_sla_minutes"
 GUARDIAN_HK_AUDIT_RETENTION_KEY = "audit_retention_days"
 GUARDIAN_HK_STALLED_RUN_MINUTES_KEY = "stalled_run_minutes"
-GUARDIAN_HK_WATCHDOG_POLICY_KEY = "watchdog_policy"
+GUARDIAN_HK_AWAITING_MINUTES_KEY = "awaiting_minutes"
 
 GUARDIAN_HK_DEFAULT_APPROVAL_SLA_MINUTES = 60
 GUARDIAN_HK_DEFAULT_AUDIT_RETENTION_DAYS = 30
 GUARDIAN_HK_DEFAULT_STALLED_RUN_MINUTES = 15
-GUARDIAN_HK_WATCHDOG_ACTIONS = ("rearm", "reap")
-#: "rearm" (leave alone) when a human (or the model itself, mid-conversation) might still be
-#: about to act: such a run polls for itself. REAP for a bare mid-turn stall with nothing else in flight.
-GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY = {
-    "pending": "rearm",
-    "awaiting_analyst": "rearm",
-    "running": "reap",
-}
+GUARDIAN_HK_DEFAULT_AWAITING_MINUTES = 30
 
 #: The actor/tag this script's own audit rows and War Room notes carry.
 GUARDIAN_HK_ACTOR = "guardian-housekeeping"
@@ -3388,7 +3450,7 @@ def guardian_hk_load_settings():
     never disable a safety operation, only the exact tuning values used.
 
     :return: ``{"approval_sla_minutes", "audit_retention_days",
-        "stalled_run_minutes", "watchdog_policy"}``.
+        "stalled_run_minutes", "awaiting_minutes"}``.
     :rtype: ``dict``
     """
     result = guardian_execute("getList", {"listName": GUARDIAN_SETTINGS_LIST_NAME})
@@ -3410,14 +3472,6 @@ def guardian_hk_load_settings():
             return default
         return int(value)
 
-    raw_policy = data.get(GUARDIAN_HK_WATCHDOG_POLICY_KEY)
-    policy = dict(GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    if isinstance(raw_policy, dict):
-        for sub_state in GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY:
-            candidate = raw_policy.get(sub_state)
-            if candidate in GUARDIAN_HK_WATCHDOG_ACTIONS:
-                policy[sub_state] = candidate
-
     return {
         "approval_sla_minutes": _positive_int(
             data.get(GUARDIAN_HK_APPROVAL_SLA_KEY), GUARDIAN_HK_DEFAULT_APPROVAL_SLA_MINUTES
@@ -3428,7 +3482,9 @@ def guardian_hk_load_settings():
         "stalled_run_minutes": _positive_int(
             data.get(GUARDIAN_HK_STALLED_RUN_MINUTES_KEY), GUARDIAN_HK_DEFAULT_STALLED_RUN_MINUTES
         ),
-        "watchdog_policy": policy,
+        "awaiting_minutes": _positive_int(
+            data.get(GUARDIAN_HK_AWAITING_MINUTES_KEY), GUARDIAN_HK_DEFAULT_AWAITING_MINUTES
+        ),
     }
 
 
@@ -3866,9 +3922,11 @@ def guardian_hk_reap_stale_approvals(now_ts, sla_minutes):
 def guardian_hk_release_approval(approval_id, now_ts):
     """Mark ONE `guardian_approvals_ledger` row `status:"expired"` by
     `approval_id` (the watchdog's "release any pending" step when reaping a
-    stalled run whose `Loop.pending` referenced a live approval). A no-op
-    (still `ok: True`) if the row is already non-`"pending"` or not found --
-    releasing something already released/gone is not a failure.
+    stalled run whose `Loop.pending` referenced a live approval). A row that a
+    person approved but that was never run (it is not consumed) is marked
+    expired too, as approved but not run, and the approver is returned as
+    `unrun_by`. A no-op (still `ok: True`) if the row is otherwise resolved
+    or not found -- releasing something already released/gone is not a failure.
 
     :rtype: ``dict``
     """
@@ -3889,18 +3947,27 @@ def guardian_hk_release_approval(approval_id, now_ts):
             row = candidate
             break
 
-    if row is None or row.get("status") != "pending":
+    if row is None:
         return {"ok": True, "released": False}
-
-    row["status"] = "expired"
-    row["resolved_by"] = GUARDIAN_HK_ACTOR
-    row["resolved_ts"] = now_ts
-    row["reason"] = "stalled-watchdog-reap"
+    unrun_by = None
+    if row.get("status") == "pending":
+        row["status"] = "expired"
+        row["resolved_by"] = GUARDIAN_HK_ACTOR
+        row["resolved_ts"] = now_ts
+        row["reason"] = "stalled-watchdog-reap"
+    elif row.get("status") == "approved" and not guardian_hk_row_consumed(row):
+        # a person approved it, but the session that would run it is dead: it is never left `approved` and unconsumed
+        unrun_by = row.get("resolved_by") or "an analyst"
+        row["status"] = "expired"
+        row["reason"] = "approved but not run: the session stalled before the action ran"
+        row["expired_by"] = "system"
+    else:
+        return {"ok": True, "released": False}
 
     save_result = guardian_hk_save_list_json(GUARDIAN_APPROVALS_LEDGER_LIST_NAME, rows)
     if not save_result["ok"]:
         return {"ok": False, "error": save_result["error"], "released": False}
-    return {"ok": True, "released": True}
+    return {"ok": True, "released": True} if unrun_by is None else {"ok": True, "released": False, "unrun_by": unrun_by}
 
 
 # --- Operation 4: reap expired memory --------------------------------------------
@@ -3951,27 +4018,24 @@ def guardian_hk_reap_expired_memory(now_ts):
     return {"ok": True, "reaped_count": len(reaped_keys), "reaped_keys": reaped_keys}
 
 
-# --- Operation 5: the stalled-run watchdog ---------------------------------------
+# --- The incidents of the Guardian Agent Run type (the audit consolidation reads their buffers) ----------------
 
 
 def guardian_hk_search_active_agent_run_incidents():
     """Search every non-closed `Guardian Agent Run` incident, projected to
     the handful of fields this sweep needs.
 
-    ``investigation_id`` is carried through so the watchdog can skip
+    ``investigation_id`` is carried through so the ledger consolidation can skip
     incidents that were never investigated: an incident with `status ==
-    0`/Pending has an EMPTY `investigationId` and no war room, so it never
-    started ticking, has no `Guardian.Loop` state, and can't be a stall
-    candidate at all. The remote-probe self-invocation against it fails
-    outright with `"Could not find investigation"`, which would otherwise
-    flood the watchdog's error list with noise on every sweep.
+    0`/Pending has an EMPTY `investigationId` and no war room, so it has no
+    `Guardian.AuditBuffer` Context, and the remote-probe self-invocation against it
+    fails outright with `"Could not find investigation"`.
 
     Pending incidents are excluded in the QUERY itself, not only after the
     fact: this reads a single 200-row page, and a fetch integration that files
     a large number of alerts as this incident type would fill that page with
-    never-started incidents, hiding real runs from the watchdog. Results are
-    sorted most-recently-modified first so a bounded page always holds the
-    runs that can still be live.
+    never-started incidents. Results are sorted most-recently-modified first
+    so a bounded page always holds the runs that can still be live.
 
     :return: A :func:`guardian_envelope`; ``data`` is
         ``[{"id", "name", "modified", "status", "investigation_id"}, ...]``
@@ -4013,43 +4077,110 @@ def guardian_hk_search_active_agent_run_incidents():
     return guardian_envelope(True, data=projected)
 
 
-def guardian_hk_classify_stall(loop_ctx):
-    """Classify a remotely-read `Guardian.Loop` dict into a watchdog
-    sub-state, or ``(False, None)`` if it isn't a stall candidate at all
-    (no Loop state yet, or already terminal). See the module docstring's
-    "THE WATCHDOG" section for the three sub-states.
+# --- Operation 5: the stalled-run watchdog ---------------------------------------
 
-    :rtype: ``tuple(bool, str or None)``
+#: The `guardianrunstatus` values of a session that is still going. The watchdog finds sessions by this field, on any incident type.
+GUARDIAN_HK_LIVE_STATUSES = ("queued", "running", "waiting_approval", "waiting_analyst")
+GUARDIAN_HK_WAITING_STATUSES = ("waiting_approval", "waiting_analyst")
+GUARDIAN_HK_FINAL_STATUSES = ("done", "stopped", "error")
+GUARDIAN_HK_WATCHDOG_QUERY = "guardianrunstatus:({}) and -status:closed".format(" ".join(GUARDIAN_HK_LIVE_STATUSES))
+GUARDIAN_HK_WATCHDOG_PAGE_SIZE = 100
+GUARDIAN_HK_WATCHDOG_MAX_PAGES = 5
+#: Stalled and woken runs together: one sweep acts on at most this many.
+GUARDIAN_HK_WATCHDOG_MAX_ACTIONS = 50
+#: A waiting session is given its wait, `stalled_run_minutes` and this many minutes more before it counts as stalled.
+GUARDIAN_HK_WAIT_MARGIN_MINUTES = 60
+
+
+def guardian_hk_search_watchdog_runs():
+    """Find the sessions that are still going: `guardianrunstatus` one of GUARDIAN_HK_LIVE_STATUSES on a incident that is not closed, of
+    any incident type, oldest `modified` first, GUARDIAN_HK_WATCHDOG_PAGE_SIZE per page and at most GUARDIAN_HK_WATCHDOG_MAX_PAGES pages,
+    one call at a time.
+
+    :return: ``{"runs": [{"id", "name", "modified", "status", "run_status", "heartbeat"}, ...], "error": text or None}``. A page that
+        fails ends the search with the runs found so far and the error.
+    :rtype: ``dict``
     """
-    if not isinstance(loop_ctx, dict) or not loop_ctx:
-        return False, None
-    if loop_ctx.get("status") != "running":
-        return False, None
-    if loop_ctx.get("pending"):
-        return True, "pending"
-    if loop_ctx.get("awaiting_analyst"):
-        return True, "awaiting_analyst"
-    return True, "running"
+    runs = []
+    for page in range(GUARDIAN_HK_WATCHDOG_MAX_PAGES):
+        result = guardian_hk_rest_post_raw(
+            "/incidents/search",
+            {"filter": {"query": GUARDIAN_HK_WATCHDOG_QUERY, "size": GUARDIAN_HK_WATCHDOG_PAGE_SIZE, "page": page,
+                        "sort": [{"field": "modified", "asc": True}]}},
+        )
+        if not result["ok"]:
+            return {"runs": runs, "error": result["error"]}
+        response = result["data"]
+        records = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(records, list):
+            break
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            custom = rec.get("CustomFields") if isinstance(rec.get("CustomFields"), dict) else {}
+            runs.append(
+                {
+                    "id": rec.get("id"),
+                    "name": rec.get("name"),
+                    "modified": rec.get("modified"),
+                    "status": rec.get("status"),
+                    "run_status": custom.get("guardianrunstatus"),
+                    "heartbeat": custom.get("guardianheartbeat"),
+                }
+            )
+        if len(records) < GUARDIAN_HK_WATCHDOG_PAGE_SIZE:
+            break
+    return {"runs": runs, "error": None}
 
 
-def guardian_hk_reap_incident(incident_id, sub_state):
-    """REAP: remotely flip `Guardian.Loop.status` to `"stopped"` (+
-    `stall_reason`) via the built-in `Set` automation, plus a remote War
-    Room note. `sub_state` is carried through only for the note/summary --
-    the mutation itself is identical regardless of which sub-state tripped
-    it.
+def guardian_hk_epoch(ts):
+    """Seconds since the epoch of an ISO-8601 timestamp, or ``None`` when it cannot be read (see :func:`guardian_hk_parse_iso`)."""
+    parsed = guardian_hk_parse_iso(ts)
+    return parsed.timestamp() if parsed is not None else None
+
+
+GUARDIAN_HK_CLOSE_ARG = "close_reason"
+#: How many applied inbox event ids a session keeps (the tick's own limit).
+GUARDIAN_HK_INBOX_SEEN_MAX = 500
+
+
+def guardian_hk_close_context(reason):
+    """CLOSE MODE: close the session state `Guardian.Loop` of THIS incident's context, as `stopped` with `stall_reason` `reason`, no pending
+    approval and no question, and mark every event that is in the incident's inbox right now as applied (a chat message sent while the
+    session was dead must not re-open it later). It runs as the target incident (a remote self-invocation, like the probe), so that the
+    write is a plain `setContext` of the whole state. A state that has ended already, or none at all, is left alone.
+
+    :return: ``{"closed": bool, "why": text}``
+    :rtype: ``dict``
+    """
+    loop = guardian_ctx_read("Loop")
+    if not isinstance(loop, dict) or not loop:
+        return {"closed": False, "why": "the incident has no session state"}
+    if loop.get("status") in GUARDIAN_HK_FINAL_STATUSES:
+        return {"closed": False, "why": "the session has ended already"}
+    loop.update({"status": "stopped", "stall_reason": reason, "pending": None, "awaiting_analyst": None})
+    seen = [item for item in (loop.get("inbox_seen") or []) if isinstance(item, str)]
+    for event in guardian_inbox_events(guardian_ctx_read(GUARDIAN_INBOX_CONTEXT_KEY)):
+        if event["id"] not in seen:
+            seen.append(event["id"])
+    loop["inbox_seen"] = seen[-GUARDIAN_HK_INBOX_SEEN_MAX:]
+    guardian_ctx_write("Loop", loop)
+    return {"closed": True, "why": ""}
+
+
+def guardian_hk_reap_incident(incident_id, reason):
+    """Close the context copy of a stalled session: a remote run of this script in the target incident with `close_reason` (see
+    :func:`guardian_hk_close_context`), plus a remote audit note in the War Room of the target incident.
 
     :rtype: ``dict``
     """
-    status_result = guardian_hk_rest_post_raw(
+    close_result = guardian_hk_rest_post_raw(
         "/entry/execute/sync",
-        {"investigationId": str(incident_id), "data": "!Set key=Guardian.Loop.status value=stopped"},
+        {"investigationId": str(incident_id), "data": '!GuardianHousekeeping {}="{}"'.format(GUARDIAN_HK_CLOSE_ARG, reason.replace('"', "'"))},
     )
-    reason_result = guardian_hk_rest_post_raw(
-        "/entry/execute/sync",
-        {"investigationId": str(incident_id), "data": "!Set key=Guardian.Loop.stall_reason value=stalled-watchdog"},
-    )
-    state_mutated = status_result["ok"] and reason_result["ok"]
+    failed = [entry.get("contents") for entry in (close_result["data"] if close_result["ok"] and isinstance(close_result["data"], list) else [])
+              if isinstance(entry, dict) and entry.get("type") == 4]
+    state_mutated = close_result["ok"] and not failed
 
     note_result = guardian_hk_rest_post_raw(
         "/entry/execute/sync",
@@ -4065,90 +4196,372 @@ def guardian_hk_reap_incident(incident_id, sub_state):
         "ok": state_mutated,
         "state_mutated": state_mutated,
         "note_posted": note_result["ok"],
-        "error": None if state_mutated else "{}; {}".format(status_result.get("error"), reason_result.get("error")),
+        "error": None if state_mutated else (close_result.get("error") if not close_result["ok"] else "; ".join(str(item) for item in failed)),
     }
 
 
-def guardian_hk_run_watchdog(active_incidents, now_ts, stalled_run_minutes, policy):
-    """The full watchdog pass over `active_incidents`. See the module
-    docstring's "THE WATCHDOG" section.
+def guardian_hk_correct_run_status(incident_id, status, out, run_status):
+    """The session of this incident has ended (`status`), but its `guardianrunstatus` still says it is going: write the real status, so
+    that the run leaves the watchdog's search. Returns True when the field was written."""
+    written = guardian_set_incident_fields(incident_id, {"guardianrunstatus": status})
+    if not written["ok"]:
+        out["errors"].append({"incident_id": incident_id, "stage": "correct_run_status", "error": written["error"]})
+        return False
+    out["corrected"].append({"incident_id": incident_id, "from": run_status, "to": status})
+    return True
 
+
+def guardian_hk_approval_row(ledger, approval_id):
+    """The ledger row `approval_id` (``None``: there is no such row, or the ledger could not be read). The ledger is read once per sweep."""
+    if ledger["rows"] is None:
+        loaded = guardian_hk_load_list_json(GUARDIAN_APPROVALS_LEDGER_LIST_NAME, [])
+        ledger["rows"] = loaded["data"] if loaded["ok"] and isinstance(loaded["data"], list) else False
+    if ledger["rows"] is False:
+        return None
+    for row in ledger["rows"]:
+        if isinstance(row, dict) and row.get("approval_id") == approval_id:
+            return row
+    return None
+
+
+def guardian_hk_approval_is_open(ledger, approval_id):
+    """Whether the ledger row `approval_id` is still `pending`. ``None`` when the ledger could not be read; a row that is not there counts
+    as not open (the session's own check reads it the same way)."""
+    row = guardian_hk_approval_row(ledger, approval_id)
+    if row is None and ledger["rows"] is False:
+        return None
+    return bool(row) and row.get("status") == "pending"
+
+
+def guardian_hk_row_consumed(row):
+    """Whether an approved ledger row has been run (a tool row: `consumed`; a plan row: any of its steps)."""
+    if (row.get("kind") or "tool") == "plan":
+        return any(isinstance(step, dict) and step.get("consumed") for step in (row.get("steps") or []))
+    return bool(row.get("consumed"))
+
+
+def guardian_hk_unrun_approver(ledger, approval_id):
+    """Who approved the approval `approval_id` when it was approved and has not been run (so that it never will be), else ``None``."""
+    row = guardian_hk_approval_row(ledger, approval_id)
+    if isinstance(row, dict) and row.get("status") == "approved" and not guardian_hk_row_consumed(row):
+        return row.get("resolved_by") or "an analyst"
+    return None
+
+
+def guardian_hk_stall_run(run, info, minutes, out, loop, ledger):
+    """Close a stalled session (the caller has found that no sign of life is newer than the limit, `loop` being the session state in the
+    incident's context): its state is closed as `stopped` with `stall_reason` "stalled: no heartbeat for N minutes", a pending approval
+    is released (an approval that a person gave but that was never run is marked as not run, and the reason names the approval and the
+    approver), and `guardianrunstatus` becomes `stalled`. Returns True when it acted on the run."""
+    incident_id = run["id"]
+    reason = "stalled: no heartbeat for {} minutes".format(int(minutes))
+    approval_id = None
+    if info["owned"]:
+        waiting = info["record"].get("waiting") if isinstance(info["record"].get("waiting"), dict) else {}
+        approval_id = waiting.get("approval_id")
+    else:
+        pending = loop.get("pending") if isinstance(loop.get("pending"), dict) else {}
+        approval_id = pending.get("approval_id")
+    wait_released = False
+    approver = guardian_hk_unrun_approver(ledger, approval_id) if approval_id else None
+    if approver:
+        reason += "; approval {} (approved by {}) was not run".format(approval_id, approver)
+    if info["owned"]:
+        inbox = guardian_hk_read_incident_context(incident_id, "Inbox")
+        if not inbox["ok"]:
+            out["errors"].append({"incident_id": incident_id, "stage": "inbox_read", "error": inbox["error"]})
+            return False
+        closed = guardian_hk_close_loop_state(incident_id, info["record"], info["state"], reason,
+                                              [event["id"] for event in guardian_inbox_events(inbox["data"])])
+        if closed == "superseded":
+            out["skipped"].append({"incident_id": incident_id, "reason": "a newer run of the session owns its state List"})
+            return False
+        if closed is not True:
+            out["errors"].append({"incident_id": incident_id, "stage": "close_state", "error": "the state List could not be written"})
+            return False
+        mirror = guardian_hk_reap_incident(incident_id, reason)
+        if not mirror["ok"]:
+            out["errors"].append({"incident_id": incident_id, "stage": "context_copy", "error": mirror["error"]})
+        if info["record"].get("waiting"):
+            # the session was parked on its wait task: the pass that the task holds ends now, sees the final status and lets the playbook finish
+            wait_released = bool(guardian_hk_wake_closed(incident_id).get("completed"))
+    else:
+        if loop:
+            mirror = guardian_hk_reap_incident(incident_id, reason)
+            if not mirror["ok"]:
+                out["errors"].append({"incident_id": incident_id, "stage": "reap", "error": mirror["error"]})
+                return False
+    released = False
+    if approval_id:
+        released = bool(guardian_hk_release_approval(approval_id, out["now_ts"]).get("released"))
+    written = guardian_set_incident_fields(incident_id, {"guardianrunstatus": "stalled"})
+    if not written["ok"]:
+        out["errors"].append({"incident_id": incident_id, "stage": "run_status", "error": written["error"]})
+    out["stalled"].append({"incident_id": incident_id, "run_status": run.get("run_status"), "minutes_stale": int(minutes),
+                           "driver": "loop" if info["owned"] else "scheduled", "approval_released": released,
+                           "approval_not_run_by": approver, "wait_released": wait_released})
+    return True
+
+
+def guardian_hk_unapplied_event(incident_id, state, kind, out):
+    """Why a parked session should be woken although its wait is not over: its inbox holds a `stop` event, or (for a session that waits for
+    an analyst) a `chat` event with text, that its state has not applied (`inbox_seen`). A command that wakes a session does so from inside
+    its own script, a moment before its event is committed, so the next pass can park again before the event lands: this is the last resort.
+    ``None`` when there is none, or when the inbox cannot be read (an error is recorded)."""
+    reply = guardian_hk_read_incident_context(incident_id, "Inbox")
+    if not reply["ok"]:
+        out["errors"].append({"incident_id": incident_id, "stage": "inbox_read", "error": reply["error"]})
+        return None
+    seen = set(state.get("inbox_seen") or []) if isinstance(state, dict) else set()
+    for event in guardian_inbox_events(reply["data"]):
+        if event["id"] in seen:
+            continue
+        if event["kind"] == "stop":
+            return "a stop is waiting that the session has not applied"
+        if event["kind"] == "chat" and kind == "analyst" and event["text"].strip():
+            return "an answer is waiting that the session has not applied"
+    return None
+
+
+def guardian_hk_watch_run(run, now_epoch, settings, ledger, out):
+    """Look at one running session and act when it needs it. Returns True when it acted (stalled it, woke it, or corrected its status)."""
+    incident_id = run.get("id")
+    run_status = run.get("run_status")
+    stalled_minutes = settings["stalled_run_minutes"]
+    field_epoch = guardian_hk_epoch(run.get("heartbeat"))
+    modified_epoch = guardian_hk_epoch(run.get("modified"))
+    if run_status not in GUARDIAN_HK_WAITING_STATUSES:
+        provisional = field_epoch if field_epoch is not None else modified_epoch
+        if provisional is None:
+            out["skipped"].append({"incident_id": incident_id, "reason": "its age is not known"})
+            return False
+        if (now_epoch - provisional) / 60.0 < stalled_minutes:
+            return False  # a session that works needs nothing, and nothing is read for it
+    info = guardian_hk_session_record(incident_id)
+    if not info["ok"]:
+        out["errors"].append({"incident_id": incident_id, "stage": "state_read", "error": info["error"]})
+        return False
+
+    header_epoch = None
+    waiting = None
+    if info["owned"] and info["record"].get("status") in GUARDIAN_HK_FINAL_STATUSES:
+        # a List that says ended may be left over from an earlier session while a session of the scheduled driver runs now: the context
+        # copy decides (the scheduled path below corrects the status only when the context says ended too)
+        info = dict(info, owned=False, record=None, state=None)
+    if info["owned"]:
+        record = info["record"]
+        header_epoch = guardian_hk_epoch(record.get("heartbeat"))
+        waiting = record.get("waiting") if isinstance(record.get("waiting"), dict) else None
+
+    if waiting is not None:
+        deadline, since = waiting.get("deadline_epoch"), waiting.get("since_epoch")
+        deadline = deadline if isinstance(deadline, int) and not isinstance(deadline, bool) else None
+        since = since if isinstance(since, int) and not isinstance(since, bool) else None
+        why = None
+        if deadline is not None and now_epoch >= deadline:
+            why = "its wait is over (the deadline has passed)"
+        elif waiting.get("kind") == "approval":
+            open_row = guardian_hk_approval_is_open(ledger, waiting.get("approval_id"))
+            if open_row is False:
+                why = "its approval is resolved"
+        if not why and info["owned"]:
+            why = guardian_hk_unapplied_event(incident_id, info["state"], waiting.get("kind"), out)
+        if why:
+            wake = guardian_hk_wake(incident_id)
+            if wake.get("completed"):
+                out["woken"].append({"incident_id": incident_id, "kind": waiting.get("kind"), "reason": why})
+                return True
+            out["skipped"].append({"incident_id": incident_id, "reason": "{}, but its wait task is not active".format(why)})
+        wait_minutes = (deadline - since) / 60.0 if deadline is not None and since is not None and deadline > since else None
+    else:
+        wait_minutes = None
+
+    if run_status in GUARDIAN_HK_WAITING_STATUSES or waiting is not None:
+        if wait_minutes is None:
+            wait_minutes = float(settings["approval_sla_minutes"] if run_status == "waiting_approval" else settings["awaiting_minutes"])
+        limit = wait_minutes + stalled_minutes + GUARDIAN_HK_WAIT_MARGIN_MINUTES
+    else:
+        limit = stalled_minutes
+    stamps = [stamp for stamp in (field_epoch, header_epoch) if stamp is not None]
+    heartbeat = max(stamps) if stamps else modified_epoch
+    if heartbeat is None:
+        out["skipped"].append({"incident_id": incident_id, "reason": "its age is not known"})
+        return False
+    minutes = (now_epoch - heartbeat) / 60.0
+    if minutes < limit:
+        return False
+    # Before a run is called stalled, the newest sign of life is the newest of three: the field (which stays old when a run's field
+    # writes were switched off), the List header, and the heartbeat inside the session state that every save writes into the context.
+    context = guardian_hk_read_incident_context(incident_id, "Loop")
+    if not context["ok"]:
+        out["errors"].append({"incident_id": incident_id, "stage": "context_read", "error": context["error"]})
+        return False
+    loop = context["data"] if isinstance(context["data"], dict) else {}
+    if loop.get("status") in GUARDIAN_HK_FINAL_STATUSES:
+        return guardian_hk_correct_run_status(incident_id, loop["status"], out, run_status)
+    context_epoch = guardian_hk_epoch(loop.get("heartbeat"))
+    if context_epoch is not None and context_epoch > heartbeat:
+        minutes = (now_epoch - context_epoch) / 60.0
+        if minutes < limit:
+            return False
+    return guardian_hk_stall_run(run, info, minutes, out, loop, ledger)
+
+
+def guardian_hk_run_watchdog(runs, now_ts, settings):
+    """The watchdog pass over `runs` (see :func:`guardian_hk_search_watchdog_runs`), oldest first. See the module docstring's "THE
+    WATCHDOG" section.
+
+    :return: ``{"ok", "stalled", "woken", "skipped", "errors", "corrected", "capped"}``: the lists say what the sweep did to which
+        incident; `capped` is True when the sweep stopped at GUARDIAN_HK_WATCHDOG_MAX_ACTIONS runs acted on.
     :rtype: ``dict``
     """
-    waiting = []
-    reaped = []
-    skipped = []
-    errors = []
-
-    for inc in active_incidents or []:
-        incident_id = (inc or {}).get("id")
-        if not incident_id:
+    out = {"ok": True, "stalled": [], "woken": [], "skipped": [], "errors": [], "corrected": [], "capped": False, "now_ts": now_ts}
+    now_epoch = guardian_hk_epoch(now_ts)
+    if now_epoch is None:
+        out["errors"].append({"incident_id": None, "stage": "clock", "error": "the server time cannot be read"})
+        out["ok"] = False
+        return out
+    ledger = {"rows": None}
+    acted = 0
+    for run in runs or []:
+        if not (run or {}).get("id"):
             continue
+        if acted >= GUARDIAN_HK_WATCHDOG_MAX_ACTIONS:
+            out["capped"] = True
+            break
+        try:
+            if guardian_hk_watch_run(run, now_epoch, settings, ledger, out):
+                acted += 1
+        except Exception as ex:
+            out["errors"].append({"incident_id": run.get("id"), "stage": "watch", "error": "unexpected: {}".format(ex)})
+    out["ok"] = not out["errors"]
+    out.pop("now_ts")
+    return out
 
-        # An un-investigated incident (status 0/Pending -> empty
-        # investigation_id) never started a loop, so it can't be a stall
-        # candidate -- and the remote probe against it fails outright with
-        # "Could not find investigation". Skip it silently (NOT an error --
-        # there is genuinely nothing there to watch). See
-        # guardian_hk_search_active_agent_run_incidents's docstring.
-        investigation_id = inc.get("investigation_id")
-        if not (isinstance(investigation_id, str) and investigation_id.strip()):
+
+def guardian_hk_session_record(incident_id):
+    """The loop driver's state List of this incident, as ``{"ok", "error", "owned", "record", "state"}``. `owned` is True for a session
+    whose List has a token and is not the stub that a published session leaves (a stub says only how an earlier session ended, and a
+    newer session of the scheduled driver may be running on the incident)."""
+    record, state, read_ok = guardian_loopstate_read_record(incident_id)
+    if not read_ok:
+        return {"ok": False, "error": "{} could not be read".format(guardian_loopstate_name(incident_id)), "owned": False, "record": None, "state": None}
+    record = record if isinstance(record, dict) else {}
+    owned = bool(record.get("token")) and not record.get("stub") and record.get("driver") == "loop"
+    return {"ok": True, "error": None, "owned": owned, "record": record if owned else None, "state": state if owned else None}
+
+
+def guardian_hk_wake(incident_id):
+    """Complete the wait task of a session that is parked on a wait that is over (one attempt). See `guardian_wait_complete`."""
+    return guardian_wait_complete(incident_id, attempts=1)
+
+
+def guardian_hk_wake_closed(incident_id):
+    """Complete the wait task of a session that this sweep has just closed while it was parked (one attempt). The header no longer says
+    that the session waits, so the usual checks of `guardian_wait_complete` are skipped (`closed`)."""
+    return guardian_wait_complete(incident_id, attempts=1, closed=True)
+
+
+def guardian_hk_close_loop_state(incident_id, record, state, reason, inbox_ids=()):
+    """Write the final state of a stalled loop session to its List, behind the token of the header that was read: status `stopped`, the
+    reason, no pending approval and no question, and every event that was in the incident's inbox (`inbox_ids`) marked as applied, so that
+    a message sent while the session was dead does not re-open it later. Returns True when written, ``"superseded"`` when another run
+    owns the List now, False when the write failed."""
+    final = json.loads(json.dumps(state, default=str)) if isinstance(state, dict) else {
+        "tick": 0, "run_id": str(incident_id), "session_id": "no-session-{}".format(incident_id)}
+    final.update({"status": "stopped", "stall_reason": reason, "pending": None, "awaiting_analyst": None})
+    seen = [item for item in (final.get("inbox_seen") or []) if isinstance(item, str)]
+    seen += [event_id for event_id in inbox_ids if event_id not in seen]
+    final["inbox_seen"] = seen[-GUARDIAN_HK_INBOX_SEEN_MAX:]
+    kept = {key: value for key, value in record.items() if key in GUARDIAN_LOOPSTATE_HEADER_KEYS and key != "inflight"}
+    kept["status"] = "stopped"
+    return guardian_loopstate_write_fenced(incident_id, guardian_loopstate_pack(final, kept), record.get("token"))
+
+
+# --- Operation 6: delete the state Lists of closed incidents (Cortex XSOAR 6 only) --------------------------
+
+GUARDIAN_HK_STATE_LIST_PREFIX = GUARDIAN_LOOPSTATE_PREFIX
+GUARDIAN_HK_CLEANUP_CHUNK = 100
+GUARDIAN_HK_CLEANUP_MAX_DELETIONS = 200
+#: `status` of a closed incident.
+GUARDIAN_HK_STATUS_CLOSED = 2
+
+
+def guardian_hk_rest_get(uri):
+    """GET `uri` through the Core REST API: `demisto-api-get`, and `core-api-get` when the first is not there. ``{"ok", "error", "data"}``;
+    `data` is the parsed `response` (a list or a dict)."""
+    last = ""
+    for command in ("demisto-api-get", "core-api-get"):
+        result = guardian_execute(command, {"uri": uri})
+        if result["ok"]:
+            contents = _guardian_hk_last_contents(result["data"])
+            response = contents.get("response") if isinstance(contents, dict) else None
+            if isinstance(response, str):
+                try:
+                    response = json.loads(response)
+                except ValueError:
+                    response = None
+            if isinstance(response, (list, dict)):
+                return {"ok": True, "error": "", "data": response}
+            return {"ok": False, "error": "{} returned an unexpected response shape for {}".format(command, uri), "data": None}
+        last = result["error"] or ""
+        low = last.lower()
+        if not ("not found in module" in low or "unsupported command" in low):
+            break
+    return {"ok": False, "error": last, "data": None}
+
+
+def guardian_hk_cleanup_state_lists():
+    """List the `guardian_loopstate_<incident id>` Lists once (`/lists/names`), find which of those incidents are closed with one search
+    per GUARDIAN_HK_CLEANUP_CHUNK ids, and delete the Lists of the closed ones (`/lists/delete`), at most GUARDIAN_HK_CLEANUP_MAX_DELETIONS
+    per sweep, one call at a time. An incident that the search does not return (deleted, or the search failed) keeps its List, and so does
+    one that is not closed.
+
+    :return: ``{"ok", "supported", "state_lists", "deleted", "kept", "errors", "capped"}``.
+    :rtype: ``dict``
+    """
+    out = {"ok": True, "supported": True, "state_lists": 0, "deleted": 0, "kept": 0, "errors": [], "capped": False}
+    names_reply = guardian_hk_rest_get("/lists/names")
+    if not names_reply["ok"]:
+        out.update(ok=False)
+        out["errors"].append({"stage": "list_names", "error": names_reply["error"]})
+        return out
+    names = names_reply["data"].get("response") if isinstance(names_reply["data"], dict) else names_reply["data"]
+    if not isinstance(names, list):
+        out.update(ok=False)
+        out["errors"].append({"stage": "list_names", "error": "the tenant answered in a shape this sweep does not know"})
+        return out
+    ids = sorted({name[len(GUARDIAN_HK_STATE_LIST_PREFIX):] for name in names
+                  if isinstance(name, str) and name.startswith(GUARDIAN_HK_STATE_LIST_PREFIX) and len(name) > len(GUARDIAN_HK_STATE_LIST_PREFIX)})
+    out["state_lists"] = len(ids)
+    for start in range(0, len(ids), GUARDIAN_HK_CLEANUP_CHUNK):
+        chunk = ids[start:start + GUARDIAN_HK_CLEANUP_CHUNK]
+        if out["deleted"] >= GUARDIAN_HK_CLEANUP_MAX_DELETIONS:
+            out["capped"] = True
+            break
+        found = guardian_hk_rest_post_raw("/incidents/search", {"filter": {"id": chunk, "page": 0, "size": len(chunk)}})
+        records = found["data"].get("data") if found["ok"] and isinstance(found["data"], dict) else None
+        if not isinstance(records, list):
+            out["errors"].append({"stage": "incident_search", "error": found["error"] if not found["ok"] else "an unexpected answer"})
+            out["kept"] += len(chunk)
             continue
-
-        minutes = guardian_hk_minutes_since(inc.get("modified"), now_ts)
-        if minutes is None or minutes < stalled_run_minutes:
-            continue  # not stale enough yet (or unknown age -- conservative skip).
-
-        ctx_result = guardian_hk_read_incident_context(incident_id, "Loop")
-        if not ctx_result["ok"]:
-            errors.append({"incident_id": incident_id, "stage": "context_read", "error": ctx_result["error"]})
-            continue
-
-        loop_ctx = ctx_result["data"]
-        is_candidate, sub_state = guardian_hk_classify_stall(loop_ctx)
-        if not is_candidate:
-            continue
-
-        action = policy.get(sub_state)
-        if action not in GUARDIAN_HK_WATCHDOG_ACTIONS:
-            skipped.append(
-                {"incident_id": incident_id, "sub_state": sub_state, "reason": "unrecognized watchdog_policy action {!r} -- skipped, conservative".format(action)}
-            )
-            continue
-
-        minutes_stale = round(minutes, 1)
-        if action == "rearm":
-            # leave alone: a waiting session polls for itself, and a tick posted from here would take it over
-            if sub_state in ("pending", "awaiting_analyst"):
-                waiting.append({"incident_id": incident_id, "sub_state": sub_state, "minutes_stale": minutes_stale})
+        closed = {str(rec.get("id")) for rec in records if isinstance(rec, dict) and rec.get("status") == GUARDIAN_HK_STATUS_CLOSED}
+        for incident_id in chunk:
+            if incident_id not in closed:
+                out["kept"] += 1
+                continue
+            if out["deleted"] >= GUARDIAN_HK_CLEANUP_MAX_DELETIONS:
+                out["capped"] = True
+                out["kept"] += 1
+                continue
+            deleted = guardian_hk_rest_post_raw("/lists/delete", {"id": guardian_loopstate_name(incident_id)})
+            if deleted["ok"]:
+                out["deleted"] += 1
             else:
-                skipped.append({"incident_id": incident_id, "sub_state": sub_state,
-                                "reason": "watchdog_policy 'rearm' means leave alone"})
-            continue
-
-        # action == "reap"
-        result = guardian_hk_reap_incident(incident_id, sub_state)
-        if not result["ok"]:
-            errors.append({"incident_id": incident_id, "stage": "reap", "error": result.get("error")})
-            continue
-
-        approval_released = False
-        pending_info = loop_ctx.get("pending") if isinstance(loop_ctx, dict) else None
-        approval_id = pending_info.get("approval_id") if isinstance(pending_info, dict) else None
-        if approval_id:
-            release_result = guardian_hk_release_approval(approval_id, now_ts)
-            approval_released = bool(release_result.get("released"))
-
-        reaped.append(
-            {
-                "incident_id": incident_id,
-                "sub_state": sub_state,
-                "minutes_stale": minutes_stale,
-                "approval_released": approval_released,
-            }
-        )
-
-    return {"ok": not errors, "waiting": waiting, "reaped": reaped, "skipped": skipped, "errors": errors}
+                out["errors"].append({"stage": "list_delete", "incident_id": incident_id, "error": deleted["error"]})
+                out["kept"] += 1
+    out["ok"] = not out["errors"]
+    return out
 
 
 # --- top-level orchestration -----------------------------------------------------
@@ -4206,9 +4619,18 @@ def guardian_housekeeping_run():
         ops["reap_memory"] = {"ok": False, "error": "unexpected: {}".format(ex)}
 
     try:
-        ops["watchdog"] = guardian_hk_run_watchdog(active_incidents, ts, settings["stalled_run_minutes"], settings["watchdog_policy"])
+        found = guardian_hk_search_watchdog_runs()
+        ops["watchdog"] = guardian_hk_run_watchdog(found["runs"], ts, settings)
+        if found["error"]:
+            ops["watchdog"]["ok"] = False
+            ops["watchdog"]["errors"].append({"incident_id": None, "stage": "search", "error": found["error"]})
     except Exception as ex:
         ops["watchdog"] = {"ok": False, "error": "unexpected: {}".format(ex)}
+
+    try:
+        ops["cleanup_state_lists"] = guardian_hk_cleanup_state_lists()
+    except Exception as ex:
+        ops["cleanup_state_lists"] = {"ok": False, "error": "unexpected: {}".format(ex)}
 
     # Best-effort summary audit row + War Room note for THIS sweep run,
     # written locally (Housekeeping's own incident/war-room) -- never blocks
@@ -4226,8 +4648,9 @@ def guardian_housekeeping_run():
                     "rotated": (ops.get("rotate_audit") or {}).get("rotated_count"),
                     "approvals_expired": (ops.get("reap_approvals") or {}).get("expired_count"),
                     "memory_reaped": (ops.get("reap_memory") or {}).get("reaped_count"),
-                    "watchdog_waiting": len((ops.get("watchdog") or {}).get("waiting") or []),
-                    "watchdog_reaped": len((ops.get("watchdog") or {}).get("reaped") or []),
+                    "watchdog_stalled": len((ops.get("watchdog") or {}).get("stalled") or []),
+                    "watchdog_woken": len((ops.get("watchdog") or {}).get("woken") or []),
+                    "state_lists_deleted": (ops.get("cleanup_state_lists") or {}).get("deleted"),
                 },
             },
         )
@@ -4239,6 +4662,16 @@ def guardian_housekeeping_run():
 
 def main():
     args = demisto.args()
+    close_reason = args.get(GUARDIAN_HK_CLOSE_ARG)
+    if close_reason:
+        # CLOSE MODE -- a remote self-invocation of the watchdog (see guardian_hk_close_context); never runs the sweep.
+        try:
+            closed = guardian_hk_close_context(str(close_reason))
+        except Exception as ex:
+            return_error("GuardianHousekeeping close ({}) failed unexpectedly: {}".format(GUARDIAN_HK_CLOSE_ARG, ex))
+            return
+        return_results(CommandResults(readable_output=json.dumps(closed), ignore_auto_extract=True))
+        return
     probe_key = args.get(GUARDIAN_HK_PROBE_ARG)
     if probe_key:
         # PROBE MODE -- a remote self-invocation (see
@@ -4298,17 +4731,29 @@ def main():
 
     watchdog = ops.get("watchdog") or {}
     lines.append(
-        "- watchdog: waiting={} reaped={} skipped={} errors={}".format(
-            len(watchdog.get("waiting") or []),
-            len(watchdog.get("reaped") or []),
+        "- watchdog: stalled={} woken={} skipped={} errors={}{}".format(
+            len(watchdog.get("stalled") or []),
+            len(watchdog.get("woken") or []),
             len(watchdog.get("skipped") or []),
             len(watchdog.get("errors") or []),
+            " (stopped at {} runs acted on)".format(GUARDIAN_HK_WATCHDOG_MAX_ACTIONS) if watchdog.get("capped") else "",
         )
     )
-    for item in watchdog.get("waiting") or []:
-        lines.append("  WAITING, left alone {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
-    for item in watchdog.get("reaped") or []:
-        lines.append("  REAPED {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
+    for item in watchdog.get("woken") or []:
+        lines.append("  WOKEN {} ({}: {})".format(item["incident_id"], item["kind"], item["reason"]))
+    for item in watchdog.get("stalled") or []:
+        lines.append("  STALLED {} ({} session, {}, no heartbeat for {}m)".format(item["incident_id"], item["driver"], item["run_status"], item["minutes_stale"]))
+    for item in watchdog.get("corrected") or []:
+        lines.append("  ENDED {} (run status {} corrected to {})".format(item["incident_id"], item["from"], item["to"]))
+
+    cleanup = ops.get("cleanup_state_lists") or {}
+    if cleanup.get("supported", True) and cleanup:
+        lines.append(
+            "- cleanup_state_lists: lists={} deleted={} kept={} errors={}{}".format(
+                cleanup.get("state_lists"), cleanup.get("deleted"), cleanup.get("kept"), len(cleanup.get("errors") or []),
+                " (stopped at {} deletions)".format(GUARDIAN_HK_CLEANUP_MAX_DELETIONS) if cleanup.get("capped") else "",
+            )
+        )
 
     return_results(
         CommandResults(

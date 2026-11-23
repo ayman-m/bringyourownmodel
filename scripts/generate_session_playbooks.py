@@ -11,6 +11,9 @@ sub-playbook, "Guardian Session", and never the tick itself. This script writes:
     Guardian Session                         takes the arguments of the tick: begins the session, then runs the loop driver (the pass
                                               playbook repeated, then publish) or the scheduled driver (one tick task)
     Guardian Investigate This Incident       the per-incident investigation, started by hand; calls Guardian Session
+    Guardian Resume Session                  continues the stored session of the incident, started by hand (a person cannot pass an input
+                                              to !setPlaybook, so "run Guardian Session with resume=true" is not something they can do);
+                                              calls Guardian Session with resume=true and clears nothing
     <starter>                                the ten playbooks that start a session (GuardianTriageAndInvestigateIncident, the seven
                                               GuardianTriage<Type> playbooks, GuardianAgentLoop, GuardianEvalInvestigate): the task that
                                               ran GuardianReasoningTick is converted, once and in place, into a call of Guardian Session
@@ -50,6 +53,9 @@ TURN = "GuardianReasoningTurn"
 TURN_PLAYBOOK = "Guardian Session Turn"
 SESSION_PLAYBOOK = "Guardian Session"
 INVESTIGATE_PLAYBOOK = "Guardian Investigate This Incident"
+RESUME_PLAYBOOK = "Guardian Resume Session"
+#: The prompt of a resumed session. A session that exists ignores a prompt, and the argument must not be empty.
+RESUME_PROMPT = "(continue the stored session)"
 MAIN = "GuardianTriageAndInvestigateIncident"
 TYPES = ["GuardianTriageDataExposure", "GuardianTriageEndpointThreat", "GuardianTriageIdentityThreat", "GuardianTriageNetworkThreat",
          "GuardianTriageOther", "GuardianTriagePhishing", "GuardianTriageVulnerability"]
@@ -80,6 +86,7 @@ NEW_FILES = {
     TURN_PLAYBOOK: "playbook-GuardianSessionTurn.yml",
     SESSION_PLAYBOOK: "playbook-GuardianSession.yml",
     INVESTIGATE_PLAYBOOK: "playbook-GuardianInvestigateThisIncident.yml",
+    RESUME_PLAYBOOK: "playbook-GuardianResumeSession.yml",
 }
 #: The deprecated copies of the three playbooks above keep the file names they have always had.
 DEPRECATED_FILES = {
@@ -100,8 +107,10 @@ INPUT_DESCRIPTIONS = {
     "use_prebuilt": "true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built. "
                     "false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.",
     "driver": "loop or scheduled: how the session runs. Empty uses session_driver in guardian_settings (loop when that is not set).",
-    "resume": "true keeps the stored session and continues it; use it to recover a stopped or failed session. Empty or false starts a "
-              "new session.",
+    "resume": "true keeps the stored session (what GuardianAgentLoop passes): a running session continues, nothing stored begins a new "
+              "one, and an ended session is re-opened only when a chat message is waiting that it has not applied. only is the "
+              "operator's deliberate continue (what Guardian Resume Session passes): a stopped or failed session is re-opened, a finished "
+              "one only for an unapplied chat message, and with nothing stored nothing starts. Empty or false starts a new session.",
     "loop_max": "The most passes the loop that calls this playbook may make (its max). The turn script ends the session before the "
                 "loop would reach it.",
 }
@@ -457,6 +466,46 @@ def build_investigate_playbook(defaults: dict, source: dict, name: str = INVESTI
     return _finish(spec)
 
 
+def build_resume_playbook(source: dict, name: str = RESUME_PLAYBOOK, description: str | None = None) -> dict:
+    """``source`` is GuardianAgentLoop, as for the investigation playbook: its kill switch check, the condition after it and the Halted
+    task are copied. There is no task that clears the session state: the stored session is what is continued."""
+    check, condition, halted = (copy.deepcopy(source["tasks"][key]) for key in ("1", "2", "90"))
+    check["nexttasks"] = {"#none#": ["2"]}
+    condition["nexttasks"] = {"proceed": ["4"], "#default#": ["90"]}
+    tasks = {
+        "0": _start("1"),
+        "1": check,
+        "2": condition,
+        "90": halted,
+        "4": {"id": "4", "taskid": "", "type": "playbook",
+              "task": {"id": "", "version": -1, "name": "Continue the stored session",
+                       "description": "Runs '%s' with resume=only: the session that is stored for this incident continues with its "
+                                      "transcript (a session that was stopped or ended in error is re-opened; a session that ended done "
+                                      "is re-opened only when it has a chat message it has not applied yet). With no stored session, or a "
+                                      "finished one and no message, nothing starts: the session does not begin and the next task says "
+                                      "so. The prompt is ignored when a session exists; it is a placeholder because the argument must "
+                                      "not be empty." % SESSION_PLAYBOOK,
+                       "playbookName": SESSION_PLAYBOOK, "type": "playbook", "iscommand": False, "brand": ""},
+              "nexttasks": {"#none#": ["5"]},
+              "scriptarguments": {"prompt": {"simple": RESUME_PROMPT}, "scope_to_incident": {"simple": "true"}, "resume": {"simple": "only"}},
+              "separatecontext": False, "continueonerror": True, "continueonerrortype": "continue", "view": ""},
+        "5": _status_check("5", "6", "91"),
+        "91": _title("91", "Ended - the session did not finish",
+                     "The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the session."),
+        "6": _done("6"),
+    }
+    spec = {
+        "id": name, "version": -1, "name": name, "description": description or RESUME_DESCRIPTION, "starttaskid": "0",
+        "tasks": tasks, "view": "", "inputs": [],
+        "outputs": [
+            {"contextPath": "Guardian.Loop", "description": "The state of the session: status (running, done, stopped, error), the "
+             "conversation, the cost and the verdict.", "type": "unknown"},
+            {"contextPath": "Guardian.Step", "description": "The last pass's result: run_id, status, turns_run, continue, reason and "
+             "elapsed_seconds.", "type": "unknown"}],
+        "fromversion": "6.10.0", "marketplaces": ["xsoar"]}
+    return _finish(spec)
+
+
 TURN_DESCRIPTION = (
     "One pass of a Guardian model session under the loop driver: a task runs GuardianReasoningTurn (the reasoning script made for "
     "sub-playbooks), which makes one model turn, runs the tools the model asks for through the security gate, saves the session state "
@@ -478,6 +527,16 @@ INVESTIGATE_DESCRIPTION = (
     "investigation playbook (GuardianEvalInvestigate); scope_to_incident is true, so the session reads only this incident. Start it "
     "with !setPlaybook name=\"%s\". Do not start it while another Guardian session runs on the incident."
     % (SESSION_PLAYBOOK, INVESTIGATE_PLAYBOOK))
+
+
+RESUME_DESCRIPTION = (
+    "Continues the Guardian session that is stored for THIS incident, with its transcript: checks the kill switch, then runs '%s' with "
+    "resume=only and ends at a task that says whether the session finished. It clears nothing, so the stored session is what runs. A "
+    "session that was stopped or ended in error is re-opened; a session that ended done is re-opened only when it has a chat message "
+    "(!guardian-chat) that it has not applied yet, and without one, or with no stored session, nothing starts. It never starts a new "
+    "session. Start it with !setPlaybook name=\"%s\"; it replaces the playbook that is attached "
+    "to the incident now. Do not start it while another Guardian session runs on the incident."
+    % (SESSION_PLAYBOOK, RESUME_PLAYBOOK))
 
 
 def input_defaults(spec: dict) -> dict:
@@ -586,7 +645,8 @@ def expected_files(root: pathlib.Path = REPO_ROOT) -> dict:
     investigate_defaults = input_defaults(converted["GuardianEvalInvestigate"])
     turn, session = build_turn_playbook(), build_session_playbook()
     investigate = build_investigate_playbook(investigate_defaults, converted["GuardianAgentLoop"])
-    for new_name, spec in ((TURN_PLAYBOOK, turn), (SESSION_PLAYBOOK, session), (INVESTIGATE_PLAYBOOK, investigate)):
+    resume = build_resume_playbook(converted["GuardianAgentLoop"])
+    for new_name, spec in ((TURN_PLAYBOOK, turn), (SESSION_PLAYBOOK, session), (INVESTIGATE_PLAYBOOK, investigate), (RESUME_PLAYBOOK, resume)):
         files[directory / NEW_FILES[new_name]] = dump(spec)
     files[directory / DEPRECATED_FILES[TURN_PLAYBOOK]] = dump(build_turn_playbook(
         deprecated_name(TURN_PLAYBOOK), deprecated_description(TURN_PLAYBOOK, TURN_DESCRIPTION)))

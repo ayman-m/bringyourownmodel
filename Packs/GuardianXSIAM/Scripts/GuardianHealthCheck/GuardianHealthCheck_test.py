@@ -1479,3 +1479,46 @@ def test_a_model_error_is_recognised_behind_the_brand_and_instance_prefix(prefix
     assert unsupported["status"] == "WARN" and unsupported["problem"] == "model_selection_unsupported"
     other = hc.guardian_hc_model_error("Model", "Routed model ghost", prefix + "connection refused", True)
     assert other["status"] == "FAIL" and other["problem"] != "model_not_available"
+
+
+# --- the session fields, the stop command and the settings of a session -------------------------------------------------------------
+
+
+def _settings_with(tenant, **changes):
+    data = json.loads(tenant.lists["guardian_settings"])
+    data.update(changes)
+    tenant.lists["guardian_settings"] = json.dumps(data)
+
+
+def test_the_manifest_has_the_stop_command_and_the_two_run_status_fields(tenant):
+    assert "guardian-stop" in hc.GUARDIAN_HC_SCRIPTS and {"guardianrunstatus", "guardianheartbeat"} <= set(hc.GUARDIAN_HC_FIELDS)
+    tenant.scripts.remove("guardian-stop")
+    tenant.fields.remove("guardianrunstatus")
+    rows = by_name(run({})[0])
+    assert rows["Automations"]["status"] == "FAIL" and "guardian-stop" in rows["Automations"]["detail"]
+    assert rows["Issue fields"]["status"] == "FAIL" and "guardianrunstatus" in rows["Issue fields"]["detail"]
+
+
+def test_the_settings_must_carry_the_wait_time_of_a_question(tenant):
+    data = json.loads(tenant.lists["guardian_settings"])
+    del data["awaiting_minutes"]
+    tenant.lists["guardian_settings"] = json.dumps(data)
+    row = by_name(run({})[0])["Settings, policy and approvals"]
+    assert row["status"] == "FAIL" and "awaiting_minutes" in row["detail"]
+
+
+def test_issue_fields_that_are_switched_off_are_a_warn_that_names_the_consequence(tenant):
+    assert "Run status fields" not in by_name(run({})[0])
+    _settings_with(tenant, incident_fields_enabled=False)
+    row = by_name(run({})[0])["Run status fields"]
+    assert row["status"] == "WARN" and row["problem"] == "incident_fields_off"
+    assert "watchdog" in row["detail"] and "run status field is empty" in row["detail"] and "cannot tell" not in row["detail"]
+    cause = hc.GUARDIAN_HC_PROBLEMS["incident_fields_off"][0]
+    assert "!guardian-stop still works" in cause and "cannot tell a dead session from a live one" not in cause
+    results = run({})[0]
+    make_problem_keys_known(results)
+
+
+def test_this_edition_has_no_deprecated_playbooks_to_warn_about(tenant):
+    assert hc.GUARDIAN_HC_DEPRECATED_PLAYBOOKS == ()
+    assert "Session driver" not in by_name(run({})[0])

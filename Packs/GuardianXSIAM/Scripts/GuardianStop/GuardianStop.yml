@@ -1,0 +1,50 @@
+args:
+- name: reason
+  description: >-
+    Optional reason. It is recorded with the stop: the session's `stall_reason` reads "stopped by an analyst: <reason>".
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: incident_id
+  description: >-
+    Optional incident id. Defaults to, and must match, the incident the command runs in. Another incident's id
+    returns an error.
+  required: false
+  isArray: false
+  default: false
+  secret: false
+comment: >-
+  `!guardian-stop [reason=...]` stops the Guardian session on this incident. It adds a `stop` event to the inbox
+  (`Guardian.Inbox`), which the session applies at its next run: it ends with status `stopped`, and an approval that is
+  still pending is expired. When the session's heartbeat is missing or older than `stalled_run_minutes`
+  no run can be running, and the command writes the final state itself and sets `guardianrunstatus` to `stopped`.
+  A pending approval is expired and an approved one that never ran is marked as not run. The stop is recorded as an audit row and names the user who ran the command when the platform gives the name. A session that has already ended is left as it is. This is an operator-only command: the agent cannot call it.
+commonfields:
+  id: guardian-stop
+  version: -1
+enabled: true
+name: guardian-stop
+outputs:
+- contextPath: Guardian.Inbox.id
+  description: The id of the inbox event that carries the stop.
+  type: String
+- contextPath: Guardian.Inbox.time
+  description: When the event was made (ISO-8601 UTC).
+  type: String
+- contextPath: Guardian.Inbox.kind
+  description: Always stop.
+  type: String
+- contextPath: Guardian.Inbox.text
+  description: The reason given with the stop, if any.
+  type: String
+script: '-'
+system: false
+tags: []
+timeout: '0'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.11.10.116949
+fromversion: 6.10.0
+marketplaces:
+- marketplacev2

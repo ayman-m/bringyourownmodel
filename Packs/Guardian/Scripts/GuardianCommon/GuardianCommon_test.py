@@ -2739,3 +2739,178 @@ def test_a_fenced_write_makes_no_write_when_the_header_cannot_be_read_or_the_wri
     assert gc.guardian_loopstate_write_fenced("77", "new", None) is False and "setList" not in server.calls
     failing = FakeListServer(monkeypatch, gc.guardian_loopstate_pack(None, {"token": "t"}), write_error="disk full")
     assert gc.guardian_loopstate_write_fenced("77", "new", "t") is False
+
+
+# --- waking a session that is parked on a wait (XSOAR pack only) -----------------------------------------------------------------
+
+
+class FakeWakeServer(FakeListServer):
+    """The List server of a session plus `taskComplete`, which answers from a script of replies (the last one repeats)."""
+
+    def __init__(self, monkeypatch, text, replies, current="77"):
+        super().__init__(monkeypatch, text)
+        self.replies = list(replies)
+        self.task_calls = []
+        monkeypatch.setattr(gc.demisto, "incident", lambda: {"id": current})
+
+    def execute(self, command, args):
+        if command != "taskComplete":
+            return super().execute(command, args)
+        self.calls.append(command)
+        self.task_calls.append(dict(args))
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+COMPLETED = [{"Type": 1, "ContentsFormat": "", "Contents": '{"id":["5"]}'}]
+NOTHING_WAITING = [{"Type": 1, "ContentsFormat": "", "Contents": '{"id":null}'}]
+NO_SUCH_TAG = [{"Type": 4, "ContentsFormat": "text", "Contents": "task [guardian-wait] does not exists (2300)"}]
+NO_PLAYBOOK = [{"Type": 4, "ContentsFormat": "text", "Contents": "Item not found (8)"}]
+
+
+def parked(kind="approval", driver="loop", status="running", **waiting):
+    state = {"status": status, "session_id": "s1", "tick": 4}
+    if kind == "approval":
+        state["pending"] = dict({"approval_id": "a-1", "since_epoch": 100, "deadline_epoch": 3700}, **waiting)
+    elif kind == "analyst":
+        state["awaiting_analyst"] = dict({"since_epoch": 100, "deadline_epoch": 1900}, **waiting)
+    return gc.guardian_loopstate_pack(state, {"token": "t", "driver": driver, "begun_at": "2026-11-23T09:00:00Z", "passes": 3})
+
+
+def test_a_wake_completes_the_wait_task_of_the_current_incident_by_its_tag(monkeypatch, pauses):
+    server = FakeWakeServer(monkeypatch, parked(), [COMPLETED])
+    assert gc.guardian_wait_complete("77", "approval", "a-1") == {"tried": True, "completed": True, "attempts": 1}
+    assert server.task_calls == [{"id": "guardian-wait"}] and pauses == []
+
+
+def test_a_wake_of_another_incident_names_it(monkeypatch):
+    server = FakeWakeServer(monkeypatch, parked("analyst"), [COMPLETED], current="9")
+    assert gc.guardian_wait_complete("77", "analyst")["completed"] is True
+    assert server.task_calls == [{"id": "guardian-wait", "incidentId": "77"}]
+
+
+def test_a_wake_that_finds_nothing_waiting_tries_four_times_three_seconds_apart(monkeypatch, pauses):
+    server = FakeWakeServer(monkeypatch, parked(), [NOTHING_WAITING])
+    assert gc.guardian_wait_complete("77") == {"tried": True, "completed": False, "attempts": 4}
+    assert len(server.task_calls) == 4 and pauses == [3, 3, 3]
+
+
+def test_a_wake_stops_at_the_first_completion_when_the_task_becomes_active_late(monkeypatch, pauses):
+    server = FakeWakeServer(monkeypatch, parked(), [NOTHING_WAITING, NOTHING_WAITING, COMPLETED])
+    assert gc.guardian_wait_complete("77", "approval", "a-1") == {"tried": True, "completed": True, "attempts": 3}
+    assert len(server.task_calls) == 3 and pauses == [3, 3]
+
+
+def test_a_reply_that_is_an_object_or_an_error_is_read_as_completed_or_not_completed(monkeypatch):
+    FakeWakeServer(monkeypatch, parked(), [[{"Type": 1, "Contents": {"id": ["5"]}}]])
+    assert gc.guardian_wait_complete("77")["completed"] is True
+    for reply in (NO_SUCH_TAG, NO_PLAYBOOK, [], [{"Type": 1, "Contents": "Completed tasks null"}], [{"Type": 1, "Contents": {"id": []}}]):
+        FakeWakeServer(monkeypatch, parked(), [reply])
+        assert gc.guardian_wait_complete("77", attempts=2) == {"tried": True, "completed": False, "attempts": 2}
+
+
+def test_a_wake_survives_a_command_that_raises_and_one_attempt_is_one_command(monkeypatch):
+    server = FakeWakeServer(monkeypatch, parked(), [RuntimeError("busy"), COMPLETED])
+    assert gc.guardian_wait_complete("77") == {"tried": True, "completed": True, "attempts": 2}
+    assert server.calls.count("taskComplete") == 2 and server.calls.count("getList") == 1
+    server = FakeWakeServer(monkeypatch, parked(), [NOTHING_WAITING])
+    assert gc.guardian_wait_complete("77", attempts=1) == {"tried": True, "completed": False, "attempts": 1}
+
+
+@pytest.mark.parametrize("text,kind,approval_id", [
+    (None, None, None),                                                    # no List
+    (parked(driver="scheduled"), None, None),                              # not the loop driver
+    (parked(status="done"), None, None),                                   # ended
+    (parked(status="stopped"), None, None),
+    (parked(kind=None), None, None),                                       # running, not waiting
+    (parked("approval"), "analyst", None),                                 # waits for something else
+    (parked("analyst"), "approval", None),
+    (parked("approval"), "approval", "a-2"),                               # another approval
+    ("not json", None, None),
+])
+def test_a_wake_is_not_tried_unless_a_running_loop_session_waits_for_that(monkeypatch, text, kind, approval_id):
+    server = FakeWakeServer(monkeypatch, text, [COMPLETED])
+    answer = gc.guardian_wait_complete("77", kind, approval_id)
+    assert answer["tried"] is False and answer["reason"] and server.task_calls == []
+
+
+def test_a_wake_never_raises_when_the_header_cannot_be_read(monkeypatch):
+    server = FakeWakeServer(monkeypatch, "kept", [COMPLETED])
+    server.read_error = "the server is busy"
+    answer = gc.guardian_wait_complete("77")
+    assert answer["tried"] is False and server.task_calls == []
+    monkeypatch.setattr(gc, "guardian_loopstate_read_record", lambda i: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert gc.guardian_wait_complete("77")["tried"] is False
+
+
+# --- the session on an incident, as the commands see it (XSOAR pack) -----------------------------------------------------------------
+
+
+def _with_context_loop(monkeypatch, loop):
+    monkeypatch.setattr(gc, "guardian_ctx_read", lambda key, default=None: loop if key == "Loop" else default)
+
+
+def test_the_view_of_a_loop_session_is_its_list_whatever_the_context_copy_says(monkeypatch):
+    FakeListServer(monkeypatch, gc.guardian_loopstate_pack(
+        {"status": "done", "session_id": "s1", "tick": 5, "heartbeat": "2026-11-23T10:00:00Z"}, {"token": "t", "driver": "loop", "heartbeat": "2026-11-23T10:05:00Z"}))
+    _with_context_loop(monkeypatch, {"status": "running", "tick": 2})
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["owned"], view["status"], view["heartbeat"]) == (True, True, "done", "2026-11-23T10:00:00Z")  # the state's wins
+    assert view["state"]["tick"] == 5 and view["record"]["token"] == "t"
+
+
+def test_an_ended_list_of_an_earlier_loop_session_does_not_hide_a_scheduled_session(monkeypatch):
+    # `!guardian-stop`, `!guardian-chat` and `!guardian-compact` read the session through this view
+    FakeListServer(monkeypatch, gc.guardian_loopstate_pack({"status": "stopped", "session_id": "s0", "tick": 9}, {"token": "t", "driver": "loop"}))
+    _with_context_loop(monkeypatch, {"status": "running", "tick": 1, "driver": "scheduled", "heartbeat": "2026-11-23T11:00:00Z"})
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["owned"], view["status"], view["heartbeat"]) == (True, False, "running", "2026-11-23T11:00:00Z")
+    _with_context_loop(monkeypatch, {"status": "running", "tick": 1, "driver": "loop"})  # a loop session's own mirror: the List stays the truth
+    assert gc.guardian_session_view("77")["owned"] is True
+
+
+def test_the_view_of_a_session_that_has_begun_and_has_no_state_is_running(monkeypatch):
+    FakeListServer(monkeypatch, gc.guardian_loopstate_pack(None, {"token": "t", "driver": "loop", "status": "running", "passes": 0}))
+    _with_context_loop(monkeypatch, None)
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["owned"], view["status"], view["state"]) == (True, True, "running", None)
+
+
+def test_the_view_prefers_the_context_copy_to_the_stub_a_published_session_leaves(monkeypatch):
+    stub = gc.guardian_loopstate_stub({"status": "done", "session_id": "s1", "tick": 9}, {"token": "t", "driver": "loop"})
+    FakeListServer(monkeypatch, stub)
+    _with_context_loop(monkeypatch, {"status": "running", "tick": 1, "driver": "scheduled", "heartbeat": "2026-11-23T11:00:00Z"})
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["owned"], view["status"], view["heartbeat"]) == (True, False, "running", "2026-11-23T11:00:00Z")
+    _with_context_loop(monkeypatch, None)  # the context copy is gone: the stub still says how the session ended
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["owned"], view["status"]) == (True, False, "done")
+
+
+def test_the_view_of_an_incident_with_no_session_and_of_an_unreadable_list(monkeypatch):
+    FakeListServer(monkeypatch)
+    _with_context_loop(monkeypatch, {"pending_user_input": ["old"]})  # no status: a skeleton, not a session
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["readable"], view["status"]) == (False, True, None)
+    FakeListServer(monkeypatch, "kept", read_error="the server is busy")
+    _with_context_loop(monkeypatch, None)
+    view = gc.guardian_session_view("77")
+    assert (view["found"], view["readable"]) == (False, False)
+    _with_context_loop(monkeypatch, {"status": "running"})  # the context copy still answers when the List cannot be read
+    assert gc.guardian_session_view("77")["found"] is True
+
+
+def test_a_wait_task_is_completed_for_a_session_that_was_just_closed_without_the_header_checks(monkeypatch):
+    # the header no longer says that the session waits (the sweep has closed it): nothing is read, the task is completed by its tag
+    server = FakeWakeServer(monkeypatch, gc.guardian_loopstate_pack({"status": "stopped", "session_id": "s1"}, {"token": "t", "driver": "loop"}), [COMPLETED], current="9")
+    assert gc.guardian_wait_complete("77", attempts=1, closed=True) == {"tried": True, "completed": True, "attempts": 1}
+    assert server.task_calls == [{"id": "guardian-wait", "incidentId": "77"}] and "getList" not in server.calls
+    nothing = FakeWakeServer(monkeypatch, None, [NOTHING_WAITING])
+    assert gc.guardian_wait_complete("77", attempts=1, closed=True) == {"tried": True, "completed": False, "attempts": 1}
+
+
+def test_the_checks_stay_in_force_for_every_caller_that_does_not_ask_for_a_closed_session(monkeypatch):
+    server = FakeWakeServer(monkeypatch, gc.guardian_loopstate_pack({"status": "stopped", "session_id": "s1"}, {"token": "t", "driver": "loop"}), [COMPLETED])
+    assert gc.guardian_wait_complete("77", attempts=1)["tried"] is False and server.task_calls == []

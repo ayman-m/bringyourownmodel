@@ -3017,6 +3017,18 @@ def guardian_inbox_results(event, readable):
                           outputs=event, readable_output=readable, ignore_auto_extract=True)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    context copy `Guardian.Loop`. Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}`` in the shape the
+    Cortex XSOAR 6 pack's version has, where the session may live in a List: here `found` is False when there is no session, `owned`
+    and `record` are always False and ``None``, `state` is the context copy and `heartbeat` is when it last saved."""
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"]:
+        return {"found": True, "readable": True, "status": loop["status"], "owned": False, "record": None, "state": loop,
+                "heartbeat": loop.get("heartbeat")}
+    return {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3203,6 +3215,10 @@ def main():
         lines.append("- **reason:** {}".format(result["reason"]))
     if result.get("ts"):
         lines.append("- **ts:** {}".format(result["ts"]))
+    if not result["enabled"]:
+        lines.append("A session that the switch halted stays stopped: to continue it, send a message with !guardian-chat first, then run "
+                     "GuardianAgentLoop or GuardianInvestigateIssue again on its incident if one of them started it (a run with no message "
+                     "waiting is refused).")
     if not result.get("audited", True):
         lines.append("WARNING: the audit row failed to write (the switch still flipped).")
     if result.get("ts_warning"):

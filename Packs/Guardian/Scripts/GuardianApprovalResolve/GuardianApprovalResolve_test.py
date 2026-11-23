@@ -1,6 +1,18 @@
 import json
 
+import pytest
+
 import GuardianApprovalResolve as resolve
+
+
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch):
+    """The wake-up of a parked session pauses between its tries: record the pauses, never sleep."""
+    import time
+
+    seen = []
+    monkeypatch.setattr(time, "sleep", seen.append)
+    return seen
 
 
 # --- fixtures / test harness --------------------------------------------------
@@ -181,6 +193,7 @@ def test_approve_flips_status_records_resolver_and_writes_audit(monkeypatch):
         "kind": "tool",
         "tool_name": "setIncident",
         "posted_to_war_room": True,
+        "wait_completed": False,
         "ts_warning": None,
     }
     assert ledger[0]["status"] == "approved"
@@ -383,3 +396,129 @@ def test_the_resolution_note_is_posted_with_ignore_auto_extract(monkeypatch):
 
     assert ok is True
     assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True
+
+
+# --- waking a session that is parked on the approval -----------------------------------------------------------------------------
+
+
+def _parked_header(kind="approval", approval_id="approval-1", driver="loop", status="running"):
+    state = {"status": status, "session_id": "s1", "tick": 4}
+    if kind == "approval":
+        state["pending"] = {"approval_id": approval_id, "since_epoch": 100, "deadline_epoch": 3700}
+    return resolve.guardian_loopstate_pack(state, {"token": "t", "driver": driver, "begun_at": "2026-11-23T09:00:00Z", "passes": 3})
+
+
+def _install_with_session(monkeypatch, ledger, headers=None, task_replies=None, current="5"):
+    """The ledger harness plus the session Lists (`headers`: incident id to List value) and `taskComplete` (`task_replies`: replies in
+    order, the last one repeating). Returns `(ledger, commands, task_calls)`; `commands` is every command in the order it was run."""
+    commands = []
+    task_calls = []
+    replies = list(task_replies or [[{"Type": 1, "Contents": '{"id":["7"]}'}]])
+    ledger_list, _audit, _notes = _install(monkeypatch, ledger=ledger)
+    ledger_handlers = resolve.demisto.executeCommand
+
+    def execute(command, args):
+        commands.append(command)
+        if command == "getList" and str(args["listName"]).startswith("guardian_loopstate_"):
+            text = (headers or {}).get(args["listName"][len("guardian_loopstate_"):])
+            if text is None:
+                return [{"Type": 4, "Contents": "Item not found (9)"}]
+            return [{"Type": 1, "Contents": text}]
+        if command == "taskComplete":
+            task_calls.append(dict(args))
+            return replies.pop(0) if len(replies) > 1 else replies[0]
+        return ledger_handlers(command, args)
+
+    monkeypatch.setattr(resolve.demisto, "executeCommand", execute)
+    monkeypatch.setattr(resolve.demisto, "incident", lambda: {"id": current})
+    return ledger_list, commands, task_calls
+
+
+def test_an_approval_wakes_the_session_that_is_parked_on_it_in_this_incident(monkeypatch):
+    _ledger, commands, task_calls = _install_with_session(monkeypatch, [_pending_row(incident_id="5")], {"5": _parked_header()})
+
+    ok, result = resolve.guardian_approval_resolve_run("approval-1", actor="alice")
+
+    assert ok is True and result["wait_completed"] is True
+    assert task_calls == [{"id": "guardian-wait"}]
+    # the wake comes after the ledger, the note and the audit row
+    assert commands.index("taskComplete") > max(i for i, c in enumerate(commands) if c in ("setList", "addEntries", "GuardianAuditWrite"))
+
+
+def test_an_approval_of_another_incident_names_that_incident(monkeypatch):
+    _ledger, _commands, task_calls = _install_with_session(
+        monkeypatch, [_pending_row(incident_id="12")], {"12": _parked_header()}, current="5")
+
+    ok, result = resolve.guardian_approval_resolve_run("approval-1", actor="alice")
+
+    assert ok is True and result["wait_completed"] is True
+    assert task_calls == [{"id": "guardian-wait", "incidentId": "12"}]
+
+
+def test_the_run_id_names_the_incident_when_the_row_has_no_incident_id(monkeypatch):
+    _ledger, _commands, task_calls = _install_with_session(monkeypatch, [_pending_row(run_id="12")], {"12": _parked_header()})
+    resolve.guardian_approval_resolve_run("approval-1", actor="alice")
+    assert task_calls == [{"id": "guardian-wait", "incidentId": "12"}]
+
+
+def test_a_denial_wakes_the_session_too(monkeypatch):
+    _ledger, _commands, task_calls = _install_with_session(monkeypatch, [_pending_row(incident_id="5")], {"5": _parked_header()})
+    ok, result = resolve.guardian_approval_resolve_run("approval-1", action="deny", actor="bob")
+    assert ok is True and result["status"] == "denied" and result["wait_completed"] is True and len(task_calls) == 1
+
+
+def test_a_resolution_that_lands_before_the_wait_task_is_active_is_retried_up_to_four_times(monkeypatch, pauses):
+    nothing = [{"Type": 1, "Contents": '{"id":null}'}]
+    done = [{"Type": 1, "Contents": '{"id":["7"]}'}]
+    _ledger, _commands, task_calls = _install_with_session(
+        monkeypatch, [_pending_row(incident_id="5")], {"5": _parked_header()}, task_replies=[nothing, nothing, done])
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    assert ok is True and result["wait_completed"] is True and len(task_calls) == 3 and pauses == [3, 3]
+
+    _ledger, _commands, task_calls = _install_with_session(
+        monkeypatch, [_pending_row(incident_id="5")], {"5": _parked_header()}, task_replies=[nothing])
+    pauses.clear()
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    assert ok is True and result["wait_completed"] is False and len(task_calls) == 4 and pauses == [3, 3, 3]
+
+
+@pytest.mark.parametrize("header", [None, "scheduled", "other_approval", "ended", "analyst"])
+def test_no_wake_is_tried_unless_a_loop_session_waits_for_this_approval(monkeypatch, header):
+    headers = {
+        None: {},
+        "scheduled": {"5": _parked_header(driver="scheduled")},
+        "other_approval": {"5": _parked_header(approval_id="approval-2")},
+        "ended": {"5": _parked_header(status="done")},
+        "analyst": {"5": _parked_header(kind="analyst")},
+    }[header]
+    ledger, _commands, task_calls = _install_with_session(monkeypatch, [_pending_row(incident_id="5")], headers)
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    assert ok is True and result["wait_completed"] is False and task_calls == [] and ledger[0]["status"] == "approved"
+
+
+def test_a_row_with_no_incident_wakes_nothing_and_a_failed_ledger_save_wakes_nothing(monkeypatch):
+    _ledger, _commands, task_calls = _install_with_session(monkeypatch, [_pending_row()], {"5": _parked_header()})
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    assert ok is True and result["wait_completed"] is False and task_calls == []
+
+    _ledger, _commands, task_calls = _install_with_session(monkeypatch, [_pending_row(incident_id="5")], {"5": _parked_header()})
+    failing = resolve.demisto.executeCommand
+    monkeypatch.setattr(resolve.demisto, "executeCommand",
+                        lambda command, args: [{"Type": 4, "Contents": "disk full"}] if command == "setList" else failing(command, args))
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    assert ok is False and task_calls == []
+
+
+def test_the_war_room_text_says_whether_a_session_was_woken(monkeypatch):
+    import CommonServerPython as csp
+
+    _install_with_session(monkeypatch, [_pending_row(incident_id="5")], {"5": _parked_header()})
+    monkeypatch.setattr(resolve.demisto, "args", lambda: {"approval_id": "approval-1"})
+    csp.RESULTS.clear()
+    resolve.main()
+    assert "continues now" in csp.RESULTS[0].readable_output and csp.RESULTS[0].outputs["wait_completed"] is True
+
+    _install_with_session(monkeypatch, [_pending_row(incident_id="5")], {})
+    csp.RESULTS.clear()
+    resolve.main()
+    assert "No session was woken" in csp.RESULTS[0].readable_output

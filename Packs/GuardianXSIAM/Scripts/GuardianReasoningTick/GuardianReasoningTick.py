@@ -3305,6 +3305,18 @@ def guardian_inbox_results(event, readable):
                           outputs=event, readable_output=readable, ignore_auto_extract=True)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    context copy `Guardian.Loop`. Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}`` in the shape the
+    Cortex XSOAR 6 pack's version has, where the session may live in a List: here `found` is False when there is no session, `owned`
+    and `record` are always False and ``None``, `state` is the context copy and `heartbeat` is when it last saved."""
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"]:
+        return {"found": True, "readable": True, "status": loop["status"], "owned": False, "record": None, "state": loop,
+                "heartbeat": loop.get("heartbeat")}
+    return {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -4483,6 +4495,68 @@ def guardian_tick_count_audit_write(loop_state, audit_result):
 #: The statuses of a session that has ended.
 GUARDIAN_TICK_FINAL_STATUSES = ("done", "stopped", "error")
 
+#: The incident fields that say how the session is doing, for the watchdog, `!guardian-stop` and an analyst's search. The status is
+#: one token (no quoting in a search): queued, running, waiting_approval, waiting_analyst, done, error, stopped or stalled.
+GUARDIAN_RUN_STATUS_FIELD = "guardianrunstatus"
+GUARDIAN_RUN_HEARTBEAT_FIELD = "guardianheartbeat"
+
+#: What this run has written into the status field, so that a second write in the same run is compared with it and not with the
+#: incident as it was when the run began (`demisto.incident()` is a snapshot).
+_GUARDIAN_TICK_RUN_STATUS = {"written": None}
+
+
+def guardian_tick_run_status(loop_state):
+    """The `guardianrunstatus` value of a session state: its final status, ``waiting_approval`` while an approval is pending,
+    ``waiting_analyst`` while a question to the analyst is open, else ``running``."""
+    state = loop_state if isinstance(loop_state, dict) else {}
+    if state.get("status") in GUARDIAN_TICK_FINAL_STATUSES:
+        return state["status"]
+    if isinstance(state.get("pending"), dict) and state["pending"]:
+        return "waiting_approval"
+    if isinstance(state.get("awaiting_analyst"), dict) and state["awaiting_analyst"]:
+        return "waiting_analyst"
+    return "running"
+
+
+def guardian_tick_heartbeat_text():
+    """The time now as an ISO-8601 UTC text, the value of the heartbeat field."""
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(guardian_tick_now()))
+
+
+def guardian_tick_run_status_known():
+    """`guardianrunstatus` as the incident had it when this script began (``None``: not set or unreadable)."""
+    try:
+        custom = (demisto.incident() or {}).get("CustomFields")
+    except Exception:
+        return None
+    value = custom.get(GUARDIAN_RUN_STATUS_FIELD) if isinstance(custom, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def guardian_tick_sync_run_status(loop_state, incident_id, status=None, always=False):
+    """Write `guardianrunstatus` and `guardianheartbeat` (now) on the incident when the status differs from what the incident holds
+    (what this run wrote last, else what the incident had when the script began); `always` writes them whatever it holds (a session
+    that has just begun). A final status is written even when this run's field writes were switched off by a failure
+    (`force`); the `incident_fields_enabled` setting is always honoured. The callers have just saved the state: a pass that was
+    superseded does not call this. Returns True when the fields were written. Never raises."""
+    try:
+        value = status or guardian_tick_run_status(loop_state)
+        known = _GUARDIAN_TICK_RUN_STATUS["written"]
+        if known is None:
+            known = guardian_tick_run_status_known()
+        if value == known and not always:
+            return False
+        written, _reason = guardian_tick_field_write(
+            loop_state, incident_id, {GUARDIAN_RUN_STATUS_FIELD: value, GUARDIAN_RUN_HEARTBEAT_FIELD: guardian_tick_heartbeat_text()},
+            force=value in GUARDIAN_TICK_FINAL_STATUSES)
+        if written == "ok":
+            _GUARDIAN_TICK_RUN_STATUS["written"] = value
+        return written == "ok"
+    except Exception as exc:  # telemetry, never a correctness gate
+        demisto.debug("GuardianReasoningTick: could not write the run status: {}".format(exc))
+        return False
+
 
 def guardian_tick_lost_writes_note(loop_state):
     """One narration line for the writes this run lost (a `GuardianCostLedger` call that failed, an audit row that did
@@ -5015,6 +5089,25 @@ def guardian_tick_inbox_seed_seen(loop_state, value, start_epoch):
         if when is None or when.timestamp() < start_epoch:
             older.append(event["id"])
     guardian_tick_inbox_mark_seen(loop_state, older)
+
+
+#: What a session that is re-opened for an analyst's message gets cleared, so that a stale flag cannot trip on the very next run (a
+#: pending approval is kept: an approval that came in meanwhile is still run).
+GUARDIAN_TICK_REOPEN_FIELDS = {"force_conclude": False, "force_conclude_reason": None, "awaiting_analyst": None, "awaiting_ticks": 0}
+
+
+def guardian_tick_reopen_for_chat(loop_state, inbox_value):
+    """Re-open a session that has ended (done, stopped or error) when, and only when, the inbox holds a `chat` event with text that
+    the session has not applied yet: its status goes back to `running` and GUARDIAN_TICK_REOPEN_FIELDS are cleared, so that the run goes on
+    and applies the message. A `stop`, `compact` or `wake` event, a chat that was applied, an empty one and a session that is not final
+    re-open nothing. Returns True when it re-opened the session."""
+    if loop_state.get("status") not in GUARDIAN_TICK_FINAL_STATUSES:
+        return False
+    if not any(event["kind"] == "chat" and event["text"].strip() for event in guardian_tick_inbox_unseen(loop_state, inbox_value)):
+        return False
+    loop_state["status"] = "running"
+    loop_state.update(GUARDIAN_TICK_REOPEN_FIELDS)
+    return True
 
 
 def guardian_tick_apply_stop(loop_state, event):
@@ -5692,6 +5785,7 @@ def guardian_tick_charge_turn_cost(turn, run_id, loop_state, trigger, tick_count
         # `tick_base` is the ticks of an earlier session of this run, when the run continues its totals.
         incident_fields["guardiantickcount"] = int(tick_count) + int(loop_state.get("tick_base") or 0)
     incident_fields.update(guardian_tick_activity_fields(loop_state, model))
+    incident_fields[GUARDIAN_RUN_HEARTBEAT_FIELD] = guardian_tick_heartbeat_text()
 
     try:
         incident = demisto.incident() or {}
@@ -7318,7 +7412,13 @@ def guardian_tick_mark_status_only(status):
     if not isinstance(loop_state, dict):
         loop_state = {}
     loop_state["status"] = status
-    guardian_tick_persist(loop_state)
+    written = guardian_tick_persist(loop_state)
+    if not (isinstance(written, dict) and written.get("via") == "superseded"):
+        try:
+            incident_id = (demisto.incident() or {}).get("id")
+        except Exception:
+            incident_id = None
+        guardian_tick_sync_run_status(loop_state, incident_id, status)
 
 
 def guardian_tick_outcome(narration, reschedule, cadence=None, next_args=None, loop_state=None, report_job_guard=True,
@@ -8565,6 +8665,7 @@ def guardian_reasoning_tick_run(args):
     """
     args = args or {}
     run_started = guardian_tick_now()
+    _GUARDIAN_TICK_RUN_STATUS["written"] = None
 
     # --- Step 0: which chain is this run? ------------------------------------
     # Every run of a scheduled chain carries the chain's token. A run whose token is not the one the state holds belongs to a
@@ -8836,9 +8937,11 @@ def guardian_reasoning_tick_run(args):
         # The ONE call site every terminal/reschedule branch below uses to
         # write `Guardian.Loop` --
         # see guardian_tick_persist_with_merge's docstring. A write that did not happen ends the run
-        # as superseded (see `_finish`).
+        # as superseded (see `_finish`); one that did is followed by the run status, when it changed.
         if not guardian_tick_persist_with_merge(state, tick_top_pending_count, incident_id_for_merge, start_token):
             persist_result["written"] = False
+            return
+        guardian_tick_sync_run_status(state, incident_id_for_merge)
 
     tick = loop_state.get("tick", 0)
     status = loop_state.get("status", "running")
@@ -8852,6 +8955,11 @@ def guardian_reasoning_tick_run(args):
     trigger = loop_state.get("skill") or GUARDIAN_COST_DEFAULT_TRIGGER
 
     # --- Step 3: stray re-entry of an already-terminal loop (defensive) ------
+    # A run that STARTS a chain (the scheduled driver, no chain token: the playbook task, run again) re-opens an ended session that has a
+    # chat message it has not applied: "send !guardian-chat, then run the playbook again". A run that carries a chain token never does.
+    if (status in GUARDIAN_TICK_FINAL_STATUSES and GUARDIAN_TICK_USE_CHAIN_TOKEN and not str(args.get("chain_token") or "").strip()
+            and guardian_tick_reopen_for_chat(loop_state, guardian_ctx_read(GUARDIAN_INBOX_CONTEXT_KEY))):
+        status = "running"
     if status != "running":
         # The loop's saved state says this run already ended, so nothing was started. Say what to do:
         # an operator who switches an incident's playbook after a first run failed needs a way

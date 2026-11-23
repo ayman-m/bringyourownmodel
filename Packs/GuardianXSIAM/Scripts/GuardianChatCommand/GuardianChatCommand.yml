@@ -2,7 +2,7 @@ args:
 - name: message
   description: >-
     The message for the Guardian Agent Loop on this incident, for example an answer to a question the agent
-    asked. It is added to the transcript as "[Analyst]: ..." on the loop's next tick.
+    asked. It is added to the transcript as "[Analyst]: ..." at the session's next pass.
   required: true
   isArray: false
   default: false
@@ -16,38 +16,33 @@ args:
   default: false
   secret: false
 comment: >-
-  `!guardian-chat message="..."` is the analyst's turn in the conversation with the agent. The message is
-  queued in `Guardian.Loop.pending_user_input` and added to the transcript at the start of the next tick,
-  before the model is called, which changes the agent's course. It also answers a question the agent paused on
-  through `GuardianAskAnalyst`. If the loop has already finished (done, stopped or error), the command
-  re-opens it, but it continues only if it was started by GuardianAgentLoop or GuardianInvestigateIssue: run that playbook again. A triage playbook run again starts a new session.
-  The command says so when that applies.
+  `!guardian-chat message="..."` is the analyst's turn in the conversation with the agent. The message is added to the
+  inbox (`Guardian.Inbox`) and the session adds it to the transcript at the start of its next run, before the model is
+  called, which changes the agent's course. It also answers a question the agent paused on through `GuardianAskAnalyst`.
+  The command writes no `Guardian.Loop`. When the session has ended (done, stopped or error) the message is recorded but
+  the session is not running: run the playbook that started it (GuardianAgentLoop or GuardianInvestigateIssue) again, which
+  re-opens the session and applies the message (a run with no message waiting is refused). With no session on the incident
+  the command asks you to start one first.
 commonfields:
   id: guardian-chat
   version: -1
 enabled: true
 name: guardian-chat
 outputs:
-- contextPath: Guardian.Chat.queued
-  description: "Always true on success: the message was added to the queue."
-  type: Boolean
-- contextPath: Guardian.Chat.incident_id
-  description: The incident id the message was queued against.
+- contextPath: Guardian.Inbox.id
+  description: The id of the inbox event that carries the message.
   type: String
-- contextPath: Guardian.Chat.pending_count
-  description: Total messages now queued in Guardian.Loop.pending_user_input
-    (including this one), not yet drained by a tick.
-  type: Number
-- contextPath: Guardian.Chat.ever_started
-  description: "Whether a Guardian Agent Loop has ever run on this incident."
-  type: Boolean
-- contextPath: Guardian.Chat.reopened
-  description: Whether this call re-opened a concluded (done/stopped/error)
-    loop back to status=running.
-  type: Boolean
-- contextPath: Guardian.Chat.previous_status
-  description: Guardian.Loop.status as it was before this call (null if the
-    loop never started).
+- contextPath: Guardian.Inbox.time
+  description: When the event was made (ISO-8601 UTC).
+  type: String
+- contextPath: Guardian.Inbox.kind
+  description: Always chat.
+  type: String
+- contextPath: Guardian.Inbox.text
+  description: The message (cut to 4000 characters).
+  type: String
+- contextPath: Guardian.Inbox.by
+  description: Who sent it, when known.
   type: String
 script: '-'
 system: false

@@ -31,6 +31,9 @@ autonomous intake, approving actions, toggling autonomy, and the emergency kill-
   exists keeps its on/off state.
   Re-run `deploy.sh` for any content change — pack-installed items are `system:true` and can't be
   edited item-by-item.
+  **Copies of Guardian playbooks.** A copy that was made by exporting a playbook and importing it under another name carries the
+  same task ids as the original, and a server keeps one task per id, so an upgrade of the pack changes the copy's tasks too. Make copies
+  with the editor's **Duplicate**, which gives the copy its own ids; re-create a copy that was made the other way.
 - **Manual install (no `demisto-sdk`):** Settings → Integrations → **Upload pack** → select
   `Guardian.zip` from the release bundle. Every integration and script in it is a unified YAML, so
   nothing needs building. The upload installs everything **except the Jobs** — XSOAR 6 does not
@@ -262,46 +265,110 @@ repair call of `GuardianTriageResult` always uses the configured model.
 installed. The reputation commands need at least one enabled integration that implements them. Containment and every
 other change still go through the approval gate.
 
-### Running a session without scheduled commands (the `(no scheduling)` playbooks)
+### How a session runs
 
-`GuardianReasoningTick` runs one model turn and asks the server to schedule the next one. On a server where that scheduling does not
-work (a session stops after its first turn, or the follow-up run never starts), use the `(no scheduling)` playbooks instead. They run
-the same turns, but a playbook loop starts each one: the automation `GuardianReasoningTurn` (generated from the tick by
-`scripts/generate_turn.py`) makes one model turn, a 15 second pause follows, and the loop repeats until the session is done, stopped or
-in error (at most 100 passes). Nothing existing is replaced: the original playbooks and the tick are unchanged, and the new items have
-new names.
+A model session (one investigation or triage of one incident) is one conversation with the model, advanced one model turn at a time. Two
+drivers advance it. Which one a session uses is decided when it begins.
 
-| Item | What it is |
+| Driver | How the turns follow each other |
 |---|---|
-| `GuardianReasoningTurn` | The automation: one model turn. Also `session_action=reset`, `publish` and `ping`. |
-| `Guardian Session Turn (no scheduling)` | One pass: a check that the script loads, then one model turn. |
-| `Guardian Session (no scheduling)` | Resets the stored state, repeats the pass, publishes the finished state into `Guardian.Loop` and checks that it landed. It takes the arguments of the tick. |
-| `GuardianTriageAndInvestigateIncident (no scheduling)` and the seven `GuardianTriage<Type> (no scheduling)` | Copies of the triage-and-investigate playbooks. Each has the same tasks as its original except the session task, which calls `Guardian Session (no scheduling)`; the main copy calls the type copies. Every task has an id of its own (the server keeps one task definition per task id across all playbooks, so a shared id would give one playbook the other's task). |
-| `Guardian Investigate This Incident (no scheduling)` | Investigates one incident, started by hand. |
+| `loop` (the default) | The playbook `Guardian Session` repeats the sub-playbook `Guardian Session Turn`, one model turn per pass, with a 3 second pause between passes. Nothing is scheduled through the server. A session that has to wait for an approval or an answer parks on a manual task and runs nothing until it is resolved. |
+| `scheduled` | The automation `GuardianReasoningTick` runs one turn and asks the server to schedule the next one (once a minute while it waits). This is how Guardian worked before the loop driver existed. |
 
-**To switch an incident type**, set its default playbook (Settings > Objects Setup > Incidents > Types) to
-`GuardianTriageAndInvestigateIncident (no scheduling)` instead of `GuardianTriageAndInvestigateIncident`. For one incident run
-`!setPlaybook name="GuardianTriageAndInvestigateIncident (no scheduling)"` in its War Room, or
-`!setPlaybook name="Guardian Investigate This Incident (no scheduling)"` for the per-incident investigation. Do not start two Guardian
-playbooks on one incident at the same time. The intake Job's `GuardianAgentLoop` and `GuardianEvalInvestigate` still use the tick.
+**Choosing the driver.** The setting `session_driver` in `guardian_settings` ships as `loop`. **An upgrade therefore switches every
+session to the loop driver;** set `session_driver` to `scheduled` (edit the List's JSON in the pack and upload it again, as for every
+control List) to keep the old behaviour. The `driver` input of `Guardian Session` overrides the setting for one run; any other value is
+ignored and the setting decides. A value in the setting that is neither `loop` nor `scheduled` is ignored and `loop` is used, and
+`!GuardianHealthCheck` warns about it.
 
-**Where the state is kept.** While a session runs, its state is in a List of its own per incident, `guardian_loopstate_<incident id>`,
-because the incident context can lose a write when a War Room note holding an indicator is posted during the same run. Guardian flags
-its own notes so that no indicator is extracted from them; the List protects the state against a note anyone else posts and against a
-tool that does. The context copy `Guardian.Loop` is written last in every pass and published again at the end of the session, so the
-tasks after the session read it as they always did. The List is reduced to a few bytes when a session ends and can be deleted.
+**Where the session starts.** Every playbook that starts a session (`GuardianTriageAndInvestigateIncident`, the seven
+`GuardianTriage<Type>` playbooks, `GuardianAgentLoop`, `GuardianEvalInvestigate`) calls `Guardian Session` where it once ran the tick.
+The playbook `Guardian Investigate This Incident` investigates one incident, started by hand (`!setPlaybook name="Guardian Investigate
+This Incident"`); it checks the kill switch first. After the session each playbook checks `Guardian.Loop.status`: only `done` goes on to the
+summary and the report; `stopped` and `error` end the Guardian part with one note that gives the reason.
+
+**The `resume` input** has two kinds of value. `Guardian Session` begins a new session when it is empty or `false`.
+- `true` (what `GuardianAgentLoop` passes, so running it again continues the earlier session): a session that is still running
+  continues; with nothing stored a new session begins; a session that has **ended** (done, stopped or error) is re-opened only when a
+  chat message is waiting that it has not applied yet, and is otherwise left as it is. So a session that `!guardian-stop`, the
+  watchdog, the kill switch or an error ended is not revived by running its playbook again: send a message with `!guardian-chat` first.
+- `only` (what `Guardian Resume Session` passes): the operator's deliberate "continue this session". A running session continues; a
+  stopped or errored session is re-opened without a message; a finished (`done`) session is re-opened only for an unapplied chat message,
+  and otherwise nothing starts and the playbook says "the session has finished; send a chat message first to continue it". With
+  nothing stored it says "there is no session to continue on this incident" and starts nothing: it never starts a new session.
+
+A stored state with no transcript (a session that was stopped, stalled or killed before its first pass) counts as nothing stored for both
+kinds. A reopened session keeps its turn count, its pass count starts again, and a pending approval stays under the age rule. A person cannot give
+`!setPlaybook` an input, so there is a playbook for it: **`Guardian Resume Session`** checks the kill switch, then runs `Guardian
+Session` with `resume=only` and clears nothing. To continue a session on an incident:
+
+```
+!setPlaybook name="Guardian Resume Session"
+```
+
+It replaces the playbook that is attached to the incident now. Under the `scheduled` driver, running the playbook that started the
+session again (for example `GuardianAgentLoop`) also continues an ended session, but only when a chat message is waiting that the session
+has not applied: send the message with `!guardian-chat` first (a run with no message waiting is refused, as before), and the run
+re-opens the session and applies the message. The same line is what `!guardian-chat`, the Reply button, the Resume
+button and the reasoning script tell you when a session has ended.
+
+**Waits.** A pending approval waits `approval_sla_minutes` (60) and is then treated as denied: the model is told and goes on to its
+conclusion. A question to the analyst waits `awaiting_minutes` (30), then the model goes on with its own judgement. Both are counted in
+time, not in turns. Under the `loop` driver the pass that ends waiting parks on a manual task tagged `guardian-wait`. Approving,
+denying, replying (`!guardian-chat`) and `!guardian-stop` complete that task, and the next pass reads what happened
+(`!guardian-approve` and `!guardian-deny` complete it themselves, for the incident the approval belongs to). A resolution can land
+a moment before the task becomes active, so it is tried up to four times, three seconds apart. If it is still missed (or the
+event itself had not landed yet when the pass checked), the hourly `GuardianHousekeeping` sweep completes the wait of any session whose
+approval is resolved, whose wait has passed its deadline, or whose inbox holds a `stop` event (or, for a question, a chat message) that
+the session has not applied: **a session under the `loop` driver can therefore wait up to one hour longer than its limit.** The kill
+switch does not complete the task: a session that is parked sees the kill switch when it is next woken. A session under the `scheduled` driver polls
+for itself and needs none of this.
+
+**Stopping a session.** `!guardian-stop reason="..."` in the incident's War Room stops the session of that incident: it ends at its next
+pass with status `stopped` and a reason that gives why and, when the platform gives the name of the user who ran the command, who. An
+approval that is still pending is expired, and one that a person approved but that was never run is marked as not run. Every stop is
+recorded as an audit row. A session that is closed from outside (by `!guardian-stop` writing the final state, or by the hourly sweep) also
+has everything in its inbox marked as applied, so a message sent while it was dead does not re-open it later; a message sent after the close
+does. A session that has already ended is left as it is. If the session's heartbeat is missing or older than `stalled_run_minutes` (15) no pass can be running,
+and the command writes the final `stopped` state itself. A stopped session can be continued with `Guardian Resume Session`. (The kill
+switch, section 5, stops every session; a session that is parked on a wait halts when it is woken.)
+
+**The two status fields.** Every session writes two incident fields, on any incident type: `Guardian Run Status`
+(`guardianrunstatus`: `queued`, `running`, `waiting_approval`, `waiting_analyst`, `done`, `error`, `stopped` or `stalled`) and `Guardian
+Heartbeat` (`guardianheartbeat`, the time of its last sign of life). They are shown in the Guardian layout next to the tick count. The
+hourly sweep finds live sessions by them, so a search such as `guardianrunstatus:(waiting_approval waiting_analyst) and -status:closed`
+lists the sessions that wait for a person. They are written only when `incident_fields_enabled` is true in `guardian_settings`.
+
+**The turn limit.** The limit of a session (25, 40 or 60 turns by model size, or `MAX_TICKS`) still applies. Under the `loop` driver it is
+at most 450 whatever the setting says, because the playbook loop repeats at most 500 passes and a loop that reaches that maximum ends
+the playbook as failed: the session ends itself before. A session also counts its passes and ends in status `error` with the reason
+when it has used its turn limit plus 20.
+
+**A known limit.** If the platform cannot run automations at all for a long stretch (about 500 passes, so twenty-five minutes or more,
+for example while the container service is down), the loop reaches its maximum, the loop task fails, and the incident's playbook stays
+in progress with red entries. A shorter interruption recovers by itself. The hourly sweep marks such a run `stalled` (and, when the session was parked, completes its wait task once more so that the playbook can finish); to continue it
+afterwards, run `Guardian Resume Session` on the incident.
+
+**Where the state is kept.** Under the `loop` driver the state of a session is in a List of its own per incident,
+`guardian_loopstate_<incident id>`, because the incident context can lose a write when a War Room note holding an indicator is posted
+during the same run. The List is the source of truth and carries the owner of the session: starting the playbook again takes the
+session over, and a pass that was still running then writes nothing. The context copy `Guardian.Loop` is written last in every pass and
+published again at the end, so the tasks after the session read it as they always did. When the session ends the List is reduced to a few
+bytes, and the hourly sweep deletes the List of an incident that has been closed (at most 200 a sweep).
+
+**Chat, compaction and stop** reach a session as events in `Guardian.Inbox` (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`
+append one; the session applies each once, at its next pass). `!guardian-compact` makes no model call itself.
+
+**The `(no scheduling)` playbooks** (`Guardian Session (no scheduling)`, `Guardian Session Turn (no scheduling)`, `Guardian Investigate
+This Incident (no scheduling)`, `GuardianTriageAndInvestigateIncident (no scheduling)` and the seven `GuardianTriage<Type> (no scheduling)`)
+are deprecated copies of the playbooks above, kept for one release so that an incident type that points at one of them keeps a playbook.
+They are removed after it. Point such an incident type at the playbook of the same name without the suffix (Settings > Objects Setup >
+Incidents > Types); `!GuardianHealthCheck` names every incident type that still uses one.
 
 **What you see.** One War Room line per pass ("Guardian step: 1 turn(s) run in N s ... List copy saved: True"); at the end "Published
 Guardian.Loop from guardian_loopstate_<id> ... verified in the context". A pass that was stopped at the script's time limit is run once
 more; if the same turn is stopped twice the session ends with status `error` and one line names the turn. The turns before it are kept.
-
-**Limits.**
-- One model turn (the model call and every tool call of that turn) must finish inside the script's 600 second limit.
-- Approvals, questions to the analyst and chat during a run are not validated in this mode.
-- One small List per incident is left behind.
-
-**To go back**, attach the original playbooks again; the new items can stay unused or be deleted in the reverse order of their import
-(see the upload order in `docs/xsoar/MANUAL_UPLOAD.md`, step 6). The pack itself needs no undoing.
+One model turn (the model call and every tool call of that turn) must finish inside the script's 600 second limit.
 
 ---
 
@@ -375,7 +442,7 @@ blocked (including pre-approved/autonomous ones).
 !guardian-killswitch state=off                                       # resume
 ```
 
-- ON: any running agent exits cleanly on its next tick; the bridge denies every dispatch. In `bypass`
+- ON: any running agent exits cleanly on its next tick (a session that is parked on a wait, when it is woken); the bridge denies every dispatch. In `bypass`
   mode the kill-switch is **fail-closed** (an unreadable switch halts).
 - The kill-switch List is operator-writable only (the agent can't touch it).
 - A new agent run started while the switch is ON does no work (it halts on its first tick). *(Note: the
@@ -394,8 +461,11 @@ blocked (including pre-approved/autonomous ones).
 - **Audit:** every tool call is an immutable row in `guardian_audit` + a War Room entry (redacted at
   capture). The audit and approvals Lists are protected — the agent cannot rewrite them.
 - **Housekeeping** (hourly `GuardianHousekeeping` Job, **created enabled** by `deploy_jobs.py`): reaps stale approvals + expired memory, rotates
-  audit, and **re-arms or reaps stalled agent runs** (a run stuck with no tick progress). Nothing else does this, so
-  `!GuardianHealthCheck` warns when the Job is disabled or missing; until it is enabled, run `!GuardianHousekeeping` by hand.
+  audit, and **stops stalled sessions and wakes parked ones** (the watchdog: it finds sessions by their `Guardian Run Status` on any
+  incident type; a session with no heartbeat for `stalled_run_minutes` is stopped and marked `stalled`, a parked session whose wait is
+  over is woken; at most 50 per sweep). Nothing else does this, so
+  `!GuardianHealthCheck` warns when the Job is disabled or missing; until it is enabled, run `!GuardianHousekeeping` by hand. It also deletes
+  the state List of every closed incident (see "How a session runs").
 - **Job safety:** `GuardianJobGuard` auto-disables a Job after repeated failures and won't start a run
   while the kill-switch is on.
 
@@ -409,6 +479,7 @@ blocked (including pre-approved/autonomous ones).
 | Configure model | Settings → Integrations → Guardian Vertex instance (or any enabled Guardian provider) |
 | Start a run | New Incident → type *Guardian Agent Run* (or wait for the intake Job) |
 | Talk to the agent | `!guardian-chat message="…"` in the incident War Room |
+| Stop a session / continue it | `!guardian-stop reason="…"` / `!setPlaybook name="Guardian Resume Session"` |
 | See pending approvals | Dashboard (Approvals Queue) / `guardian_approvals_ledger` |
 | Approve / deny | `!guardian-approve approval_id=<id>` / `!guardian-deny approval_id=<id> reason=…` |
 | Confirm high-impact | `!guardian-approve approval_id=<id> confirm=CONFIRM` |

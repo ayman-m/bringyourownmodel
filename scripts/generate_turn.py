@@ -100,9 +100,14 @@ EXTRA_ARGS = [
     {"name": "driver", "auto": "PREDEFINED", "predefined": ["loop", "scheduled"], "required": False, "isArray": False, "default": False,
      "secret": False, "description": "With session_action=begin only: the driver of the session. Empty: the session_driver setting of "
                                       "guardian_settings, else loop."},
-    {"name": "resume", "auto": "PREDEFINED", "predefined": ["true", "false"], "required": False, "isArray": False, "default": False,
-     "secret": False, "description": "With session_action=begin only. true: take up the session that ended (stopped or error) where it "
-                                      "stopped instead of starting a new one; a session that is done stays done."},
+    {"name": "resume", "auto": "PREDEFINED", "predefined": ["true", "only", "false"], "required": False, "isArray": False, "default": False,
+     "secret": False, "description": "With session_action=begin only. true: keep the stored session instead of starting a new one: a session that "
+                                      "is running continues, nothing stored begins a new session, and a session that has ended (done, stopped "
+                                      "or error) is re-opened only when a chat message is waiting that it has not applied, and otherwise left "
+                                      "as it is. only: the operator's deliberate continue (Guardian Resume Session): a running session "
+                                      "continues, a stopped or errored one is re-opened, a done one is re-opened only for an unapplied chat "
+                                      "message, and with nothing stored, or a done session and no message, nothing starts and "
+                                      "Guardian.Session.ok is false. false or empty: a new session."},
     {"name": "loop_max", "required": False, "isArray": False, "default": False, "secret": False, "defaultValue": "100",
      "description": "The most passes the playbook's loop may repeat (its max). The turn limit of the session is lowered to this minus 50 and "
                     "the session concludes before the loop would end, because a loop that reaches its max ends the playbook as failed. "

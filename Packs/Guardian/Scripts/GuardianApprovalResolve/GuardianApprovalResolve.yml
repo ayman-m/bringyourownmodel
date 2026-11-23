@@ -69,6 +69,9 @@ outputs:
 - contextPath: Guardian.ApprovalResolve.posted_to_war_room
   description: Whether the resolution confirmation note posted successfully.
   type: Boolean
+- contextPath: Guardian.ApprovalResolve.wait_completed
+  description: Whether a session that was parked on this approval was woken (its wait task completed).
+  type: Boolean
 script: '-'
 system: false
 tags: []

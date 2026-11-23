@@ -3158,6 +3158,107 @@ def guardian_loopstate_write_fenced(incident_id, value, token):
     return guardian_loopstate_write(incident_id, value)
 
 
+def guardian_session_view(incident_id):
+    """The session on this incident, for the commands that talk to it (`!guardian-chat`, `!guardian-compact`, `!guardian-stop`): the
+    List `guardian_loopstate_<incident id>` when a loop session owns it (it has a token and is not the stub that a published
+    session leaves), else the context copy `Guardian.Loop`, else, when the List holds only a stub, the status the stub says.
+    Returns ``{"found", "readable", "status", "owned", "record", "state", "heartbeat"}``: `found` is False when there is no session
+    (`readable` is False when the List could not be read, so that nothing is known), `status` is the session's status, `owned` says
+    that the List is the source of truth, `record` is the List header and `state` the session state (the context copy when the
+    session is not owned), `heartbeat` is when the session last started a pass (``None``: never, or not known). A List that holds
+    an earlier loop session never hides a session of the scheduled driver that is running in the context now."""
+    record, state, read_ok = guardian_loopstate_read_record(incident_id)
+    record = record if isinstance(record, dict) else {}
+    loop = guardian_ctx_read(GUARDIAN_RUN_STATE_CONTEXT_KEY)
+    loop = loop if isinstance(loop, dict) and isinstance(loop.get("status"), str) and loop["status"] else None
+    view = {"found": False, "readable": bool(read_ok), "status": None, "owned": False, "record": record or None, "state": None,
+            "heartbeat": None}
+    # a loop session always mirrors `driver: loop` into the context, so a context copy that says `scheduled` is a session of the scheduled
+    # driver that began after the session the List belongs to
+    if record.get("token") and not record.get("stub") and not (loop and loop.get("driver") == "scheduled"):
+        held = state if isinstance(state, dict) else {}
+        view.update(found=True, readable=True, owned=True, state=state, status=held.get("status") or record.get("status") or "running",
+                    heartbeat=record.get("heartbeat") or held.get("heartbeat"))
+    elif loop:
+        view.update(found=True, readable=True, state=loop, status=loop["status"], heartbeat=loop.get("heartbeat"))
+    elif record.get("token") and isinstance(record.get("status"), str) and record["status"]:
+        view.update(found=True, readable=True, status=record["status"], heartbeat=record.get("heartbeat"))
+    return view
+
+
+# --- Waking a session that is parked on a wait -----------------------------------------------------------------------------
+#: A session driven by the playbook loop that has to wait for a person parks on a manual task tagged `guardian-wait` (in the
+#: playbook `Guardian Session Turn`). Whatever resolves the wait (an approval, an answer, a stop, the hourly sweep) completes that
+#: task by its tag, and the next pass reads the resolution. `taskComplete` with this tag completes the task of the current
+#: incident, or of another one with `incidentId` (measured on a 6.14 server, from a script of any incident, a Job's included).
+GUARDIAN_WAIT_TAG = "guardian-wait"
+
+
+def _guardian_wait_completed(entries):
+    """Whether the entries of one `taskComplete` call say that a task was completed: an entry of Type 1 whose Contents (JSON text
+    or an object) holds `id` as a non-empty list. `{"id": null}` is a tag with nothing waiting, and a Type 4 entry is a tag that
+    does not exist (or an incident with no playbook): neither is completed."""
+    for entry in entries or []:
+        if not isinstance(entry, dict) or entry.get("Type") != 1:
+            continue
+        contents = entry.get("Contents")
+        if isinstance(contents, str):
+            try:
+                contents = json.loads(contents)
+            except ValueError:
+                continue
+        ids = contents.get("id") if isinstance(contents, dict) else None
+        if isinstance(ids, list) and ids:
+            return True
+    return False
+
+
+def guardian_wait_complete(incident_id, kind=None, approval_id=None, attempts=4, pause_seconds=3, closed=False):
+    """Complete the wait task of a session that is parked on one: `!taskComplete id=guardian-wait`, for the current incident or, with
+    `incidentId`, for another one. Does nothing (``{"tried": False, "reason": ...}``) unless the incident's List header says the
+    session is owned by the loop driver, running, and waiting, for what `kind` (``"approval"`` or ``"analyst"``) and `approval_id`
+    name when they are given. A resolution can land between the pass's last check and the moment its manual task becomes active, and
+    `taskComplete` then answers that nothing is waiting: it is tried up to `attempts` times, `pause_seconds` apart, and stops at the
+    first completion. Each attempt is one command. Never raises; returns ``{"tried": True, "completed", "attempts"}``.
+
+    `closed` is for the one caller that has just closed a session that was parked (the hourly sweep): the header no longer says that it
+    waits, so none of the checks above is made and the wait task is completed by its tag. Every other caller leaves it False."""
+    import time
+
+    try:
+        if not closed:
+            record, _state, _ok = guardian_loopstate_read_record(incident_id)
+            held = record if isinstance(record, dict) else {}
+            waiting = held.get("waiting") if isinstance(held.get("waiting"), dict) else None
+            if held.get("driver") != "loop" or held.get("status") != "running" or not waiting:
+                return {"tried": False, "reason": "the session is not a running one that waits on the loop driver"}
+            if kind and waiting.get("kind") != kind:
+                return {"tried": False, "reason": "the session waits for {}, not for {}".format(waiting.get("kind"), kind)}
+            if approval_id and waiting.get("approval_id") != approval_id:
+                return {"tried": False, "reason": "the session waits for another approval"}
+        try:
+            current = str((demisto.incident() or {}).get("id") or "")
+        except Exception:
+            current = ""
+        command_args = {"id": GUARDIAN_WAIT_TAG}
+        if str(incident_id) != current:
+            command_args["incidentId"] = str(incident_id)
+        done = 0
+        for number in range(max(int(attempts), 1)):
+            if number:
+                time.sleep(pause_seconds)
+            done += 1
+            try:
+                if _guardian_wait_completed(demisto.executeCommand("taskComplete", dict(command_args))):
+                    return {"tried": True, "completed": True, "attempts": done}
+            except Exception as exc:  # a failed attempt is a task that was not completed
+                demisto.debug("Guardian: taskComplete for incident {} failed: {}".format(incident_id, exc))
+        return {"tried": True, "completed": False, "attempts": done}
+    except Exception as exc:
+        demisto.debug("Guardian: could not wake the session of incident {}: {}".format(incident_id, exc))
+        return {"tried": False, "reason": "the wake-up failed: {}".format(str(exc)[:120])}
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 

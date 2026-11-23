@@ -128,7 +128,7 @@ Once the pack is installed, Guardian runs itself on a schedule. Three Time-Trigg
 | Job | Cadence | Runs | What it does |
 |-----|---------|------|--------------|
 | **GuardianIntakeSweep** | every **6h** | playbook `GuardianAgentLoop` on a new **Guardian Agent Run** incident | The autonomy heartbeat. Opens an incident (trigger `job:intake-sweep`) and runs a **read-only** triage sweep of the open queue, producing a ranked, evidence-backed assessment in the War Room. Recommend-only — never mutates or closes incidents. |
-| **GuardianHousekeeping** | every **1h** | playbook `GuardianHousekeeping` | Consolidates per-incident audit ledgers, rotates/shards `guardian_audit`, reaps stale pending approvals + expired memory, and runs the stalled-run watchdog that re-arms or reaps loops whose self-reschedule died. |
+| **GuardianHousekeeping** | every **1h** | playbook `GuardianHousekeeping` | Consolidates per-incident audit ledgers, rotates/shards `guardian_audit`, reaps stale pending approvals + expired memory, and runs the stalled-run watchdog that stops sessions with no heartbeat and wakes parked sessions whose wait is over. |
 | **GuardianEvalScore** | every **1h** | playbook `GuardianEvalScore` | Scores newly-concluded `guardiantriggersource=eval` incidents into `guardian_eval_results`; skips already-scored or still-running cases. Launching new eval cases stays manual. |
 
 All three set **`closePrevRun: true`**, so each firing closes the prior run instead of stacking open incidents forever.
@@ -190,7 +190,7 @@ Every Guardian operator command is a War Room automation you run with `!guardian
 | `!guardian-probe-model [max_probe_tokens=] [output_reserve=] [safety_margin=]` | Empirically calibrates the enabled model (chars/token, context window, tools, structured output) and recommends a `max_input_tokens`. Appends one history record; changes nothing until `!GuardianModelProfileUpdate` (or the daily `GuardianModelAdaptation` job) saves it to `guardian_model_profile`. **Billable**. | Read-only | Operator |
 | `!guardian-plan [incident_id=<id>]` | One plan-only LLM turn (`tool_choice=none`, no tools) proposing an investigation plan; posts it as a War Room note. **Billable** (own ledger bucket; needs a working GuardianLLM instance). | Read-only\* | Operator |
 | `!guardian-compact [keep_recent=<n>]` | Force-summarizes older loop turns into a checkpoint, keeping the newest `keep_recent` (default 10) verbatim. **Billable**; needs an active loop. | Mutating | Operator |
-| `!guardian-chat message="<text>" [incident_id=<id>]` | Analyst → agent. Queues a message onto this incident's loop, drained on the next tick (~15s). Answers an `ask-analyst` question and can re-open a concluded run. | Mutating | Operator |
+| `!guardian-chat message="<text>" [incident_id=<id>]` | Analyst → agent. Adds a message to this incident's session inbox; the session adds it to the transcript at its next pass. Answers an `ask-analyst` question. A session that has ended records the message and the answer says how to continue it (`Guardian Resume Session` on XSOAR 6). | Mutating | Operator |
 | `!guardian-approve approval_id=<id> [confirm=CONFIRM] [reason=] [actor=]` | Approves a pending `require_approval` action/plan; the next tick re-dispatches it through `GuardianToolBridge` with a single-use token and executes it **exactly once**. Credential-tier needs `confirm=CONFIRM` (typed exactly). | Mutating | Operator only |
 | `!guardian-deny approval_id=<id> [reason="<text>"]` | Denies a pending approval — nothing ever executes for that `approval_id`; the reason is fed to the model verbatim next tick. | Mutating | Operator only |
 | `!guardian-killswitch state=on\|off [reason=] [actor=]` | `on` halts all tool dispatch within one poll cycle (checked at each tick + before every bridge dispatch) and stops new intake; `off` resumes. Rejects `actor=agent`. | Mutating | Operator only |
@@ -204,7 +204,7 @@ Any state-changing agent tool call (e.g. `setList`) is parked by `GuardianToolBr
 
 ### Answering the agent (`guardian-chat`)
 
-When the agent pauses on `GuardianAskAnalyst`, reply with `!guardian-chat message="…"`; the text is folded into the transcript as `[Analyst]: …` before the next model turn. It is investigation-scoped — `incident_id` must match the current incident. `guardian-chat` can re-open a concluded run, but re-arming ticking may still require re-running the `GuardianAgentLoop` playbook (the command's output says so when that applies).
+When the agent pauses on `GuardianAskAnalyst`, reply with `!guardian-chat message="…"`; the text is folded into the transcript as `[Analyst]: …` before the next model turn. It is investigation-scoped — `incident_id` must match the current incident. If the session has already ended, the message is recorded but the session is not running; the command's answer says how to continue it (on XSOAR 6 run the playbook `Guardian Resume Session`). With no session it asks you to start one first. `!guardian-stop` stops a session.
 
 ---
 

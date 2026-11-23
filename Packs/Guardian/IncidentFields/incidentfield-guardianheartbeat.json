@@ -1,0 +1,16 @@
+{
+    "id": "incident_guardianheartbeat",
+    "version": -1,
+    "cliName": "guardianheartbeat",
+    "name": "Guardian Heartbeat",
+    "type": "date",
+    "group": 0,
+    "hidden": false,
+    "associatedToAll": true,
+    "systemAssociatedTypes": null,
+    "unmapped": false,
+    "content": true,
+    "system": false,
+    "fromVersion": "6.10.0",
+    "isReadOnly": false
+}

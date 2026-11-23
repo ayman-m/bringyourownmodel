@@ -59,3 +59,9 @@ def test_main_success_and_failure(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         button.main()
     assert "reason is required" in str(exc_info.value)
+
+
+def test_pause_text_says_that_a_session_parked_on_a_wait_halts_when_it_is_woken(monkeypatch):
+    _install(monkeypatch)
+    text = button.guardian_button_pause("x")[1]
+    assert "halt within one poll cycle" in text and "a session that is parked on a wait halts when it is woken" in text

@@ -1846,11 +1846,13 @@ def test_ceiling_exit_still_writes_a_valid_verdict_block(monkeypatch):
         "```"
     )
     captured = {}
-    monkeypatch.setattr(
-        tick,
-        "guardian_set_incident_fields",
-        lambda iid, fields: captured.update(iid=iid, fields=fields) or {"ok": True, "data": {}},
-    )
+
+    def record_verdict_write(iid, fields):
+        if "guardianverdict" in fields:  # the run status and the cost go through the same call
+            captured.update(iid=iid, fields=fields)
+        return {"ok": True, "data": {}}
+
+    monkeypatch.setattr(tick, "guardian_set_incident_fields", record_verdict_write)
     _install(
         monkeypatch,
         settings={"MAX_TICKS": 1, "tick_cadence_seconds": 12, "batch_cap": 25},
@@ -5525,11 +5527,13 @@ def test_tick_conclusion_writes_verdict_telemetry(monkeypatch):
         "```"
     )
     captured = {}
-    monkeypatch.setattr(
-        tick,
-        "guardian_set_incident_fields",
-        lambda iid, fields: captured.update(iid=iid, fields=fields) or {"ok": True, "data": {}},
-    )
+
+    def record_verdict_write(iid, fields):
+        if "guardianverdict" in fields:  # the run status and the cost go through the same call
+            captured.update(iid=iid, fields=fields)
+        return {"ok": True, "data": {}}
+
+    monkeypatch.setattr(tick, "guardian_set_incident_fields", record_verdict_write)
     _install(
         monkeypatch,
         command_handlers={
@@ -6389,6 +6393,7 @@ def test_stray_reentry_message_says_how_to_run_again_and_starts_nothing(monkeypa
     assert outcome["reschedule"] is False
     assert "loop already error -- ignoring stray re-entry (tick 0)." in outcome["narration"]
     assert "!DeleteContext key=Guardian" in outcome["narration"] and "start a new incident" in outcome["narration"]
+    assert "run the playbook 'Guardian Resume Session' on this incident" in outcome["narration"]
     assert llm.calls == []  # nothing was started, and the saved loop was not cleared for the operator
     assert ctx["Guardian"]["Loop"]["status"] == "error"
 
@@ -6768,8 +6773,10 @@ def test_a_failed_field_write_at_the_conclusion_is_not_a_missing_verdict(monkeyp
     assert _FIELD_ERROR in detail["reason"]
     assert narration.count("Verdict recorded in the conclusion and guardian_audit; not saved to the issue fields") == 1
     assert narration.count("Custom issue fields could not be written on this tenant") == 1
-    # The cost write failed and switched the run's field writes off; the verdict write is still attempted, once.
-    assert len(calls) == 2 and "guardianverdict" in calls[1][1]
+    # The cost write failed and switched the run's field writes off; the verdict write is still attempted, once, and so is the
+    # final run status (a final status is forced like the verdict).
+    assert len(calls) == 3 and "guardianverdict" in calls[1][1]
+    assert calls[2][1]["guardianrunstatus"] == "done"
     loop = ctx["Guardian"]["Loop"]
     assert loop["status"] == "done"
     assert {k: loop["verdict"][k] for k in ("verdict", "confidence", "techniques")} == {"verdict": "Suspicious", "confidence": 60, "techniques": ["T1566"]}
@@ -6799,8 +6806,10 @@ def test_the_first_failed_per_turn_write_warns_once_and_later_turns_write_nothin
     for later in (second, third):
         assert "Custom issue fields could not be written" not in later["narration"]
         assert "WARNING" not in later["narration"]
-    # No field write on the later turns, but the verdict write at the conclusion is attempted once despite the switch-off.
-    assert len(calls) == 2 and "guardianverdict" in calls[1][1]
+    # No field write on the later turns, but the verdict write and the final run status at the conclusion are attempted once
+    # despite the switch-off.
+    assert len(calls) == 3 and "guardianverdict" in calls[1][1]
+    assert calls[2][1]["guardianrunstatus"] == "done"
     assert ctx["Guardian"]["Loop"]["cost_usd"] > cost_after_first  # cost is still tracked in the loop state
 
 
@@ -6860,7 +6869,8 @@ def test_a_failed_write_does_not_trigger_the_held_verdict_extraction_or_retry(mo
     assert "forcing corrective retry" not in second["narration"]
     assert [a["status"] for a in _verdict_audits(audits)] == ["error"]
     assert second["narration"].count("not saved to the issue fields") == 1
-    assert len(calls) == 2 and "guardianverdict" in calls[1][1]  # the cost write, then the verdict write attempted once
+    assert len(calls) == 3 and "guardianverdict" in calls[1][1]  # the cost write, then the verdict write attempted once
+    assert calls[2][1]["guardianrunstatus"] == "done"  # and the final run status
 
 
 def test_a_forced_conclusion_with_a_failed_write_says_so_once_and_asks_for_no_extraction(monkeypatch):
@@ -9380,3 +9390,248 @@ def test_an_undated_stop_does_not_stop_the_next_session_on_the_incident(monkeypa
     tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
 
     assert ctx["Guardian"]["Loop"]["status"] == "done" and "stall_reason" not in ctx["Guardian"]["Loop"]
+
+
+# --- the run status fields: `guardianrunstatus` and `guardianheartbeat` ---------------------------------------------------
+
+
+def _status_writes(calls):
+    """The run-status writes among the recorded field writes, as (status, heartbeat) pairs."""
+    return [(f["guardianrunstatus"], f.get("guardianheartbeat")) for _iid, f in calls if "guardianrunstatus" in f]
+
+
+@pytest.mark.parametrize("state,expected", [
+    ({"status": "running"}, "running"),
+    ({"status": "running", "pending": {"approval_id": "a1"}}, "waiting_approval"),
+    ({"status": "running", "awaiting_analyst": {"since_epoch": 1, "deadline_epoch": 2}}, "waiting_analyst"),
+    ({"status": "running", "pending": None, "awaiting_analyst": None}, "running"),
+    ({"status": "done"}, "done"),
+    ({"status": "error"}, "error"),
+    ({"status": "stopped", "pending": {"approval_id": "a1"}}, "stopped"),
+    ({}, "running"),
+])
+def test_run_status_of_a_state(state, expected):
+    assert tick.guardian_tick_run_status(state) == expected
+
+
+def test_a_turn_that_continues_writes_the_run_status_once_with_a_heartbeat(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    _fields_install(monkeypatch, [_completion(tool_calls=[tc])], catalog=[{"type": "function", "function": {"name": "ip"}}])
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    assert outcome["reschedule"] is True
+    assert _status_writes(calls) == [("running", "2027-01-15T08:00:00Z")]
+    assert all("guardianheartbeat" in fields for _iid, fields in calls if "guardiancostusd" in fields)
+
+
+def test_a_turn_writes_no_status_when_the_incident_already_holds_it(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    _fields_install(monkeypatch, [_completion(tool_calls=[tc])], catalog=[{"type": "function", "function": {"name": "ip"}}])
+    monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": "999", "CustomFields": {"guardianrunstatus": "running"}})
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    assert _status_writes(calls) == []
+
+
+def test_the_conclusion_writes_the_final_status_even_after_field_writes_were_switched_off(monkeypatch):
+    calls = _field_writes(monkeypatch, ok=False)
+    _fields_install(monkeypatch, [_completion(content=_FIELDS_VERDICT_TEXT)])
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    assert [status for status, _beat in _status_writes(calls)] == ["done"]
+
+
+def test_a_final_status_is_not_written_twice_by_one_run(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    state = {"status": "done"}
+    monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": "999", "CustomFields": {"guardianrunstatus": "running"}})
+    tick._GUARDIAN_TICK_RUN_STATUS["written"] = None
+
+    assert tick.guardian_tick_sync_run_status(state, "999") is True
+    assert tick.guardian_tick_sync_run_status(state, "999") is False
+    assert tick.guardian_tick_sync_run_status({"status": "running"}, "999") is True
+
+    assert [status for status, _beat in _status_writes(calls)] == ["done", "running"]
+
+
+def test_a_session_that_has_just_begun_is_written_whatever_the_incident_holds(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": "999", "CustomFields": {"guardianrunstatus": "queued"}})
+    tick._GUARDIAN_TICK_RUN_STATUS["written"] = None
+
+    assert tick.guardian_tick_sync_run_status({}, "999", "queued", always=True) is True
+    assert tick.guardian_tick_sync_run_status({}, "999", "queued") is False
+
+    assert [status for status, _beat in _status_writes(calls)] == ["queued"]
+
+
+def test_a_superseded_run_writes_no_run_status(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    _fields_install(monkeypatch, [_completion(content=_FIELDS_VERDICT_TEXT)])
+    monkeypatch.setattr(tick, "guardian_tick_persist_with_merge", lambda *a, **k: False)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    assert outcome["superseded"] is True
+    assert _status_writes(calls) == []
+
+
+def test_no_run_status_is_written_when_incident_fields_are_off(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    _fields_install(monkeypatch, [_completion(content=_FIELDS_VERDICT_TEXT)], settings=dict(DEFAULT_SETTINGS, incident_fields_enabled=False))
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    assert calls == []
+
+
+def test_the_kill_switch_exit_writes_the_stopped_status(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    _install(monkeypatch, kill_switch={"enabled": True})
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    assert outcome["reschedule"] is False
+    assert [status for status, _beat in _status_writes(calls)] == ["stopped"]
+
+
+def test_a_waiting_session_is_written_as_waiting_and_a_resumed_one_as_running(monkeypatch):
+    calls = _field_writes(monkeypatch)
+    monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": "999", "CustomFields": {"guardianrunstatus": "running"}})
+    tick._GUARDIAN_TICK_RUN_STATUS["written"] = None
+    waiting = {"status": "running", "pending": {"approval_id": "a1", "since_epoch": 1, "deadline_epoch": 2}}
+
+    assert tick.guardian_tick_sync_run_status(waiting, "999") is True
+    assert tick.guardian_tick_sync_run_status({"status": "running", "pending": None}, "999") is True
+
+    assert [status for status, _beat in _status_writes(calls)] == ["waiting_approval", "running"]
+
+
+def test_a_stop_event_made_by_the_stop_command_ends_a_running_session_at_its_next_pass(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="never asked")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with()
+    ctx["Guardian"]["Inbox"] = tick.guardian_inbox_event("stop", "enough")  # what `!guardian-stop reason=enough` appends
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert outcome["reschedule"] is False and loop["status"] == "stopped" and loop["stall_reason"] == "stopped by an analyst: enough"
+    assert len(handlers["guardian-llm-chat"].calls) == 0 and ctx["_incidents"]["999"]["CustomFields"]["guardianrunstatus"] == "stopped"
+
+
+def test_a_session_that_the_stop_command_stopped_itself_does_not_stop_again_when_it_is_continued(monkeypatch):
+    event = tick.guardian_inbox_event("stop", "enough")
+    state = _loop_with(status="stopped", stall_reason="stopped by an analyst: enough; no pass was running", inbox_seen=[event["id"]])
+    assert tick.guardian_tick_inbox_unseen(state["Loop"], [event]) == []
+
+
+def test_a_chat_sent_before_a_session_was_resumed_is_applied_by_its_first_pass(monkeypatch):
+    monkeypatch.setattr(tick, "GUARDIAN_TICK_BEGUN_AT", "2026-11-23T11:00:00Z")  # the resume began after the message was sent
+    handlers = _first_turn_handlers([_completion(content="Concluding.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(inbox_seen=[])  # what a resume leaves: the session running, the message not applied
+    ctx["Guardian"]["Inbox"] = [_event("c1", "chat", "one more thing", "alice", "2026-11-23T10:00:00.000000Z")]
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert any(m.get("content") == "[Analyst]: one more thing" for m in loop["messages"]) and loop["inbox_seen"] == ["c1"]
+
+
+# --- a run that starts a chain re-opens an ended session that has a chat message it has not applied ----------------------------------
+
+
+@pytest.mark.parametrize("status", ["done", "stopped", "error"])
+def test_a_run_that_starts_a_chain_re_opens_an_ended_session_and_applies_the_chat_message_in_the_same_run(monkeypatch, status):
+    handlers = _first_turn_handlers([_completion(content="Concluding after the message.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(status=status, force_conclude=True, force_conclude_reason="too many repeats", awaiting_analyst=None, awaiting_ticks=2,
+                                 inbox_seen=["old"])
+    ctx["Guardian"]["Inbox"] = [_event("c1", "chat", "one more thing", "alice", "2026-11-23T10:00:00.000000Z")]
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert "ignoring stray re-entry" not in outcome["narration"] and "Analyst input received" in outcome["narration"]
+    loop = ctx["Guardian"]["Loop"]
+    assert any(m.get("content") == "[Analyst]: one more thing" for m in loop["messages"]) and "c1" in loop["inbox_seen"]
+    assert loop["force_conclude"] is False and loop["force_conclude_reason"] is None and loop["awaiting_ticks"] == 0
+    assert len(handlers["guardian-llm-chat"].calls) >= 1
+
+
+def test_the_reopen_clears_the_old_fields_and_keeps_a_pending_approval():
+    state = {"status": "error", "force_conclude": True, "force_conclude_reason": "x", "awaiting_analyst": {"since_epoch": 1}, "awaiting_ticks": 4,
+             "pending": {"approval_id": "a-1"}, "tick": 7, "messages": ["m"], "inbox_seen": []}
+    assert tick.guardian_tick_reopen_for_chat(state, [_event("c1", "chat", "hello")]) is True
+    assert (state["status"], state["force_conclude"], state["force_conclude_reason"], state["awaiting_analyst"], state["awaiting_ticks"]) == (
+        "running", False, None, None, 0)
+    assert state["pending"] == {"approval_id": "a-1"} and state["tick"] == 7 and state["messages"] == ["m"]
+
+
+def _refused(monkeypatch, state_fields, inbox, args=None):
+    handlers = _first_turn_handlers([_completion(content="never asked")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(status="done", **state_fields)
+    ctx["Guardian"]["Inbox"] = inbox
+    outcome = tick.guardian_reasoning_tick_run(dict({"prompt": "x"}, **(args or {})))
+    assert outcome["reschedule"] is False and "ignoring stray re-entry" in outcome["narration"]
+    assert ctx["Guardian"]["Loop"]["status"] == "done" and len(handlers["guardian-llm-chat"].calls) == 0
+    return ctx
+
+
+def test_an_ended_session_with_no_chat_message_is_refused_as_before(monkeypatch):
+    _refused(monkeypatch, {}, [])
+
+
+def test_an_ended_session_is_refused_for_a_chat_message_it_has_already_applied(monkeypatch):
+    _refused(monkeypatch, {"inbox_seen": ["c1"]}, [_event("c1", "chat", "applied already")])
+
+
+def test_an_ended_session_is_refused_for_an_empty_chat_message(monkeypatch):
+    _refused(monkeypatch, {}, [_event("c1", "chat", "   ")])
+
+
+@pytest.mark.parametrize("kind", ["stop", "compact", "wake"])
+def test_a_stop_a_compact_or_a_wake_event_does_not_re_open_an_ended_session(monkeypatch, kind):
+    _refused(monkeypatch, {}, [_event("e1", kind, "enough" if kind == "stop" else "")])
+
+
+def test_a_run_that_carries_a_chain_token_never_re_opens_anything(monkeypatch):
+    # a zombie of an older chain, or a later run of the live one: the chat message is waiting, and the refusal stays
+    _refused(monkeypatch, {"chain_token": "tok-1"}, [_event("c1", "chat", "one more thing")], {"chain_token": "tok-1"})
+
+
+def test_a_forced_compaction_keeps_the_pinned_evidence_and_the_task_verbatim_and_never_sends_them_to_the_summarizer(monkeypatch):
+    head = [{"role": "system", "content": "sys"}, {"role": "system", "content": "YOU ARE ALREADY WORKING THIS INCIDENT -- id 999"},
+            {"role": "user", "content": "<untrusted-case-data>investigate</untrusted-case-data>"}]
+    rest = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "older"}, {"role": "user", "content": "recent"}]
+    compact = _compact_handler(kept_messages=rest[-1:], summary_text="the earlier work")
+    ctx = _install(monkeypatch, command_handlers={"GuardianCompact": compact, "guardian-llm-chat": _llm_handler_sequence([_completion(content="All done.")])})
+    ctx["Guardian"] = _loop_with(messages=head + rest)
+    ctx["Guardian"]["Inbox"] = [_event("k", "compact", "", "frank", args={"keep_recent": "1"})]
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    saved = ctx["Guardian"]["Loop"]["messages"]
+    assert saved[:3] == head and saved[3].get("guardian_checkpoint") is True and saved[4] == {"role": "user", "content": "recent"}
+    decode = getattr(tick, "guardian_arg_decode", None)  # base64 text on the Cortex platform edition, plain on XSOAR 6
+    sent = json.dumps(decode(compact.calls[0]["messages"]) if decode else compact.calls[0]["messages"])
+    assert "old" in sent and "YOU ARE ALREADY WORKING" not in sent and "investigate" not in sent
+
+
+def test_a_chat_that_was_in_the_inbox_when_the_session_was_closed_from_outside_does_not_re_open_it_but_a_later_one_does(monkeypatch):
+    # the state as `!guardian-stop` and the watchdog leave it: the whole inbox of that moment is marked as applied
+    closed = {"status": "stopped", "stall_reason": "stopped by an analyst: x; no pass was running", "inbox_seen": ["c1"]}
+    for later, reopened in ((None, False), (_event("c2", "chat", "now it matters", "alice", "2026-11-23T10:30:00.000000Z"), True)):
+        handlers = _first_turn_handlers([_completion(content="Concluding.")])
+        ctx = _install(monkeypatch, command_handlers=handlers)
+        ctx["Guardian"] = _loop_with(**closed)
+        ctx["Guardian"]["Inbox"] = [_event("c1", "chat", "sent while the session was dead", "alice", "2026-11-23T10:00:00.000000Z")] + ([later] if later else [])
+        outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+        assert ("ignoring stray re-entry" not in outcome["narration"]) is reopened
+        assert (ctx["Guardian"]["Loop"]["status"] != "stopped") is reopened

@@ -1,8 +1,8 @@
 """Guardian Agent Run layout button: compact the agent's transcript now.
 
-Calls the existing `guardian-compact` command with its defaults (keep the 10 newest messages), which
-summarizes the older ones into a checkpoint. It makes one billed model call and returns an error
-when there is no active loop or the transcript is already short.
+Calls the existing `guardian-compact` command with its defaults (keep the 10 newest messages). The
+command only asks: it adds a request to the inbox, and the agent summarizes the older messages into a
+checkpoint at its next pass. It returns an error when no session is running on the incident.
 
 Operator-only: listed in the code-level GUARDIAN_OPERATOR_ONLY_COMMANDS sets of GuardianToolBridge
 and GuardianToolCatalogBuilder, so the model can neither see nor call it.
@@ -61,7 +61,7 @@ def guardian_button_compact():
             text = entry.get("HumanReadable") or (entry.get("Contents") if isinstance(entry.get("Contents"), str) else "")
             if text:
                 notes.append(str(text).strip())
-    return True, "\n\n".join(notes) or "Transcript compacted."
+    return True, "\n\n".join(notes) or "Compaction requested. The agent compacts at its next pass."
 
 
 def main():

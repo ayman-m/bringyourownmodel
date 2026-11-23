@@ -1,8 +1,8 @@
 args: []
 comment: >-
-  Guardian Agent Run layout button. Compacts this run's transcript now through the existing `guardian-compact`
-  command, which summarizes the older messages into a checkpoint and keeps the newest ten. It makes one billed
-  model call and reports an error when there is no active loop or the transcript is already short.
+  Guardian Agent Run layout button. Asks the agent to compact this run's transcript through the existing `guardian-compact`
+  command: the request goes to the session's inbox and the agent summarizes the older messages into a checkpoint, keeping
+  the newest ten, at its next pass. It reports an error when no session is running on the incident.
   Operator-only: the agent cannot call it.
 commonfields:
   id: GuardianButtonCompact
