@@ -295,6 +295,56 @@ def test_a_failed_poll_is_reported(tenant):
     assert "Query id not found" in xql.guardian_xql_run("identity_activity", {"identity": "a"}, **NO_SLEEP)["error"]
 
 
+def test_a_query_answered_by_a_healthy_and_a_stale_instance_still_returns_the_rows(tenant, monkeypatch):
+    """Two instances answer the same command: the healthy one has the rows, the stale one returns a red entry."""
+    fake = tenant(reply=REPLY)
+    healthy = fake
+
+    def two_instances(command, args):
+        entries = healthy(command, args)
+        if command == "xdr-xql-generic-query":
+            entries = entries + [{"Type": 4, "Brand": "ExampleBrand", "ModuleName": "example_stale", "Contents": "Login failed: 401"}]
+        return entries
+
+    monkeypatch.setattr(xql.demisto, "executeCommand", two_instances)
+    out = xql.guardian_xql_run("identity_activity", {"identity": "alice@example.test"})
+    assert "error" not in out and out["number_of_results"] == 2 and out["rows"][0]["operation_name"] == "a"
+
+
+def test_the_result_says_which_instances_failed_next_to_the_rows(tenant, monkeypatch):
+    fake = tenant(reply=REPLY)
+    fake_token = "xo" "xb-1234567890abcdefghij"
+
+    def two_instances(command, args):
+        entries = fake(command, args)
+        if command == "xdr-xql-generic-query":
+            entries = entries + [{"Type": 4, "Brand": "ExampleBrand", "ModuleName": "example_stale",
+                                  "Contents": "Login failed: 401 token " + fake_token}]
+        return entries
+
+    monkeypatch.setattr(xql.demisto, "executeCommand", two_instances)
+
+    out = xql.guardian_xql_run("identity_activity", {"identity": "alice@example.test"})
+
+    note = out["partial_errors_note"]
+    assert note.startswith("1 instance(s) failed") and "[ExampleBrand/example_stale] Login failed: 401" in note
+    assert fake_token not in note and len(note) < 450 and "\n" not in note
+    assert out["number_of_results"] == 2 and "error" not in out
+    assert note in xql.guardian_xql_readable(out)
+
+
+def test_a_clean_answer_has_no_partial_errors_note(tenant):
+    tenant(reply=REPLY)
+    out = xql.guardian_xql_run("identity_activity", {"identity": "alice@example.test"})
+    assert "partial_errors_note" not in out and "failed" not in xql.guardian_xql_readable(out)
+
+
+def test_a_query_with_only_failed_instances_is_still_a_failure(tenant):
+    tenant(error="Login failed: 401")
+    out = xql.guardian_xql_run("identity_activity", {"identity": "alice@example.test"})
+    assert "Login failed: 401" in out["error"]
+
+
 def test_execution_id_fetches_without_starting_a_query(tenant):
     fake = tenant(reply=REPLY, results=[REPLY])
     out = xql.guardian_xql_run("", {}, execution_id="1111_inv", **NO_SLEEP)

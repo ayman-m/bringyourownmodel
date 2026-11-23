@@ -542,6 +542,38 @@ def test_write_still_writes_war_room_note_when_list_read_fails(monkeypatch):
     assert result["data"]["list_warning"] is not None
     assert errors and "internal server error" in errors[0]
     assert add_entries_sink["calls"] == 1  # the note still went out
+    assert result["data"]["list_saved"] is False  # the caller that owns the run counts this loss
+
+
+def test_write_reports_list_saved_true_when_the_row_reached_the_list(monkeypatch):
+    _install_happy_path(monkeypatch)
+
+    result = gaw.guardian_audit_write(action="ip", status="ok")
+
+    assert result["ok"] is True
+    assert result["data"]["list_saved"] is True
+
+
+def test_write_reports_list_saved_false_when_the_list_write_fails_and_still_succeeds(monkeypatch):
+    add_entries_sink = {}
+    handlers = {
+        "GetTime": lambda args: [{"Type": 1, "Contents": "2026-07-04T12:00:00Z"}],
+        "getList": lambda args: [{"Type": 1, "Contents": "[]"}],
+        "setList": lambda args: [{"Type": 4, "Contents": "could not save the list"}],
+        "addEntries": _capturing_add_entries_handler(add_entries_sink),
+    }
+    monkeypatch.setattr(gaw.demisto, "executeCommand", _multi_command_stub(handlers))
+    monkeypatch.setattr(gaw.demisto, "context", lambda: {})
+    monkeypatch.setattr(gaw.demisto, "setContext", lambda path, value: {"status": True})
+    monkeypatch.setattr(gaw.demisto, "incident", lambda: {"id": "test-incident-1"})
+    monkeypatch.setattr(gaw.demisto, "error", lambda *a: None)
+
+    result = gaw.guardian_audit_write(action="ip", status="ok")
+
+    assert result["ok"] is True
+    assert result["data"]["list_saved"] is False
+    assert "could not save the list" in result["data"]["list_warning"]
+    assert add_entries_sink["calls"] == 1
 
 
 # --- defensive self-bootstrap on a missing List (RUNTIME-MUTABLE LISTS ARE

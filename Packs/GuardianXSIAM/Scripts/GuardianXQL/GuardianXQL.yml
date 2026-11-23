@@ -137,6 +137,9 @@ outputs:
 - contextPath: Guardian.XQL.status
   description: SUCCESS, PENDING (still running) or the platform's failure status.
   type: String
+- contextPath: Guardian.XQL.partial_errors_note
+  description: Set only when some integration instances answering the query command failed while another one returned the rows - the count and the failures, scrubbed.
+  type: String
 script: '-'
 system: false
 tags: []

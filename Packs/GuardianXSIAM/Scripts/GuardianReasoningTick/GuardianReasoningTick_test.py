@@ -6378,7 +6378,8 @@ def test_a_failed_field_write_at_the_conclusion_is_not_a_missing_verdict(monkeyp
     assert _FIELD_ERROR in detail["reason"]
     assert narration.count("Verdict recorded in the conclusion and guardian_audit; not saved to the issue fields") == 1
     assert narration.count("Custom issue fields could not be written on this tenant") == 1
-    assert len(calls) == 1  # only the first (cost) write was tried; the verdict write was skipped after it failed
+    # The cost write failed and switched the run's field writes off; the verdict write is still attempted, once.
+    assert len(calls) == 2 and "guardianverdict" in calls[1][1]
     loop = ctx["Guardian"]["Loop"]
     assert loop["status"] == "done"
     assert {k: loop["verdict"][k] for k in ("verdict", "confidence", "techniques")} == {"verdict": "Suspicious", "confidence": 60, "techniques": ["T1566"]}
@@ -6408,7 +6409,8 @@ def test_the_first_failed_per_turn_write_warns_once_and_later_turns_write_nothin
     for later in (second, third):
         assert "Custom issue fields could not be written" not in later["narration"]
         assert "WARNING" not in later["narration"]
-    assert len(calls) == 1  # no field write at all on the later turns
+    # No field write on the later turns, but the verdict write at the conclusion is attempted once despite the switch-off.
+    assert len(calls) == 2 and "guardianverdict" in calls[1][1]
     assert ctx["Guardian"]["Loop"]["cost_usd"] > cost_after_first  # cost is still tracked in the loop state
 
 
@@ -6468,7 +6470,7 @@ def test_a_failed_write_does_not_trigger_the_held_verdict_extraction_or_retry(mo
     assert "forcing corrective retry" not in second["narration"]
     assert [a["status"] for a in _verdict_audits(audits)] == ["error"]
     assert second["narration"].count("not saved to the issue fields") == 1
-    assert len(calls) == 1
+    assert len(calls) == 2 and "guardianverdict" in calls[1][1]  # the cost write, then the verdict write attempted once
 
 
 def test_a_forced_conclusion_with_a_failed_write_says_so_once_and_asks_for_no_extraction(monkeypatch):
@@ -6534,6 +6536,349 @@ def test_field_write_helper_statuses(monkeypatch):
     again = _field_writes(monkeypatch, ok=True)
     assert tick.guardian_tick_field_write(state, "7", {"x": 1}) == ("error", "rest down")
     assert again == []  # once off, never tried again in this run
+
+
+# --- field writes: a failure that can pass does not switch the verdict off ---------------------------------------
+
+
+def _field_write_script(monkeypatch, outcomes):
+    """Field writes that answer from `outcomes` in turn: ``None`` is a success, ``"lock"`` a retryable failure,
+    anything else a permanent failure with that text. Returns the list of calls."""
+    calls = []
+    remaining = list(outcomes)
+
+    def fake(incident_id, fields):
+        calls.append(dict(fields))
+        outcome = remaining.pop(0)
+        if outcome is None:
+            return {"ok": True, "data": {}}
+        return {"ok": False, "error": "errOptimisticLock" if outcome == "lock" else outcome, "retryable": outcome == "lock"}
+
+    monkeypatch.setattr(tick, "guardian_set_incident_fields", fake)
+    return calls
+
+
+def test_a_retryable_field_write_failure_does_not_switch_writes_off(monkeypatch):
+    calls = _field_write_script(monkeypatch, ["lock", None])
+    state = {}
+
+    assert tick.guardian_tick_field_write(state, "7", {"guardiancostusd": 1})[0] == "error"
+    assert not state.get("field_writes_off") and state["field_write_failures"] == 1
+    assert tick.guardian_tick_field_write(state, "7", {"guardiancostusd": 2}) == ("ok", "")  # the next write was tried
+    assert state["field_write_failures"] == 0 and len(calls) == 2
+
+
+def test_three_failed_field_writes_in_a_row_switch_writes_off(monkeypatch):
+    calls = _field_write_script(monkeypatch, ["lock", "lock", "lock", None])
+    state = {}
+
+    assert tick.guardian_tick_field_write(state, "7", {"a": 1})[0] == "error"
+    assert tick.guardian_tick_field_write(state, "7", {"a": 2})[0] == "error"
+    assert not state.get("field_writes_off")
+    assert tick.guardian_tick_field_write(state, "7", {"a": 3}) == ("error", "errOptimisticLock")
+    assert state["field_writes_off"] is True and state["field_writes_off_reason"] == "errOptimisticLock"
+    assert tick.guardian_tick_field_write(state, "7", {"a": 4})[0] == "error"
+    assert len(calls) == 3  # once off, no further attempt
+
+
+def test_a_success_resets_the_count_of_failed_field_writes(monkeypatch):
+    _field_write_script(monkeypatch, ["lock", "lock", None, "lock", "lock"])
+    state = {}
+
+    for _ in range(5):
+        tick.guardian_tick_field_write(state, "7", {"a": 1})
+
+    assert not state.get("field_writes_off") and state["field_write_failures"] == 2
+
+
+def test_a_permanent_field_write_failure_switches_writes_off_at_once(monkeypatch):
+    calls = _field_write_script(monkeypatch, ["field not associated with this incident type", None])
+    state = {}
+
+    assert tick.guardian_tick_field_write(state, "7", {"a": 1})[0] == "error"
+    assert state["field_writes_off"] is True
+    assert tick.guardian_tick_field_write(state, "7", {"a": 2})[0] == "error"
+    assert len(calls) == 1
+
+
+def test_the_forced_write_is_attempted_once_after_a_switch_off_and_does_not_re_enable_writes(monkeypatch):
+    calls = _field_write_script(monkeypatch, [None, "still broken"])
+    state = {"field_writes_off": True, "field_writes_off_reason": "earlier failure"}
+
+    assert tick.guardian_tick_field_write(state, "7", {"guardianverdict": "Benign"}, force=True) == ("ok", "")
+    assert state["field_writes_off"] is True  # the other writes stay off
+    assert tick.guardian_tick_field_write(state, "7", {"guardianverdict": "Benign"}, force=True) == ("error", "still broken")
+    assert state["field_writes_off_reason"] == "earlier failure"
+    assert len(calls) == 2
+
+
+def test_the_forced_write_still_honours_the_setting_that_turns_field_writes_off(monkeypatch):
+    calls = _field_write_script(monkeypatch, [None])
+    state = {"incident_fields_enabled": False}
+
+    assert tick.guardian_tick_field_write(state, "7", {"a": 1}, force=True)[0] == "skipped"
+    assert calls == []
+
+
+def test_the_verdict_is_written_after_the_cost_writes_were_switched_off(monkeypatch):
+    calls = _field_write_script(monkeypatch, [None])
+    monkeypatch.setattr(tick, "guardian_execute", lambda command, args: {"ok": True, "data": [], "error": None})
+    state = {"field_writes_off": True, "field_writes_off_reason": "earlier failure"}
+    parsed = {"verdict": "Benign", "confidence": 80, "techniques": [], "summary": _VALID_SUMMARY}
+
+    assert tick.guardian_tick_write_parsed_verdict(parsed, "7", loop_state=state) is True
+
+    assert calls and calls[0]["guardianverdict"] == "Benign"
+    assert state["verdict_save"] == {"status": "ok", "reason": ""}
+
+
+def test_a_failed_verdict_write_after_a_switch_off_is_recorded_as_a_failed_write(monkeypatch):
+    _field_write_script(monkeypatch, ["still broken"])
+    audits = []
+    monkeypatch.setattr(tick, "guardian_execute", lambda command, args: audits.append(args) or {"ok": True, "data": [], "error": None})
+    state = {"field_writes_off": True, "field_writes_off_reason": "earlier failure"}
+    parsed = {"verdict": "Benign", "confidence": 80, "techniques": [], "summary": _VALID_SUMMARY}
+
+    assert tick.guardian_tick_write_parsed_verdict(parsed, "7", loop_state=state) is True
+
+    assert state["verdict_save"] == {"status": "error", "reason": "still broken"}
+    assert audits[0]["status"] == "error" and json.loads(audits[0]["detail"])["reason"] == "still broken"
+
+
+# --- lost cost and audit writes are counted and shown ------------------------------------------------------------
+
+
+def test_a_failed_cost_ledger_call_is_counted_in_the_loop_state(monkeypatch):
+    monkeypatch.setattr(tick, "guardian_execute", lambda command, args: {"ok": False, "error": "boom", "data": None})
+    state = {}
+    turn = {"kind": "message", "usage": {"total_tokens": 5}, "model": "m"}
+
+    assert tick.guardian_tick_charge_turn_cost(turn, "run-1", state, "trigger") == ""
+    assert tick.guardian_tick_charge_turn_cost(turn, "run-1", state, "trigger") == ""
+
+    assert state["cost_write_failures"] == 2 and not state.get("cost_usd")
+
+
+def test_a_successful_cost_ledger_call_does_not_count_a_failure(monkeypatch):
+    monkeypatch.setattr(tick, "guardian_set_incident_fields", lambda iid, fields: {"ok": True, "data": {}})
+    monkeypatch.setattr(
+        tick, "guardian_execute",
+        lambda command, args: {"ok": True, "data": [{"Contents": {"usd": 0.01, "tokens": {"total_tokens": 5}}}], "error": None},
+    )
+    state = {}
+
+    tick.guardian_tick_charge_turn_cost({"kind": "message", "usage": {}, "model": "m"}, "run-1", state, "trigger")
+
+    assert state["cost_usd"] == 0.01 and "cost_write_failures" not in state
+
+
+@pytest.mark.parametrize(
+    "audit_result, counted",
+    [
+        ({"ok": True, "data": [{"Contents": {"list_saved": False, "list_warning": "x"}}]}, 1),
+        ({"ok": True, "data": [{"Contents": {"list_saved": True}}]}, 0),
+        ({"ok": True, "data": [{"Contents": "an older GuardianAuditWrite answer"}]}, 0),
+        ({"ok": True, "data": []}, 0),
+        (None, 0),
+    ],
+)
+def test_an_audit_row_that_missed_the_list_is_counted(audit_result, counted):
+    state = {}
+
+    tick.guardian_tick_count_audit_write(state, audit_result)
+
+    assert state.get("audit_write_failures", 0) == counted
+
+
+def test_a_tool_call_whose_audit_row_missed_the_list_is_counted(monkeypatch):
+    bridge_contents = {
+        "tool_result": {"tool_call_id": "c1", "tool_name": "ip", "status": "ok", "ok": True, "result": {}, "error": None},
+        "audit": {"ok": True, "data": [{"Contents": {"list_saved": False}}], "error": None},
+    }
+    monkeypatch.setattr(tick, "guardian_execute", lambda command, args: {"ok": True, "data": [{"Contents": bridge_contents}], "error": None})
+    state = {}
+
+    result = tick.guardian_tick_dispatch_tool_call(_tool_call("c1", "ip", {"ip": "8.8.8.8"}), 1, "run-1", loop_state=state)
+
+    assert result["status"] == "ok" and state["audit_write_failures"] == 1
+
+
+def test_the_redispatch_of_an_approved_call_counts_an_audit_row_that_missed_the_list(monkeypatch):
+    bridge_contents = {
+        "tool_result": {"tool_call_id": "c1", "tool_name": "ip", "status": "ok", "ok": True, "result": {}, "error": None},
+        "audit": {"ok": True, "data": [{"Contents": {"list_saved": False}}], "error": None},
+    }
+    monkeypatch.setattr(tick, "guardian_execute", lambda command, args: {"ok": True, "data": [{"Contents": bridge_contents}], "error": None})
+    state = {}
+
+    tick.guardian_tick_redispatch_approved_tool({"approval_id": "a1", "tool_name": "ip", "tool_args": {}}, 1, "run-1", loop_state=state)
+    tick.guardian_tick_redispatch_plan_step({"tool_name": "ip", "tool_args": {}}, "p1", 0, 1, "run-1", loop_state=state)
+
+    assert state["audit_write_failures"] == 2
+
+
+def test_the_lost_writes_line_names_both_counts_and_is_absent_when_both_are_zero():
+    assert tick.guardian_tick_lost_writes_note({}) == ""
+    assert tick.guardian_tick_lost_writes_note({"cost_write_failures": 0, "audit_write_failures": 0}) == ""
+    both = tick.guardian_tick_lost_writes_note({"cost_write_failures": 2, "audit_write_failures": 1})
+    assert "cost ledger: 2" in both and "audit List: 1" in both and "\n" not in both
+    assert "cost ledger: 3, audit List: 0" in tick.guardian_tick_lost_writes_note({"cost_write_failures": 3})
+
+
+def _concluding_run(monkeypatch, audit_contents="ok", cost_ok=True):
+    monkeypatch.setattr(tick, "guardian_set_incident_fields", lambda iid, fields: {"ok": True, "data": {}})
+    monkeypatch.setattr(tick, "guardian_tick_conclusion_gaps", lambda *a, **k: ([], False))
+    handlers = {
+        "GuardianPromptBuilder": _prompt_builder_handler(),
+        "GuardianToolCatalogBuilder": _catalog_builder_handler([]),
+        "guardian-llm-chat": _llm_handler_sequence([_completion(content=_FIELDS_VERDICT_TEXT)]),
+        "GuardianAuditWrite": lambda args: [{"Type": 1, "Contents": audit_contents}],
+    }
+    if not cost_ok:
+        handlers["GuardianCostLedger"] = lambda args: [{"Type": 4, "Contents": "ledger unavailable"}]
+    _install(monkeypatch, command_handlers=handlers)
+    return tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+
+def test_the_concluding_narration_says_so_when_audit_rows_missed_the_list(monkeypatch):
+    outcome = _concluding_run(monkeypatch, audit_contents={"list_saved": False})
+
+    assert outcome["reschedule"] is False
+    assert "writes lost in this run -- cost ledger: 0, audit List: 1" in outcome["narration"]
+    assert outcome["loop_state"]["audit_write_failures"] == 1
+
+
+def test_the_concluding_narration_says_so_when_a_cost_write_failed(monkeypatch):
+    outcome = _concluding_run(monkeypatch, cost_ok=False)
+
+    assert "writes lost in this run -- cost ledger: 1, audit List: 0" in outcome["narration"]
+
+
+def test_the_concluding_narration_has_no_lost_writes_line_when_nothing_was_lost(monkeypatch):
+    outcome = _concluding_run(monkeypatch)
+
+    assert "writes lost" not in outcome["narration"]
+    assert not outcome["loop_state"].get("cost_write_failures") and not outcome["loop_state"].get("audit_write_failures")
+
+
+# --- never write a whole List after a read that failed or could not be parsed ------------------------------------
+
+
+def _list_read_stub(monkeypatch, getlist):
+    """`getlist(name)` answers the read of the List (an envelope); every other command is recorded."""
+    calls = []
+
+    def fake_execute(command, args, using=None):
+        calls.append((command, args))
+        if command == "getList":
+            return getlist(args["listName"])
+        if command == "GetTime":
+            return {"ok": True, "data": [{"Type": 1, "Contents": "2026-08-25T12:00:00Z"}], "error": None}
+        return {"ok": True, "data": [{"Type": 1, "Contents": "Done"}], "error": None}
+
+    monkeypatch.setattr(tick, "guardian_execute", fake_execute)
+    return calls
+
+
+def _read_failure(text):
+    return lambda name: {"ok": False, "error": text, "data": None, "retryable": False, "is_auth_error": False}
+
+
+def _read_ok(contents):
+    return lambda name: {"ok": True, "data": [{"Type": 1, "Contents": contents}], "error": None}
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        _read_failure("internal server error (500)"),
+        _read_failure("executeCommand raised for 'getList': timed out"),
+        _read_ok("this is not json"),
+        _read_ok(json.dumps({"not": "a list"})),
+        _read_ok("[1, 2"),
+    ],
+)
+def test_the_dropped_transcript_archive_is_never_written_after_a_failed_or_unparseable_read(monkeypatch, read):
+    calls = _list_read_stub(monkeypatch, lambda name: read(name))
+    state = {}
+
+    tick.guardian_tick_persist_dropped_transcript([{"role": "user", "content": "x"}], "run-1", 3, loop_state=state)
+    tick.guardian_tick_persist_dropped_transcript([{"role": "user", "content": "y"}], "run-1", 4, loop_state=state)
+
+    assert [c for c, _a in calls if c == "createList"] == []
+    assert state["archive_write_skipped"] == 2
+
+
+@pytest.mark.parametrize("blank", ["", "   \n", None])
+def test_a_blank_dropped_transcript_archive_is_empty_and_is_written(monkeypatch, blank):
+    """An operator who empties the List in the console must not switch the archive off: a blank List holds nothing to lose."""
+    calls = _list_read_stub(monkeypatch, lambda name: {"ok": True, "data": [{"Type": 1, "Contents": blank}], "error": None})
+    state = {}
+
+    tick.guardian_tick_persist_dropped_transcript([{"role": "user", "content": "x"}], "run-1", 3, loop_state=state)
+
+    created = [a for c, a in calls if c == "createList"]
+    assert len(created) == 1 and len(json.loads(created[0]["listData"])) == 1
+    assert "archive_write_skipped" not in state
+
+
+def test_the_dropped_transcript_archive_is_created_when_the_list_does_not_exist(monkeypatch):
+    calls = _list_read_stub(monkeypatch, _read_failure("Item not found (8) on list [guardian_dropped_transcript_archive]"))
+    state = {}
+
+    tick.guardian_tick_persist_dropped_transcript([{"role": "user", "content": "x"}], "run-1", 3, loop_state=state)
+
+    created = [a for c, a in calls if c == "createList"]
+    assert len(created) == 1 and len(json.loads(created[0]["listData"])) == 1
+    assert "archive_write_skipped" not in state
+
+
+def test_the_dropped_transcript_archive_keeps_its_rows_when_it_reads_fine(monkeypatch):
+    existing = [{"run_id": "old", "tick": 1, "dropped_messages": []}]
+    calls = _list_read_stub(monkeypatch, _read_ok(json.dumps(existing)))
+
+    tick.guardian_tick_persist_dropped_transcript([{"role": "user", "content": "x"}], "run-1", 3, loop_state={})
+
+    written = json.loads([a for c, a in calls if c == "createList"][0]["listData"])
+    assert [row["run_id"] for row in written] == ["old", "run-1"]
+
+
+def test_the_dispatch_counts_are_never_written_after_a_failed_read(monkeypatch):
+    calls = _list_read_stub(monkeypatch, _read_failure("internal server error (500)"))
+
+    ledger = tick.guardian_tick_load_run_dispatch_counts()
+    tick.guardian_tick_save_run_dispatch_counts(ledger, "run-1", {"ip": 1})
+    tick.guardian_tick_reset_run_dispatch_counts("run-1")
+
+    assert ledger is None
+    assert [c for c, _a in calls if c == "createList"] == []
+
+
+@pytest.mark.parametrize("content", ["not json", json.dumps([1, 2]), "", "  ", None])
+def test_unusable_or_blank_dispatch_counts_are_replaced_by_the_fresh_counts(monkeypatch, content):
+    """The ledger is a scratch counter: skipping the write would switch the repeated-call guard off for every later turn."""
+    calls = _list_read_stub(monkeypatch, _read_ok(content))
+    errors = []
+    monkeypatch.setattr(tick.demisto, "error", errors.append)
+
+    ledger = tick.guardian_tick_load_run_dispatch_counts()
+    assert ledger == {}
+    tick.guardian_tick_save_run_dispatch_counts(ledger, "run-1", {"ip": 1})
+
+    created = [a for c, a in calls if c == "createList"]
+    assert json.loads(created[0]["listData"]) == {"run-1": {"ip": 1}}
+    assert len(errors) == (0 if content in ("", "  ", None) else 1)  # logged once, only when the content was not blank
+
+
+def test_the_dispatch_counts_are_created_when_the_list_does_not_exist(monkeypatch):
+    calls = _list_read_stub(monkeypatch, _read_failure("Item not found (8) on list [guardian_run_dispatch_counts]"))
+
+    ledger = tick.guardian_tick_load_run_dispatch_counts()
+    assert ledger == {}
+    tick.guardian_tick_save_run_dispatch_counts(ledger, "run-1", {"ip": 1})
+
+    created = [a for c, a in calls if c == "createList"]
+    assert json.loads(created[0]["listData"]) == {"run-1": {"ip": 1}}
 
 
 def test_load_settings_reads_incident_fields_enabled(monkeypatch):
@@ -8360,3 +8705,23 @@ def test_an_unrelated_chat_failure_is_not_taken_for_a_refused_model(monkeypatch)
     calls = []
     outcome, ctx, _l = _routing_run(monkeypatch, _snapshot(model="gpt-5-mini", routed=True), lambda a: calls.append(a) or failing(a))
     assert len(calls) == 1 and "model_route_dropped" not in ctx["Guardian"]["Loop"]
+
+
+def test_an_audit_call_that_failed_completely_is_counted():
+    state = {}
+
+    tick.guardian_tick_count_audit_write(state, {"ok": False, "data": [], "error": "failed to write War Room audit note: x"})
+
+    assert state["audit_write_failures"] == 1
+
+
+def test_a_stray_re_entry_of_an_ended_session_does_not_repeat_the_lost_writes_line(monkeypatch):
+    ctx = _install(monkeypatch, command_handlers={"guardian-llm-chat": _llm_handler_sequence([_CONCLUSION])})
+    ctx["Guardian"] = {"Loop": {"messages": [{"role": "system", "content": "x"}], "tick": 4, "run_id": "999", "status": "done",
+                                "consec_fails": 0, "empty_turns": 0, "pending": None, "pending_ticks": 0, "dropped_count": 0,
+                                "cost_write_failures": 2, "audit_write_failures": 1}}
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate", "use_prebuilt": "true"})
+
+    assert outcome["reschedule"] is False and "ignoring stray re-entry" in outcome["narration"]
+    assert "writes lost" not in outcome["narration"]

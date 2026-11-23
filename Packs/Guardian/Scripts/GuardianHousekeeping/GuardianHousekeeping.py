@@ -346,7 +346,46 @@ def _guardian_classify_error_text(message):
     return is_auth_error, retryable
 
 
-def guardian_execute(command, args, using=None):
+def _guardian_entry_carries_data(candidate):
+    """True when a War Room entry holds a payload a caller can use.
+
+    An empty entry, an error entry and a warning that only holds text are not data.
+    """
+    if not isinstance(candidate, dict):
+        return False
+    if candidate.get("Type") == GUARDIAN_ERROR_ENTRY_TYPE:
+        return False
+    candidate_contents = candidate.get("Contents")
+    if candidate_contents in (None, "", [], {}):
+        return False
+    # another warning that only holds text is not data; any other entry is
+    return not (candidate.get("Type") == GUARDIAN_WARNING_ENTRY_TYPE and isinstance(candidate_contents, str))
+
+
+def _guardian_entry_is_stored(entry):
+    """True for an entry that `getEntries` read back from the War Room: a stored entry has an ID."""
+    entry_id = entry.get("ID")
+    return entry_id is not None and str(entry_id).strip() != ""
+
+
+def _guardian_entry_source(entry):
+    """The brand and instance an entry came from, as ``brand/instance`` (empty when it carries neither)."""
+    metadata = entry.get("Metadata") if isinstance(entry.get("Metadata"), dict) else {}
+    brand = metadata.get("brand") or entry.get("Brand") or ""
+    instance = metadata.get("instance") or entry.get("ModuleName") or ""
+    parts = [str(part) for part in (brand, instance) if part]
+    if len(parts) == 2 and parts[0] == parts[1]:
+        parts = parts[:1]
+    return "/".join(parts)
+
+
+def _guardian_entry_error_text(entry, message):
+    """Prefix an error message with the brand and instance that produced it, when the entry names them."""
+    source = _guardian_entry_source(entry)
+    return f"[{source}] {message}" if source else message
+
+
+def guardian_execute(command, args, using=None, partial_ok=False):
     """Run an XSOAR command via ``demisto.executeCommand`` with the Guardian
     no-silent-success discipline.
 
@@ -365,6 +404,8 @@ def guardian_execute(command, args, using=None):
     ``ok=False`` if **any** entry is an error entry — this function itself
     also never raises (a Python exception from the call itself, e.g. a bad
     command name, is caught and turned into a ``retryable`` envelope).
+    One exception: ``getEntries`` returns the War Room's STORED entries, and an old red entry
+    (it carries an ``ID``) is data of that read, not a failure of this call.
 
     :param command: The XSOAR command / script name to run (e.g. ``"ip"``,
         ``"setIncident"``).
@@ -374,11 +415,17 @@ def guardian_execute(command, args, using=None):
     :param using: Optional integration instance name to pin the command to
         (passed through as the ``using`` arg XSOAR recognizes).
     :type using: ``str`` or ``None``
+    :param partial_ok: Only for a plain read that several integration instances may answer. When
+        some entries are errors and at least one other entry carries data, the call is ``ok`` and
+        the error messages are returned under one extra key, ``partial_errors``. Leave it off for
+        any command that changes something: one failed instance must stay a failure.
+    :type partial_ok: ``bool``
     :return: A :func:`guardian_envelope`. ``data`` on success is the raw list
         of War Room entries returned by ``executeCommand`` (callers needing a
         single JSON payload should pull ``entry["Contents"]`` themselves —
         multi-entry results are common and this helper doesn't guess which
-        entry the caller wants).
+        entry the caller wants). Every error message names the brand and instance of its entry
+        when the entry has them.
     :rtype: ``dict``
     """
     import json  # defensive: this block is injected verbatim into other
@@ -401,6 +448,8 @@ def guardian_execute(command, args, using=None):
     if not entries:
         return guardian_envelope(True, data=[])
 
+    command_name = str(command or "")
+    stored_entries_are_data = command_name.lower() == "getentries"
     error_messages = []
     is_auth_error = False
     retryable = False
@@ -408,6 +457,8 @@ def guardian_execute(command, args, using=None):
         if not isinstance(entry, dict):
             continue
         if entry.get("Type") == GUARDIAN_ERROR_ENTRY_TYPE:
+            if stored_entries_are_data and _guardian_entry_is_stored(entry):
+                continue
             # Redact BEFORE flattening to text -- mirrors the success path
             # (GuardianToolBridge's guardian_bridge_shape_result also runs
             # guardian_redact on the structured Contents before
@@ -426,7 +477,7 @@ def guardian_execute(command, args, using=None):
                 message = json.dumps(contents, default=str)
             else:
                 message = entry.get("HumanReadable") or f"{command} failed"
-            error_messages.append(message)
+            error_messages.append(_guardian_entry_error_text(entry, message))
             entry_auth, entry_retryable = _guardian_classify_error_text(message)
             is_auth_error = is_auth_error or entry_auth
             retryable = retryable or entry_retryable
@@ -439,21 +490,11 @@ def guardian_execute(command, args, using=None):
     # JSON string), a memory value or a war-room entry read back can quote the same words
     # as data. A warning without the wording, or next to a data entry, is a normal result and
     # is passed through unchanged, and so is any data that merely mentions the word "error".
-    command_name = str(command or "")
     reads_stored_data = command_name.lower() in _GUARDIAN_STORED_DATA_READERS or command_name.startswith("Guardian")
     if not error_messages and not reads_stored_data:
         import re  # defensive: see the module docstring
 
-        def _carries_data(candidate):
-            if not isinstance(candidate, dict):
-                return False
-            candidate_contents = candidate.get("Contents")
-            if candidate_contents in (None, "", [], {}):
-                return False
-            # another warning that only holds text is not data; any other entry is
-            return not (candidate.get("Type") == GUARDIAN_WARNING_ENTRY_TYPE and isinstance(candidate_contents, str))
-
-        if not any(_carries_data(entry) for entry in entries):
+        if not any(_guardian_entry_carries_data(entry) for entry in entries):
             for entry in entries:
                 if not isinstance(entry, dict) or entry.get("Type") != GUARDIAN_WARNING_ENTRY_TYPE:
                     continue
@@ -466,7 +507,7 @@ def guardian_execute(command, args, using=None):
                     parsed = None
                 if isinstance(parsed, (dict, list)):
                     continue  # a JSON document is data that quotes the wording, not a failure report
-                error_messages.append(contents)
+                error_messages.append(_guardian_entry_error_text(entry, contents))
                 entry_auth, entry_retryable = _guardian_classify_error_text(contents)
                 is_auth_error = is_auth_error or entry_auth
                 retryable = retryable or entry_retryable
@@ -478,6 +519,13 @@ def guardian_execute(command, args, using=None):
     # True alongside is_auth_error -- retrying without fixing credentials
     # will never help regardless of what else looked transient.
     retryable = retryable and not is_auth_error
+
+    if error_messages and partial_ok and any(_guardian_entry_carries_data(entry) for entry in entries):
+        # A plain read answered by several instances: the healthy one returned the rows. The
+        # failures are handed back so the caller can say which instance failed.
+        partial = guardian_envelope(True, data=entries)
+        partial["partial_errors"] = error_messages
+        return partial
 
     if error_messages:
         return guardian_envelope(
@@ -1070,6 +1118,35 @@ def _guardian_rest_post(uri, body_obj):
     )
 
 
+#: Pauses (seconds) before each retry of an incident write that lost a version collision (`errOptimisticLock`):
+#: the analyst's edit that won it is usually done within a moment, so a short wait lets the next read-merge-write
+#: succeed. The number of pauses is the number of retries.
+_GUARDIAN_FIELD_WRITE_RETRY_PAUSES = (0.5, 1, 2)
+
+#: Wording of a server-side failure (an HTTP 5xx from the platform client or the REST API) that a later call can survive.
+_GUARDIAN_FIELD_WRITE_SERVER_ERROR_PATTERN_STR = (
+    r"(?i)status[ :]*\[?5\d\d\]?|\(5\d\d\)|\bhttp[ /\d.]*5\d\d\b|internal server error|bad gateway|"
+    r"service unavailable|gateway time-?out"
+)
+
+
+def _guardian_field_write_retryable(error_text, classified_retryable=False):
+    """True when a failed incident-field write is worth trying again later: a version collision, a timeout or a
+    server-side (5xx) failure. Anything else (a field the incident type does not have, a missing incident, a
+    permission or authentication failure, a malformed reply) is permanent: the same call fails the same way.
+
+    :param error_text: The failure text.
+    :param classified_retryable: ``retryable`` as `guardian_execute` already classified it (timeouts, 429, 502-504).
+    :rtype: ``bool``
+    """
+    import re  # defensive: see the module docstring
+
+    text = (error_text or "").lower()
+    if "optimistic lock" in text or "erroptimisticlock" in text:
+        return True
+    return bool(classified_retryable) or bool(re.search(_GUARDIAN_FIELD_WRITE_SERVER_ERROR_PATTERN_STR, text))
+
+
 def guardian_set_incident_fields(incident_id, fields, details=None):
     """Persist `fields` onto an incident's `CustomFields` via the REST
     full-object merge -- the only form that reliably persists custom-field
@@ -1100,10 +1177,13 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
     cliName), `POST /incident` with the FULL merged object. On a detected
     `errOptimisticLock` failure (the version drifted between this helper's
     own read and write -- a narrow race window, since read-then-write is not
-    atomic), retries the whole read-merge-write cycle once with a fresh read
-    before giving up. Never raises -- every failure mode (incident not found,
-    a REST error, a malformed response shape) resolves to a
-    :func:`guardian_envelope`.
+    atomic), retries the whole read-merge-write cycle with a fresh read up to
+    three times, pausing 0.5, 1 and 2 seconds before them, before giving up.
+    Never raises -- every failure mode (incident not found, a REST error, a
+    malformed response shape) resolves to a :func:`guardian_envelope`. On a
+    failure its ``retryable`` flag says whether trying again later can help
+    (a version collision that outlasted the retries, a timeout, a 5xx) or the
+    failure is permanent.
 
     :param incident_id: The incident id to update (e.g.
         ``demisto.incident().get("id")``).
@@ -1135,16 +1215,21 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
     if not fields and details is None:
         return guardian_envelope(True, data={"id": incident_id, "fields": {}})
 
+    import time  # defensive: see the module docstring
+
     last_error = None
     last_retryable = False
     last_is_auth_error = False
-    for _attempt in range(2):  # one retry on a detected optimistic-lock collision
+    for attempt in range(len(_GUARDIAN_FIELD_WRITE_RETRY_PAUSES) + 1):  # retries only a detected optimistic-lock collision
+        if attempt:
+            time.sleep(_GUARDIAN_FIELD_WRITE_RETRY_PAUSES[attempt - 1])
         read_result = _guardian_rest_post("/incidents/search", {"filter": {"id": [str(incident_id)]}})
         if not read_result["ok"]:
             return guardian_envelope(
                 False,
                 error="guardian_set_incident_fields: incident read failed: {}".format(read_result["error"]),
-                retryable=read_result["retryable"],
+                retryable=_guardian_field_write_retryable(read_result["error"], read_result["retryable"])
+                and not read_result["is_auth_error"],
                 is_auth_error=read_result["is_auth_error"],
             )
 
@@ -1189,7 +1274,7 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
             return guardian_envelope(True, data=data)
 
         last_error = write_result["error"]
-        last_retryable = write_result["retryable"]
+        last_retryable = _guardian_field_write_retryable(last_error, write_result["retryable"])
         last_is_auth_error = write_result["is_auth_error"]
         if "optimistic lock" not in (last_error or "").lower() and "erroptimisticlock" not in (
             last_error or ""
@@ -1201,7 +1286,7 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
     return guardian_envelope(
         False,
         error="guardian_set_incident_fields: incident write failed: {}".format(last_error),
-        retryable=last_retryable,
+        retryable=last_retryable and not last_is_auth_error,
         is_auth_error=last_is_auth_error,
     )
 
@@ -3332,32 +3417,66 @@ def guardian_hk_consolidate_ledgers(active_incidents):
 # --- Operation 2: rotate/shard guardian_audit -----------------------------------
 
 
+#: Suffixes tried, in turn, after a day-shard whose content cannot be read as a JSON list: the rotated rows go to
+#: `<shard>_r1`, then `<shard>_r2`, ... and the damaged shard is never written to.
+GUARDIAN_HK_SHARD_FALLBACK_SUFFIXES = ("_r1", "_r2", "_r3")
+
+
+def guardian_hk_read_shard(shard_name):
+    """Read one day-shard for appending.
+
+    :return: ``(status, rows, error)``. `status` is ``"ok"`` (`rows` holds the shard's rows; a blank List has none and
+        is safe to write), ``"missing"`` (the List does not exist), ``"damaged"`` (non-blank content that is not a JSON
+        list: appending would overwrite it, so the caller must not write to this shard) or ``"error"`` (the read
+        failed; `error` says why).
+    :rtype: ``tuple``
+    """
+    get_result = guardian_execute("getList", {"listName": shard_name})
+    if not get_result["ok"]:
+        if GUARDIAN_HK_NOT_FOUND_HINT in (get_result["error"] or "").lower():
+            return "missing", [], None
+        return "error", [], get_result["error"]
+    contents = _guardian_hk_last_contents(get_result["data"])
+    if contents is None or (isinstance(contents, str) and not contents.strip()):
+        return "ok", [], None
+    if isinstance(contents, str):
+        try:
+            contents = json.loads(contents)
+        except ValueError:
+            return "damaged", [], None
+    if not isinstance(contents, list):
+        return "damaged", [], None
+    return "ok", contents, None
+
+
 def guardian_hk_append_to_shard(shard_name, new_rows):
     """Read-or-create `shard_name`, append `new_rows`, write back. Every
     day-shard List is created HERE, at runtime (never pack-seeded) -- this
-    script is their only writer.
+    script is their only writer. A shard whose content is not a valid JSON list is left exactly as it is: the rows go
+    to the same name with a short suffix (see :data:`GUARDIAN_HK_SHARD_FALLBACK_SUFFIXES`) instead.
 
-    :rtype: ``dict`` (:func:`guardian_envelope`)
+    :return: A :func:`guardian_envelope`; on success ``data`` is ``{"shard": <the List written>, "damaged": [<the
+        shards skipped because their content is damaged>]}``.
+    :rtype: ``dict``
     """
-    get_result = guardian_execute("getList", {"listName": shard_name})
-    if get_result["ok"]:
-        contents = _guardian_hk_last_contents(get_result["data"])
-        existing = []
-        if isinstance(contents, str) and contents.strip():
-            try:
-                existing = json.loads(contents)
-            except ValueError:
-                existing = []
-        elif isinstance(contents, list):
-            existing = contents
-        if not isinstance(existing, list):
-            existing = []
-        return guardian_hk_save_list_json(shard_name, existing + new_rows)
-
-    error_text = (get_result["error"] or "").lower()
-    if GUARDIAN_HK_NOT_FOUND_HINT in error_text:
-        return guardian_execute("createList", {"listName": shard_name, "listData": json.dumps(new_rows)})
-    return guardian_envelope(False, error="failed to read shard '{}': {}".format(shard_name, get_result["error"]))
+    damaged = []
+    for name in [shard_name] + [shard_name + suffix for suffix in GUARDIAN_HK_SHARD_FALLBACK_SUFFIXES]:
+        status, existing, error = guardian_hk_read_shard(name)
+        if status == "damaged":
+            damaged.append(name)
+            continue
+        if status == "error":
+            return guardian_envelope(False, error="failed to read shard '{}': {}".format(name, error))
+        if status == "ok":
+            written = guardian_hk_save_list_json(name, existing + new_rows)
+        else:
+            written = guardian_execute("createList", {"listName": name, "listData": json.dumps(new_rows)})
+        if not written["ok"]:
+            return written
+        return guardian_envelope(True, data={"shard": name, "damaged": damaged})
+    return guardian_envelope(
+        False, error="every shard for '{}' holds damaged content ({}); nothing was written".format(shard_name, ", ".join(damaged))
+    )
 
 
 def guardian_hk_rotate_audit(now_ts, retention_days):
@@ -3401,6 +3520,7 @@ def guardian_hk_rotate_audit(now_ts, retention_days):
 
     shards_touched = []
     shard_errors = []
+    damaged_shards = []
     for day, day_rows in sorted(shards.items()):
         shard_name = "guardian_audit_shard_{}".format(day)
         append_result = guardian_hk_append_to_shard(shard_name, day_rows)
@@ -3411,20 +3531,29 @@ def guardian_hk_rotate_audit(now_ts, retention_days):
             kept.extend(day_rows)
             shard_errors.append({"shard": shard_name, "error": append_result["error"]})
             continue
-        shards_touched.append(shard_name)
+        written = append_result["data"] if isinstance(append_result["data"], dict) else {}
+        shards_touched.append(written.get("shard") or shard_name)
+        for damaged in written.get("damaged") or []:
+            damaged_shards.append({"shard": damaged, "written_to": written.get("shard")})
+
+    # Only present when a shard held damaged content: the rows went to a fresh shard and the damaged one is untouched.
+    damaged_report = {"damaged_shards": damaged_shards} if damaged_shards else {}
 
     if len(kept) == len(rows):
-        return {"ok": not shard_errors, "rotated_count": 0, "shards_touched": shards_touched, "shard_errors": shard_errors}
+        return {"ok": not shard_errors, "rotated_count": 0, "shards_touched": shards_touched, "shard_errors": shard_errors,
+                **damaged_report}
 
     save_result = guardian_hk_save_list_json(GUARDIAN_AUDIT_LIST_NAME, kept)
     if not save_result["ok"]:
-        return {"ok": False, "error": save_result["error"], "rotated_count": 0, "shards_touched": shards_touched, "shard_errors": shard_errors}
+        return {"ok": False, "error": save_result["error"], "rotated_count": 0, "shards_touched": shards_touched,
+                "shard_errors": shard_errors, **damaged_report}
 
     return {
         "ok": not shard_errors,
         "rotated_count": len(rows) - len(kept),
         "shards_touched": shards_touched,
         "shard_errors": shard_errors,
+        **damaged_report,
     }
 
 
@@ -3916,6 +4045,9 @@ def main():
     lines.append(
         "- rotate_audit: rotated={} shards={} ok={}".format(rotate.get("rotated_count"), rotate.get("shards_touched"), rotate.get("ok"))
     )
+    for item in rotate.get("damaged_shards") or []:
+        lines.append("  DAMAGED shard {} left untouched (its content is not a JSON list); the rows went to {}".format(
+            item["shard"], item["written_to"]))
 
     approvals = ops.get("reap_approvals") or {}
     lines.append("- reap_approvals: expired={} ok={}".format(approvals.get("expired_count"), approvals.get("ok")))

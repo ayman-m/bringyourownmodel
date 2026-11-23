@@ -5,6 +5,16 @@ import pytest
 import GuardianCommon as gc
 
 
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch):
+    """guardian_set_incident_fields pauses before each retry of a version collision: record the pauses, never sleep."""
+    import time
+
+    seen = []
+    monkeypatch.setattr(time, "sleep", seen.append)
+    return seen
+
+
 # --- guardian_envelope ------------------------------------------------------
 
 
@@ -211,6 +221,124 @@ def test_guardian_execute_a_type_4_error_from_a_stored_data_reader_is_still_an_e
     monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: entries)
 
     assert gc.guardian_execute("getList", {"listName": "guardian_audit"})["ok"] is False
+
+
+# --- stored War Room entries, partial success and the failing instance ----------
+
+
+def _stored_error_entry(entry_id="12@1", contents="Login failed: 401 Unauthorized"):
+    return {"Type": 4, "ID": entry_id, "ContentsFormat": "text", "Contents": contents}
+
+
+def test_guardian_execute_get_entries_stored_error_entries_are_data(monkeypatch):
+    """`getEntries` reads back the War Room: an old red entry (it has an ID) is data, never a failed call, and its
+    text is never read as an auth error."""
+    entries = [_stored_error_entry("12@1"), {"Type": 1, "ID": "13@1", "Contents": "a note"}, _stored_error_entry("14@1")]
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: entries)
+
+    for name in ("getEntries", "GETENTRIES"):
+        result = gc.guardian_execute(name, {"id": "1"})
+
+        assert result["ok"] is True
+        assert result["error"] is None
+        assert result["is_auth_error"] is False
+        assert result["data"] == entries
+        assert "partial_errors" not in result
+
+
+def test_guardian_execute_get_entries_error_entry_without_an_id_is_a_failure(monkeypatch):
+    entries = [_stored_error_entry("12@1"), {"Type": 4, "ID": "", "Contents": "Login failed: 401 Unauthorized"}]
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: entries)
+
+    result = gc.guardian_execute("getEntries", {"id": "1"})
+
+    assert result["ok"] is False
+    assert result["is_auth_error"] is True
+    assert result["error"] == "Login failed: 401 Unauthorized"
+
+
+@pytest.mark.parametrize("command", ["getList", "getIncidents", "getContext"])
+def test_guardian_execute_other_stored_readers_still_fail_on_a_type_4_entry_with_an_id(monkeypatch, command):
+    entries = [_stored_error_entry("12@1", "list not found")]
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: entries)
+
+    assert gc.guardian_execute(command, {})["ok"] is False
+
+
+_HEALTHY = {"Type": 1, "Brand": "ExampleBrand", "ModuleName": "example_healthy", "Contents": {"rows": [1, 2]}}
+_STALE = {"Type": 4, "Brand": "ExampleBrand", "ModuleName": "example_stale", "Contents": "Login failed: 401 Unauthorized"}
+
+
+def test_guardian_execute_data_and_an_error_fail_by_default_and_name_the_instance(monkeypatch):
+    entries = [_HEALTHY, _STALE]
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: entries)
+
+    result = gc.guardian_execute("example-lookup", {})
+
+    assert result["ok"] is False
+    assert result["error"] == "[ExampleBrand/example_stale] Login failed: 401 Unauthorized"
+    assert result["is_auth_error"] is True
+    assert result["data"] == entries
+
+
+def test_guardian_execute_partial_ok_returns_the_data_and_the_named_errors(monkeypatch):
+    entries = [_HEALTHY, _STALE]
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: entries)
+
+    result = gc.guardian_execute("example-lookup", {}, partial_ok=True)
+
+    assert result["ok"] is True
+    assert result["error"] is None
+    assert result["retryable"] is False
+    assert result["is_auth_error"] is False
+    assert result["data"] == entries
+    assert result["partial_errors"] == ["[ExampleBrand/example_stale] Login failed: 401 Unauthorized"]
+    assert set(result) == {"ok", "data", "error", "retryable", "is_auth_error", "partial_errors"}
+
+
+def test_guardian_execute_partial_ok_with_only_errors_still_fails(monkeypatch):
+    other = {"Type": 4, "Metadata": {"brand": "OtherBrand", "instance": "other_instance"}, "Contents": "boom"}
+    entries = [_STALE, other, {"Type": 1, "Contents": ""}]
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: entries)
+
+    result = gc.guardian_execute("example-lookup", {}, partial_ok=True)
+
+    assert result["ok"] is False
+    assert "partial_errors" not in result
+    assert result["error"] == (
+        "[ExampleBrand/example_stale] Login failed: 401 Unauthorized; [OtherBrand/other_instance] boom"
+    )
+
+
+def test_guardian_execute_partial_ok_does_not_count_a_warning_as_data(monkeypatch):
+    warning = {"Type": 11, "Contents": "nothing found"}
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: [warning, _STALE])
+
+    assert gc.guardian_execute("example-lookup", {}, partial_ok=True)["ok"] is False
+
+
+def test_guardian_execute_error_without_a_brand_or_instance_has_no_prefix(monkeypatch):
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: [{"Type": 4, "Contents": "plain failure"}])
+
+    assert gc.guardian_execute("example-lookup", {})["error"] == "plain failure"
+
+
+def test_guardian_execute_names_the_instance_in_a_platform_failure_warning(monkeypatch):
+    warning = {"Type": 11, "Brand": "ExampleBrand", "ModuleName": "example_one", "Contents": _EXAMPLE_FAILURE_TEXT}
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: [warning])
+
+    result = gc.guardian_execute("example-lookup", {})
+
+    assert result["ok"] is False
+    assert result["error"] == "[ExampleBrand/example_one] " + _EXAMPLE_FAILURE_TEXT
+
+
+def test_guardian_execute_names_a_builtin_command_by_its_metadata_not_its_module_name(monkeypatch):
+    entry = {"Type": 4, "Brand": "Builtin", "ModuleName": "InnerServicesModule", "Metadata": {"brand": "Builtin", "instance": "Builtin"},
+             "Contents": "Item not found (8)"}
+    monkeypatch.setattr(gc.demisto, "executeCommand", lambda command, args: [entry])
+
+    assert gc.guardian_execute("getList", {"listName": "x"})["error"] == "[Builtin] Item not found (8)"
 
 
 def test_guardian_execute_failure_text_is_classified_for_retry(monkeypatch):
@@ -1052,20 +1180,93 @@ def test_guardian_set_incident_fields_retries_once_on_optimistic_lock_then_succe
     assert write_attempts["n"] == 2  # exactly one retry, not a blind retry loop
 
 
-def test_guardian_set_incident_fields_gives_up_after_second_optimistic_lock(monkeypatch):
+def _write_world(monkeypatch, write_outcomes):
+    """A tenant whose incident reads succeed and whose writes answer from `write_outcomes` in turn (the last one repeats)."""
+    state = {"reads": 0, "writes": 0}
+
     def fake_execute(command, args):
         if args["uri"] == "/incidents/search":
-            return _rest_entry({"total": 1, "data": [{"id": "42", "version": 1, "CustomFields": {}}]})
+            state["reads"] += 1
+            return _rest_entry({"total": 1, "data": [{"id": "42", "version": state["reads"], "CustomFields": {}}]})
         if args["uri"] == "/incident":
-            return [{"Type": 4, "Contents": "errOptimisticLock: version mismatch"}]
+            state["writes"] += 1
+            outcome = write_outcomes[min(state["writes"], len(write_outcomes)) - 1]
+            return _rest_entry(json.loads(args["body"])) if outcome is None else [{"Type": 4, "Contents": outcome}]
         raise AssertionError("unexpected uri {}".format(args["uri"]))
 
     monkeypatch.setattr(gc.demisto, "executeCommand", fake_execute)
+    return state
+
+
+_LOCK = "errOptimisticLock: version mismatch"
+
+
+def test_guardian_set_incident_fields_gives_up_after_three_retries_of_an_optimistic_lock(monkeypatch, pauses):
+    state = _write_world(monkeypatch, [_LOCK])
 
     result = gc.guardian_set_incident_fields("42", {"guardiancostusd": 1.0})
 
     assert result["ok"] is False
     assert "optimisticlock" in result["error"].lower().replace(" ", "")
+    assert state["writes"] == 4 and state["reads"] == 4  # the first try and three retries, each from a fresh read
+    assert pauses == [0.5, 1, 2]
+    assert result["retryable"] is True  # a version collision that outlasted the retries is worth trying again later
+
+
+def test_guardian_set_incident_fields_succeeds_on_the_last_retry(monkeypatch, pauses):
+    state = _write_world(monkeypatch, [_LOCK, _LOCK, _LOCK, None])
+
+    result = gc.guardian_set_incident_fields("42", {"guardiancostusd": 1.0})
+
+    assert result["ok"] is True
+    assert state["writes"] == 4
+    assert pauses == [0.5, 1, 2]
+
+
+def test_guardian_set_incident_fields_a_first_try_success_never_pauses(monkeypatch, pauses):
+    _write_world(monkeypatch, [None])
+
+    assert gc.guardian_set_incident_fields("42", {"guardiancostusd": 1.0})["ok"] is True
+    assert pauses == []
+
+
+@pytest.mark.parametrize(
+    "failure, retryable",
+    [
+        ("field not associated with this incident type", False),
+        ("incident type has no field guardianverdict", False),
+        ("Request timed out after 30 seconds", True),
+        ("failed client execute - error: request returned non-whitelisted status [503]", True),
+        ("HTTP 500 Internal Server Error", True),
+    ],
+)
+def test_guardian_set_incident_fields_says_whether_a_failure_is_retryable(monkeypatch, pauses, failure, retryable):
+    state = _write_world(monkeypatch, [failure])
+
+    result = gc.guardian_set_incident_fields("42", {"guardiancostusd": 1.0})
+
+    assert result["ok"] is False
+    assert result["retryable"] is retryable
+    assert state["writes"] == 1 and pauses == []  # only a version collision is retried here
+
+
+def test_guardian_set_incident_fields_an_auth_failure_is_never_retryable(monkeypatch, pauses):
+    _write_world(monkeypatch, ["401 Unauthorized: invalid api key"])
+
+    result = gc.guardian_set_incident_fields("42", {"guardiancostusd": 1.0})
+
+    assert result["ok"] is False
+    assert result["is_auth_error"] is True and result["retryable"] is False
+
+
+def test_guardian_set_incident_fields_a_failed_read_says_whether_it_is_retryable(monkeypatch, pauses):
+    monkeypatch.setattr(
+        gc.demisto, "executeCommand", lambda command, args: [{"Type": 4, "Contents": "non-whitelisted status [502]"}]
+    )
+
+    result = gc.guardian_set_incident_fields("42", {"guardiancostusd": 1.0})
+
+    assert result["ok"] is False and result["retryable"] is True
 
 
 def test_guardian_set_incident_fields_non_lock_write_failure_does_not_retry(monkeypatch):

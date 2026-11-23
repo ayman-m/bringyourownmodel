@@ -86,8 +86,10 @@ class FakeServer:
         return [v for k, v in self.ctx_writes if k == "Guardian.Loop"][-1]
 
 
-def run_turn(ns, server, monkeypatch, state=None, merge=True, status_after="running", args=None, seen=None, job_name=None, raises=None):
-    """Run main() with a fake turn. `seen` collects what the turn could read of Guardian.Loop."""
+def run_turn(ns, server, monkeypatch, state=None, merge=True, status_after="running", args=None, seen=None, job_name=None, raises=None,
+             reschedule=None, narration="tick: called ip 198.51.100.23"):
+    """Run main() with a fake turn. `seen` collects what the turn could read of Guardian.Loop. `reschedule` overrides whether the
+    fake turn asks for another one (by default it does when `status_after` is running)."""
     monkeypatch.setattr(demisto_mock, "args", lambda: dict({"prompt": "p"}, **(args or {})))
 
     def fake_run(a):
@@ -97,13 +99,14 @@ def run_turn(ns, server, monkeypatch, state=None, merge=True, status_after="runn
             seen["loop"] = ns["guardian_ctx_read"]("Loop")
             seen["tick"] = ns["guardian_ctx_read"]("Loop.tick")
         if state is None:
-            return {"reschedule": False, "narration": "nothing to do", "cadence": None, "next_args": {}, "loop_state": None}
+            return {"reschedule": False, "narration": narration if narration != "tick: called ip 198.51.100.23" else "nothing to do",
+                    "cadence": None, "next_args": {}, "loop_state": None}
         if merge:
             ns["guardian_tick_persist_with_merge"](state, 0, "77")
         else:
             ns["guardian_tick_persist"](state)
-        return {"reschedule": status_after == "running", "narration": "tick: called ip 198.51.100.23", "cadence": 15, "next_args": {},
-                "loop_state": state}
+        return {"reschedule": (status_after == "running") if reschedule is None else reschedule, "narration": narration, "cadence": 15,
+                "next_args": {}, "loop_state": state}
 
     ns["guardian_reasoning_tick_run"] = fake_run
     ns["guardian_tick_resolve_job_name"] = lambda: job_name
@@ -212,11 +215,60 @@ def test_a_refused_turn_writes_step_only_when_it_has_no_state(ns, monkeypatch):
     assert fields["status"] == "stopped" and fields["continue"] is False and fields["reason"] == "session_ended"
 
 
-def test_a_first_turn_resumes_nothing_and_a_turn_with_no_state_is_not_called_ended(ns, monkeypatch):
+def test_a_first_turn_that_fails_before_a_session_exists_ends_the_loop_with_a_minimal_error_state(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    run_turn(ns, server, monkeypatch, None, narration="'prompt' is required on the first tick\nsecond line")
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Step", "Guardian.Loop"]  # the Loop write is the last one
+    step = server.ctx_writes[0][1]
+    assert step["status"] == "error" and step["continue"] is False and step["state_source"] == "none"
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["tick"] == 0 and loop["run_id"] == "77"
+    assert loop["stall_reason"] == "'prompt' is required on the first tick" and loop["step"] == step
+    assert loop["session_id"].startswith("no-session-") and set(loop) == {"status", "tick", "run_id", "session_id", "stall_reason", "step"}
+
+
+def test_the_minimal_error_state_is_never_written_to_the_list(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=None)
     run_turn(ns, server, monkeypatch, None)
-    fields = server.ctx_writes[0][1]
-    assert fields["status"] == "unknown" and fields["reason"] == "no_reschedule" and fields["state_source"] == "none"
+    assert ns["guardian_turn_store_unpack"](server.lists.get("guardian_loopstate_77")) is None  # no state in the List
+
+
+def test_a_first_turn_that_failed_has_no_stall_reason_text_of_its_own_when_the_narration_is_empty(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    run_turn(ns, server, monkeypatch, None, narration="\n  \n")
+    assert server.final_loop_write()["stall_reason"] == "the first turn failed before a session started"
+
+
+def test_the_session_playbook_loop_ends_on_the_minimal_error_state():
+    """Read the exit conditions of the generated session playbook and check that the state a failed first turn leaves satisfies one."""
+    playbook = yaml.safe_load((HERE.parent.parent / "Playbooks" / "playbook-GuardianSessionNoScheduling.yml").read_text())
+    loop = playbook["tasks"]["1"]["loop"]
+    groups = loop["builtincondition"]
+    assert len(groups) == 1  # one group: its conditions are alternatives, any one ends the loop
+    context = {"Guardian.Loop.status": "error"}
+    ends = [c for c in groups[0] if c["left"]["value"]["simple"] in context
+            and str(c["right"]["value"]["simple"]).lower() == context[c["left"]["value"]["simple"]].lower()]
+    assert ends, "no exit condition matches Guardian.Loop.status == error"
+
+
+def test_publish_after_a_failed_first_turn_reports_cleanly(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    run_turn(ns, server, monkeypatch, None)
+    server.posted.clear()
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"session_action": "publish"})
+    ns["main"]()  # return_error would exit the script
+    assert any("Nothing to publish" in str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict))
+    assert not any(isinstance(e, dict) and e.get("Type") == 4 for e in server.posted)
+
+
+def test_a_refused_turn_that_leaves_a_running_session_ends_it_with_status_error(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(3), list_text=packed(ns, state_of(3)))
+    run_turn(ns, server, monkeypatch, None, narration="the kill switch halted the turn")
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["tick"] == 3 and loop["session_id"] == "s1"
+    assert "ended without asking for another turn while the session was still 'running'" in loop["stall_reason"]
+    assert "the kill switch halted the turn" in loop["stall_reason"]
+    assert server.ctx_writes[0][1]["status"] == "error" == loop["step"]["status"]
 
 
 def test_a_first_turn_with_no_prompt_still_asks_for_one(script):
@@ -240,6 +292,55 @@ def test_the_names_are_put_back_after_a_normal_turn(ns, monkeypatch):
     original = (ns["guardian_ctx_read"], ns["guardian_ctx_write"], ns["guardian_tick_read_context_fresh"], ns["guardian_tick_merge_late_pending_input"])
     run_turn(ns, server, monkeypatch, state_of(2))
     assert (ns["guardian_ctx_read"], ns["guardian_ctx_write"], ns["guardian_tick_read_context_fresh"], ns["guardian_tick_merge_late_pending_input"]) == original
+
+
+# -- a session that cannot continue is never left running ---------------------------------------------------------------------
+def test_a_turn_that_ends_without_asking_for_another_one_while_running_ends_the_session_with_status_error(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    run_turn(ns, server, monkeypatch, state_of(2), reschedule=False, narration="tick 2: nothing left to schedule")
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Step", "Guardian.Loop"]
+    step, loop = server.ctx_writes[0][1], server.final_loop_write()
+    assert step["status"] == "error" and step["reason"] == "no_reschedule" and step["continue"] is False
+    assert loop["status"] == "error" == loop["step"]["status"] and loop["tick"] == 2 and loop["session_id"] == "s1"
+    assert "ended without asking for another turn while the session was still 'running'" in loop["stall_reason"]
+    assert "tick 2: nothing left to schedule" in loop["stall_reason"]
+    assert loop["messages"] == state_of(2)["messages"]  # the transcript is kept
+
+
+def test_the_list_copy_of_a_session_that_cannot_continue_carries_the_error_too(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    run_turn(ns, server, monkeypatch, state_of(2), reschedule=False)
+    stored = ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])
+    assert stored["status"] == "error" and stored["tick"] == 2 and "ended without asking" in stored["stall_reason"]
+    assert json.loads(server.lists["guardian_loopstate_77"])["status"] == "error"
+    assert "inflight" not in json.loads(server.lists["guardian_loopstate_77"])
+    assert server.ctx_writes[0][1]["list_saved"] is True
+
+
+def test_an_exception_leaves_the_session_in_status_error_in_the_state_too(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(1), list_text=packed(ns, state_of(1)))
+    with pytest.raises(SystemExit):
+        run_turn(ns, server, monkeypatch, raises=RuntimeError("boom"))
+    step, loop = server.ctx_writes[0][1], server.final_loop_write()
+    assert step["status"] == "error" == loop["status"] == loop["step"]["status"]
+    assert "the turn raised an exception" in loop["stall_reason"] and "boom" in loop["stall_reason"]
+    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])["status"] == "error"
+
+
+def test_a_turn_that_asks_for_another_one_is_left_running(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    run_turn(ns, server, monkeypatch, state_of(2))
+    loop = server.final_loop_write()
+    assert loop["status"] == "running" and "stall_reason" not in loop and loop["step"]["status"] == "running"
+    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])["status"] == "running"
+
+
+@pytest.mark.parametrize("status", ["done", "stopped", "error"])
+def test_a_session_that_ended_is_not_rewritten_as_an_error(ns, monkeypatch, status):
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    run_turn(ns, server, monkeypatch, state_of(2, status=status), status_after=status, reschedule=False)
+    loop = server.final_loop_write()
+    assert loop["status"] == status == loop["step"]["status"] and "stall_reason" not in loop
 
 
 # -- read precedence ----------------------------------------------------------------------------------------------------------
@@ -539,3 +640,20 @@ def test_publish_leaves_only_a_stub_in_the_list_and_a_later_run_starts_clean(ns,
     seen = {}
     run_turn(ns, server2, monkeypatch, state_of(0, session="new"), seen=seen)
     assert seen["loop"] is None and server2.final_loop_write()["session_id"] == "new"
+
+
+def test_an_exception_after_the_tick_saved_a_final_state_keeps_that_status_in_the_step_and_the_state(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+
+    def fake_run(a):
+        ns["guardian_tick_persist_with_merge"](state_of(2, status="done"), 0, "77")
+        raise RuntimeError("boom after the conclusion")
+
+    ns["guardian_reasoning_tick_run"] = fake_run
+    with pytest.raises(SystemExit):
+        ns["main"]()
+    step, loop = server.ctx_writes[0][1], server.final_loop_write()
+    assert step["status"] == "done" == loop["status"] == loop["step"]["status"]
+    assert "stall_reason" not in loop
+    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])["status"] == "done"

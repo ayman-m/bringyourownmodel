@@ -222,3 +222,9 @@ def test_the_script_is_well_formed():
     assert (folder / "README.md").exists()
     source = (folder / "GuardianLookup.py").read_text()
     assert source.count("# <GUARDIAN_COMMON_INJECT>") == 1 and source.count("# </GUARDIAN_COMMON>") == 1
+
+
+def test_an_error_note_names_the_brand_and_instance_that_failed():
+    entry = {"Type": 4, "Brand": "ExampleBrand", "ModuleName": "example_stale", "Contents": "Login failed: 401"}
+    assert gl.guardian_lookup_error_text(entry) == "[ExampleBrand/example_stale] Login failed: 401"
+    assert gl.guardian_lookup_error_text({"Type": 4, "Contents": "plain failure"}) == "plain failure"

@@ -261,17 +261,68 @@ def guardian_turn_trip_state(text):
     return state
 
 
-def guardian_turn_finish(step):
+GUARDIAN_TURN_NOTE_MAX_CHARS = 300
+
+
+def guardian_turn_first_line(text):
+    """The first non-empty line of ``text``, on one line and cut to GUARDIAN_TURN_NOTE_MAX_CHARS ('' when there is none)."""
+    for line in str(text or "").splitlines():
+        if line.strip():
+            return " ".join(line.split())[:GUARDIAN_TURN_NOTE_MAX_CHARS]
+    return ""
+
+
+def guardian_turn_dead_end_state(current, step, note):
+    """The state of a session that cannot continue: no further turn will run, and the status is not final. With a state to
+    start from, a copy of it with status error and a stall_reason that says what happened. With none (a first turn that failed
+    before a session existed), a minimal state: status error, turn 0, the run id, a session id that matches no real session."""
+    line = guardian_turn_first_line(note)
+    if not isinstance(current, dict):
+        run_id = str(step.get("run_id"))
+        return {"status": "error", "tick": 0, "run_id": run_id, "session_id": "no-session-" + run_id,
+                "stall_reason": line or "the first turn failed before a session started"}
+    state = json.loads(json.dumps(current, default=str))
+    if step.get("reason") == "tick_error":
+        why = "the turn raised an exception and the session cannot continue"
+    else:
+        why = "the turn ended without asking for another turn while the session was still '{}'".format(current.get("status") or "unknown")
+    state["status"] = "error"
+    state["stall_reason"] = "{}: {}".format(why, line) if line else why
+    return state
+
+
+def guardian_turn_finish(step, note=None):
     """The end of the script, and its ONLY context writes: Guardian.Step, then Guardian.Loop LAST. Guardian.Loop carries the same
     fields under `step`, because the Step write does not survive when it is not the last one. Whatever entries the script posted
     have been posted before this. The state is the one this turn staged; a turn that persisted nothing (refused, no prompt) writes
-    the state it started from, so the context copy follows the List copy."""
-    state = _GUARDIAN_TURN_SEEN["staged"]
+    the state it started from, so the context copy follows the List copy.
+
+    The step's status follows the state when the state is final, and a final status is never overwritten. A pass that ends without another turn must not leave a session that looks alive: when the state it ends with is not final
+    (the turn raised, or ended without asking for another turn), the state becomes status error with a stall_reason built from
+    ``note``, the List copy is written with it, and the step says error too. When there is no state at all (a first turn that
+    failed before a session existed), a minimal error state is written to the context only, as the last write: the playbook
+    loop's exit conditions read Guardian.Loop, so without it they would repeat the failed turn."""
+    seen = _GUARDIAN_TURN_SEEN
+    incident_id = (demisto.incident() or {}).get("id")
+    state = seen["staged"]
     if state is None:
-        state = _GUARDIAN_TURN_SEEN["override"]
-    if _GUARDIAN_TURN_SEEN["marked"] and not _GUARDIAN_TURN_SEEN["persisted"]:
+        state = seen["override"]
+    current = state if state is not None else seen["start_state"]
+    if isinstance(current, dict) and current.get("status") in GUARDIAN_TURN_FINAL_STATUSES:
+        # a session that has ended keeps the status it ended with, whatever the step was told (an exception after the
+        # tick saved a final state, for example)
+        step["status"] = current["status"]
+    elif not step.get("continue"):
+        state = guardian_turn_dead_end_state(current, step, note)
+        step["status"] = "error"
+        if isinstance(current, dict) and GUARDIAN_TURN_USE_STORE:
+            packed = guardian_turn_store_pack(state)
+            step["list_saved"] = guardian_turn_store_write(incident_id, packed)
+            step["list_bytes"] = len(packed)
+            seen["persisted"] = True
+    if seen["marked"] and not seen["persisted"]:
         # the turn ended without writing a result (refused, failed): take the start mark out, it is not unfinished
-        guardian_turn_store_write((demisto.incident() or {}).get("id"), guardian_turn_store_pack(_GUARDIAN_TURN_SEEN["start_state"]))
+        guardian_turn_store_write(incident_id, guardian_turn_store_pack(seen["start_state"]))
     _GUARDIAN_TURN_TICK_WRITE("Step", step)
     if isinstance(state, dict):
         state["step"] = step
@@ -389,7 +440,7 @@ def main():
                   "elapsed_seconds": int(time.time() - started), "state_source": _GUARDIAN_TURN_SEEN["source"],
                   "list_saved": _GUARDIAN_TURN_SEEN["stored"], "list_bytes": _GUARDIAN_TURN_SEEN["store_bytes"]}
         return_results(guardian_turn_step_results(fields))
-        guardian_turn_finish(fields)
+        guardian_turn_finish(fields, guardian_scrub_secrets(str(ex))[:200])
         return_error("GuardianReasoningTurn failed unexpectedly: {}".format(ex))
         return
     restore()
@@ -409,7 +460,7 @@ def main():
     step = guardian_turn_step_fields(outcome, started, time.time, run_id)
     return_results(CommandResults(readable_output=outcome["narration"]))
     return_results(guardian_turn_step_results(step))
-    guardian_turn_finish(step)
+    guardian_turn_finish(step, outcome["narration"])
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

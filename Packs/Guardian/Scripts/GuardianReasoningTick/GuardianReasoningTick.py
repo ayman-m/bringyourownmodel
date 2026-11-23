@@ -515,7 +515,46 @@ def _guardian_classify_error_text(message):
     return is_auth_error, retryable
 
 
-def guardian_execute(command, args, using=None):
+def _guardian_entry_carries_data(candidate):
+    """True when a War Room entry holds a payload a caller can use.
+
+    An empty entry, an error entry and a warning that only holds text are not data.
+    """
+    if not isinstance(candidate, dict):
+        return False
+    if candidate.get("Type") == GUARDIAN_ERROR_ENTRY_TYPE:
+        return False
+    candidate_contents = candidate.get("Contents")
+    if candidate_contents in (None, "", [], {}):
+        return False
+    # another warning that only holds text is not data; any other entry is
+    return not (candidate.get("Type") == GUARDIAN_WARNING_ENTRY_TYPE and isinstance(candidate_contents, str))
+
+
+def _guardian_entry_is_stored(entry):
+    """True for an entry that `getEntries` read back from the War Room: a stored entry has an ID."""
+    entry_id = entry.get("ID")
+    return entry_id is not None and str(entry_id).strip() != ""
+
+
+def _guardian_entry_source(entry):
+    """The brand and instance an entry came from, as ``brand/instance`` (empty when it carries neither)."""
+    metadata = entry.get("Metadata") if isinstance(entry.get("Metadata"), dict) else {}
+    brand = metadata.get("brand") or entry.get("Brand") or ""
+    instance = metadata.get("instance") or entry.get("ModuleName") or ""
+    parts = [str(part) for part in (brand, instance) if part]
+    if len(parts) == 2 and parts[0] == parts[1]:
+        parts = parts[:1]
+    return "/".join(parts)
+
+
+def _guardian_entry_error_text(entry, message):
+    """Prefix an error message with the brand and instance that produced it, when the entry names them."""
+    source = _guardian_entry_source(entry)
+    return f"[{source}] {message}" if source else message
+
+
+def guardian_execute(command, args, using=None, partial_ok=False):
     """Run an XSOAR command via ``demisto.executeCommand`` with the Guardian
     no-silent-success discipline.
 
@@ -534,6 +573,8 @@ def guardian_execute(command, args, using=None):
     ``ok=False`` if **any** entry is an error entry — this function itself
     also never raises (a Python exception from the call itself, e.g. a bad
     command name, is caught and turned into a ``retryable`` envelope).
+    One exception: ``getEntries`` returns the War Room's STORED entries, and an old red entry
+    (it carries an ``ID``) is data of that read, not a failure of this call.
 
     :param command: The XSOAR command / script name to run (e.g. ``"ip"``,
         ``"setIncident"``).
@@ -543,11 +584,17 @@ def guardian_execute(command, args, using=None):
     :param using: Optional integration instance name to pin the command to
         (passed through as the ``using`` arg XSOAR recognizes).
     :type using: ``str`` or ``None``
+    :param partial_ok: Only for a plain read that several integration instances may answer. When
+        some entries are errors and at least one other entry carries data, the call is ``ok`` and
+        the error messages are returned under one extra key, ``partial_errors``. Leave it off for
+        any command that changes something: one failed instance must stay a failure.
+    :type partial_ok: ``bool``
     :return: A :func:`guardian_envelope`. ``data`` on success is the raw list
         of War Room entries returned by ``executeCommand`` (callers needing a
         single JSON payload should pull ``entry["Contents"]`` themselves —
         multi-entry results are common and this helper doesn't guess which
-        entry the caller wants).
+        entry the caller wants). Every error message names the brand and instance of its entry
+        when the entry has them.
     :rtype: ``dict``
     """
     import json  # defensive: this block is injected verbatim into other
@@ -570,6 +617,8 @@ def guardian_execute(command, args, using=None):
     if not entries:
         return guardian_envelope(True, data=[])
 
+    command_name = str(command or "")
+    stored_entries_are_data = command_name.lower() == "getentries"
     error_messages = []
     is_auth_error = False
     retryable = False
@@ -577,6 +626,8 @@ def guardian_execute(command, args, using=None):
         if not isinstance(entry, dict):
             continue
         if entry.get("Type") == GUARDIAN_ERROR_ENTRY_TYPE:
+            if stored_entries_are_data and _guardian_entry_is_stored(entry):
+                continue
             # Redact BEFORE flattening to text -- mirrors the success path
             # (GuardianToolBridge's guardian_bridge_shape_result also runs
             # guardian_redact on the structured Contents before
@@ -595,7 +646,7 @@ def guardian_execute(command, args, using=None):
                 message = json.dumps(contents, default=str)
             else:
                 message = entry.get("HumanReadable") or f"{command} failed"
-            error_messages.append(message)
+            error_messages.append(_guardian_entry_error_text(entry, message))
             entry_auth, entry_retryable = _guardian_classify_error_text(message)
             is_auth_error = is_auth_error or entry_auth
             retryable = retryable or entry_retryable
@@ -608,21 +659,11 @@ def guardian_execute(command, args, using=None):
     # JSON string), a memory value or a war-room entry read back can quote the same words
     # as data. A warning without the wording, or next to a data entry, is a normal result and
     # is passed through unchanged, and so is any data that merely mentions the word "error".
-    command_name = str(command or "")
     reads_stored_data = command_name.lower() in _GUARDIAN_STORED_DATA_READERS or command_name.startswith("Guardian")
     if not error_messages and not reads_stored_data:
         import re  # defensive: see the module docstring
 
-        def _carries_data(candidate):
-            if not isinstance(candidate, dict):
-                return False
-            candidate_contents = candidate.get("Contents")
-            if candidate_contents in (None, "", [], {}):
-                return False
-            # another warning that only holds text is not data; any other entry is
-            return not (candidate.get("Type") == GUARDIAN_WARNING_ENTRY_TYPE and isinstance(candidate_contents, str))
-
-        if not any(_carries_data(entry) for entry in entries):
+        if not any(_guardian_entry_carries_data(entry) for entry in entries):
             for entry in entries:
                 if not isinstance(entry, dict) or entry.get("Type") != GUARDIAN_WARNING_ENTRY_TYPE:
                     continue
@@ -635,7 +676,7 @@ def guardian_execute(command, args, using=None):
                     parsed = None
                 if isinstance(parsed, (dict, list)):
                     continue  # a JSON document is data that quotes the wording, not a failure report
-                error_messages.append(contents)
+                error_messages.append(_guardian_entry_error_text(entry, contents))
                 entry_auth, entry_retryable = _guardian_classify_error_text(contents)
                 is_auth_error = is_auth_error or entry_auth
                 retryable = retryable or entry_retryable
@@ -647,6 +688,13 @@ def guardian_execute(command, args, using=None):
     # True alongside is_auth_error -- retrying without fixing credentials
     # will never help regardless of what else looked transient.
     retryable = retryable and not is_auth_error
+
+    if error_messages and partial_ok and any(_guardian_entry_carries_data(entry) for entry in entries):
+        # A plain read answered by several instances: the healthy one returned the rows. The
+        # failures are handed back so the caller can say which instance failed.
+        partial = guardian_envelope(True, data=entries)
+        partial["partial_errors"] = error_messages
+        return partial
 
     if error_messages:
         return guardian_envelope(
@@ -1239,6 +1287,35 @@ def _guardian_rest_post(uri, body_obj):
     )
 
 
+#: Pauses (seconds) before each retry of an incident write that lost a version collision (`errOptimisticLock`):
+#: the analyst's edit that won it is usually done within a moment, so a short wait lets the next read-merge-write
+#: succeed. The number of pauses is the number of retries.
+_GUARDIAN_FIELD_WRITE_RETRY_PAUSES = (0.5, 1, 2)
+
+#: Wording of a server-side failure (an HTTP 5xx from the platform client or the REST API) that a later call can survive.
+_GUARDIAN_FIELD_WRITE_SERVER_ERROR_PATTERN_STR = (
+    r"(?i)status[ :]*\[?5\d\d\]?|\(5\d\d\)|\bhttp[ /\d.]*5\d\d\b|internal server error|bad gateway|"
+    r"service unavailable|gateway time-?out"
+)
+
+
+def _guardian_field_write_retryable(error_text, classified_retryable=False):
+    """True when a failed incident-field write is worth trying again later: a version collision, a timeout or a
+    server-side (5xx) failure. Anything else (a field the incident type does not have, a missing incident, a
+    permission or authentication failure, a malformed reply) is permanent: the same call fails the same way.
+
+    :param error_text: The failure text.
+    :param classified_retryable: ``retryable`` as `guardian_execute` already classified it (timeouts, 429, 502-504).
+    :rtype: ``bool``
+    """
+    import re  # defensive: see the module docstring
+
+    text = (error_text or "").lower()
+    if "optimistic lock" in text or "erroptimisticlock" in text:
+        return True
+    return bool(classified_retryable) or bool(re.search(_GUARDIAN_FIELD_WRITE_SERVER_ERROR_PATTERN_STR, text))
+
+
 def guardian_set_incident_fields(incident_id, fields, details=None):
     """Persist `fields` onto an incident's `CustomFields` via the REST
     full-object merge -- the only form that reliably persists custom-field
@@ -1269,10 +1346,13 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
     cliName), `POST /incident` with the FULL merged object. On a detected
     `errOptimisticLock` failure (the version drifted between this helper's
     own read and write -- a narrow race window, since read-then-write is not
-    atomic), retries the whole read-merge-write cycle once with a fresh read
-    before giving up. Never raises -- every failure mode (incident not found,
-    a REST error, a malformed response shape) resolves to a
-    :func:`guardian_envelope`.
+    atomic), retries the whole read-merge-write cycle with a fresh read up to
+    three times, pausing 0.5, 1 and 2 seconds before them, before giving up.
+    Never raises -- every failure mode (incident not found, a REST error, a
+    malformed response shape) resolves to a :func:`guardian_envelope`. On a
+    failure its ``retryable`` flag says whether trying again later can help
+    (a version collision that outlasted the retries, a timeout, a 5xx) or the
+    failure is permanent.
 
     :param incident_id: The incident id to update (e.g.
         ``demisto.incident().get("id")``).
@@ -1304,16 +1384,21 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
     if not fields and details is None:
         return guardian_envelope(True, data={"id": incident_id, "fields": {}})
 
+    import time  # defensive: see the module docstring
+
     last_error = None
     last_retryable = False
     last_is_auth_error = False
-    for _attempt in range(2):  # one retry on a detected optimistic-lock collision
+    for attempt in range(len(_GUARDIAN_FIELD_WRITE_RETRY_PAUSES) + 1):  # retries only a detected optimistic-lock collision
+        if attempt:
+            time.sleep(_GUARDIAN_FIELD_WRITE_RETRY_PAUSES[attempt - 1])
         read_result = _guardian_rest_post("/incidents/search", {"filter": {"id": [str(incident_id)]}})
         if not read_result["ok"]:
             return guardian_envelope(
                 False,
                 error="guardian_set_incident_fields: incident read failed: {}".format(read_result["error"]),
-                retryable=read_result["retryable"],
+                retryable=_guardian_field_write_retryable(read_result["error"], read_result["retryable"])
+                and not read_result["is_auth_error"],
                 is_auth_error=read_result["is_auth_error"],
             )
 
@@ -1358,7 +1443,7 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
             return guardian_envelope(True, data=data)
 
         last_error = write_result["error"]
-        last_retryable = write_result["retryable"]
+        last_retryable = _guardian_field_write_retryable(last_error, write_result["retryable"])
         last_is_auth_error = write_result["is_auth_error"]
         if "optimistic lock" not in (last_error or "").lower() and "erroptimisticlock" not in (
             last_error or ""
@@ -1370,7 +1455,7 @@ def guardian_set_incident_fields(incident_id, fields, details=None):
     return guardian_envelope(
         False,
         error="guardian_set_incident_fields: incident write failed: {}".format(last_error),
-        retryable=last_retryable,
+        retryable=last_retryable and not last_is_auth_error,
         is_auth_error=last_is_auth_error,
     )
 
@@ -3999,18 +4084,59 @@ GUARDIAN_DISPATCH_COUNTS_LIST_NAME = "guardian_run_dispatch_counts"
 GUARDIAN_DISPATCH_COUNTS_MAX_RUNS = 200
 
 
+def guardian_tick_read_for_write(list_name, kind):
+    """Read a List that the caller is about to REWRITE whole (`createList` creates or overwrites), and say whether
+    that write is safe. A write is safe when the List was read and holds a value of the expected `kind`, when it is
+    empty (a blank value holds nothing a write could lose), or when it does not exist yet. A read that failed for any
+    other reason, or non-blank content that is not of that kind, is NOT an empty List: writing over it would wipe what is
+    there.
+
+    :param list_name: The List to read.
+    :param kind: ``list`` or ``dict``, the JSON type the List holds.
+    :return: ``(value, state)``. `value` is the parsed content (an empty `kind` unless the state is ``"ok"`` with
+        content). `state` is ``"ok"`` (safe to write), ``"failed"`` (the read failed) or ``"unparseable"`` (the
+        content is not valid JSON of that kind).
+    :rtype: ``tuple``
+    """
+    result = guardian_execute("getList", {"listName": list_name})
+    if not result["ok"]:
+        if "item not found" in str(result.get("error") or "").lower():
+            return kind(), "ok"
+        return kind(), "failed"
+    contents = guardian_tick_last_contents(result["data"])
+    if isinstance(contents, str):
+        if not contents.strip():
+            return kind(), "ok"
+        try:
+            contents = json.loads(contents)
+        except ValueError:
+            return kind(), "unparseable"
+    if contents is None:
+        return kind(), "ok"
+    return (contents, "ok") if isinstance(contents, kind) else (kind(), "unparseable")
+
+
 def guardian_tick_load_run_dispatch_counts():
     """Read the whole per-run dispatch-count ledger -- a JSON object ``{run_id: {tool_name: count}}``
-    -- via `getList`. A missing/unreadable/blank/non-object List yields ``{}`` (treated as "nothing
-    dispatched yet"), never a hard failure: this cap is a robustness guard, not a correctness gate.
+    -- via `getList`. A List that does not exist yet, is blank, or holds content that is not an object yields ``{}``
+    (nothing dispatched yet; the ledger is a scratch counter, so unusable content is simply replaced by the next
+    write, and logged). A read that failed yields ``None``: the caller counts from zero for this tick but must not
+    write the ledger back, which would overwrite the other runs' counts. Never a hard failure: this cap is a
+    robustness guard, not a correctness gate.
 
-    :return: the parsed ledger dict (``{}`` when absent).
-    :rtype: ``dict``
+    :return: the parsed ledger dict (``{}`` when absent), or ``None`` when the read failed.
+    :rtype: ``dict`` or ``None``
     """
-    result = guardian_tick_load_list_json(GUARDIAN_DISPATCH_COUNTS_LIST_NAME)
-    if result["ok"] and isinstance(result["data"], dict):
-        return result["data"]
-    return {}
+    ledger, state = guardian_tick_read_for_write(GUARDIAN_DISPATCH_COUNTS_LIST_NAME, dict)
+    if state == "failed":
+        return None
+    if state == "unparseable":
+        demisto.error(
+            "GuardianReasoningTick: '{}' holds content that is not a JSON object; it is replaced by the next write".format(
+                GUARDIAN_DISPATCH_COUNTS_LIST_NAME
+            )
+        )
+    return ledger
 
 
 def guardian_tick_save_run_dispatch_counts(ledger, run_id, counts):
@@ -4025,7 +4151,11 @@ def guardian_tick_save_run_dispatch_counts(ledger, run_id, counts):
     :param counts: this run's ``{tool_name: count}`` map to store.
     """
     if not isinstance(ledger, dict):
-        ledger = {}
+        demisto.error(
+            "GuardianReasoningTick: run dispatch counts not saved: the ledger could not be read, so writing it "
+            "would overwrite the other runs' counts"
+        )
+        return
     ledger[run_id] = counts
     if len(ledger) > GUARDIAN_DISPATCH_COUNTS_MAX_RUNS:
         keep = list(ledger.keys())[-GUARDIAN_DISPATCH_COUNTS_MAX_RUNS:]
@@ -4047,7 +4177,7 @@ def guardian_tick_reset_run_dispatch_counts(run_id):
     Writes only when there is something to forget. Never raises."""
     try:
         ledger = guardian_tick_load_run_dispatch_counts()
-        if run_id in ledger:
+        if isinstance(ledger, dict) and run_id in ledger:
             ledger.pop(run_id)
             guardian_execute(
                 "createList", {"listName": GUARDIAN_DISPATCH_COUNTS_LIST_NAME, "listData": json.dumps(ledger)}
@@ -4074,14 +4204,20 @@ GUARDIAN_VERDICT_FIELD_RESETS = {
 #
 # - `guardian_settings.incident_fields_enabled=false` turns them all off from the start, silently
 #   (`loop_state["incident_fields_enabled"]`, refreshed from the setting on every tick).
-# - Otherwise the first failed write sets `loop_state["field_writes_off"]` (with the reason) and the run stops
-#   trying: one warning is added to that tick's narration (see `guardian_tick_field_writes_warning`).
+# - Otherwise a PERMANENT failure (the incident cannot take the field), or the third failure in a row, sets
+#   `loop_state["field_writes_off"]` (with the reason) and the run stops trying: one warning is added to that tick's
+#   narration (see `guardian_tick_field_writes_warning`). A failure that can pass (a version collision with an analyst's
+#   edit, a timeout, a server error) only counts: the next write, which comes every turn, tries again, and a success
+#   resets the count. The verdict write at the conclusion is attempted even when writes are off.
 #
 # Not affected: the tool bridge's approved `setIncident` (it uses `guardian_set_incident_fields` itself and must
 # report real failures), and everything security-relevant (kill switch, approvals, the allowlist).
 
 #: Why the loop writes no issue fields when `guardian_settings.incident_fields_enabled` is false.
 GUARDIAN_FIELDS_DISABLED_REASON = "incident_fields_enabled is false in guardian_settings"
+
+#: This many failed field writes in a row (each one a failure that could pass) switch the run's field writes off.
+GUARDIAN_FIELD_WRITE_MAX_CONSECUTIVE_FAILURES = 3
 
 
 def guardian_tick_apply_field_setting(loop_state, settings):
@@ -4090,20 +4226,24 @@ def guardian_tick_apply_field_setting(loop_state, settings):
         loop_state["incident_fields_enabled"] = (settings or {}).get("incident_fields_enabled", True) is not False
 
 
-def guardian_tick_field_write(loop_state, incident_id, fields):
+def guardian_tick_field_write(loop_state, incident_id, fields, force=False):
     """Write loop-telemetry `fields` on the incident, unless the run has field writes off.
 
+    :param force: Attempt the write even when the run's writes were switched off by an earlier failure (the verdict
+        write at the conclusion). The setting that turns writes off from the start is still honoured.
     :return: ``(status, reason)``. `status` is ``"ok"`` (saved), ``"skipped"`` (nothing to write to, or the
         setting is off; `reason` says which) or ``"error"`` (the write failed now, or failed earlier in this run and
-        the run stopped trying; `reason` is the error). The first failure sets ``loop_state["field_writes_off"]``.
-        Never raises.
+        the run stopped trying; `reason` is the error). A permanent failure, or the third failure in a row
+        (``loop_state["field_write_failures"]``; a success resets it), sets ``loop_state["field_writes_off"]``. A
+        failure that can pass leaves the writes on. Never raises.
     """
     state = loop_state if isinstance(loop_state, dict) else {}
     if not incident_id:
         return "skipped", "no incident"
     if state.get("incident_fields_enabled") is False:
         return "skipped", GUARDIAN_FIELDS_DISABLED_REASON
-    if state.get("field_writes_off"):
+    already_off = bool(state.get("field_writes_off"))
+    if already_off and not force:
         return "error", state.get("field_writes_off_reason") or "an earlier issue field write failed in this run"
     try:
         written = guardian_set_incident_fields(incident_id, fields)
@@ -4111,11 +4251,16 @@ def guardian_tick_field_write(loop_state, incident_id, fields):
         written = {"ok": False, "error": str(exc)}
     if isinstance(written, dict) and written.get("ok") is False:
         reason = str(written.get("error") or "unknown error")
-        if isinstance(loop_state, dict):
-            loop_state["field_writes_off"] = True
-            loop_state["field_writes_off_reason"] = reason
+        if isinstance(loop_state, dict) and not already_off:
+            failures = int(loop_state.get("field_write_failures") or 0) + 1
+            loop_state["field_write_failures"] = failures
+            if not written.get("retryable") or failures >= GUARDIAN_FIELD_WRITE_MAX_CONSECUTIVE_FAILURES:
+                loop_state["field_writes_off"] = True
+                loop_state["field_writes_off_reason"] = reason
         demisto.error("GuardianReasoningTick: failed to write {}: {}".format("/".join(sorted(fields)), reason))
         return "error", reason
+    if isinstance(loop_state, dict):
+        loop_state["field_write_failures"] = 0
     return "ok", ""
 
 
@@ -4125,6 +4270,42 @@ def guardian_tick_field_writes_warning(loop_state):
         "[WARNING: Custom issue fields could not be written on this tenant; cost is in guardian_cost_ledger and "
         "the verdict in guardian_audit. Field writes are off for this run. ({})]".format(
             loop_state.get("field_writes_off_reason") or "no reason given"
+        )
+    )
+
+
+def guardian_tick_count_audit_write(loop_state, audit_result):
+    """Count an audit row that did not reach the shared `guardian_audit` List. `GuardianAuditWrite` stays ``ok`` when
+    only the List write failed (the War Room note is the record of last resort) and says so with ``list_saved=false``;
+    a call that failed completely (``ok`` false: the note itself could not be written) is lost too. `audit_result` is
+    the `guardian_execute` envelope of that call (the tool bridge hands it back as ``audit``). Never raises."""
+    try:
+        if not isinstance(audit_result, dict) or not isinstance(loop_state, dict):
+            return
+        contents = guardian_tick_last_contents(audit_result.get("data"))
+        if audit_result.get("ok") is False or (isinstance(contents, dict) and contents.get("list_saved") is False):
+            loop_state["audit_write_failures"] = int(loop_state.get("audit_write_failures") or 0) + 1
+    except Exception as exc:
+        demisto.debug("GuardianReasoningTick: could not read the audit write result: {}".format(exc))
+
+
+#: The statuses of a session that has ended.
+GUARDIAN_TICK_FINAL_STATUSES = ("done", "stopped", "error")
+
+
+def guardian_tick_lost_writes_note(loop_state):
+    """One narration line for the writes this run lost (a `GuardianCostLedger` call that failed, an audit row that did
+    not reach the `guardian_audit` List), with the counts; ``""`` when both are zero."""
+    if not isinstance(loop_state, dict):
+        return ""
+    cost_lost = int(loop_state.get("cost_write_failures") or 0)
+    audit_lost = int(loop_state.get("audit_write_failures") or 0)
+    if not cost_lost and not audit_lost:
+        return ""
+    return (
+        "[WARNING: writes lost in this run -- cost ledger: {}, audit List: {}. The run's cost total and cost field may "
+        "be understated, and guardian_audit may miss rows; the War Room notes hold every audit row.]".format(
+            cost_lost, audit_lost
         )
     )
 
@@ -4216,7 +4397,7 @@ def guardian_tick_trim_archive_rows(rows, max_bytes):
 
 
 def guardian_tick_persist_dropped_transcript(dropped_messages, run_id, tick, per_message_cap=None, max_bytes=None,
-                                             session_id=None):
+                                             session_id=None, loop_state=None):
     """Best-effort, append-only archive of one compaction event's VERBATIM
     dropped messages.
 
@@ -4239,6 +4420,8 @@ def guardian_tick_persist_dropped_transcript(dropped_messages, run_id, tick, per
     :param max_bytes: Total size of the archive List; default :data:`GUARDIAN_DROPPED_TRANSCRIPT_MAX_BYTES`.
     :param session_id: The run state's `session_id`, stored in the row so a later reader can tell this session's rows from
         those of an earlier run on the same incident (the run id is the incident id).
+    :param loop_state: The run's state; ``archive_write_skipped`` counts the writes skipped because the archive could
+        not be read safely (the write replaces the whole List, so it would wipe the rows already archived).
     :rtype: ``None``
     """
     if not dropped_messages:
@@ -4267,8 +4450,15 @@ def guardian_tick_persist_dropped_transcript(dropped_messages, run_id, tick, per
             "dropped_messages": guardian_tick_cap_archive_messages(dropped_messages, per_message_cap),
         }
 
-        load_result = guardian_tick_load_list_json(GUARDIAN_DROPPED_TRANSCRIPT_LIST_NAME)
-        rows = load_result["data"] if load_result["ok"] and isinstance(load_result["data"], list) else []
+        rows, read_state = guardian_tick_read_for_write(GUARDIAN_DROPPED_TRANSCRIPT_LIST_NAME, list)
+        if read_state != "ok":
+            demisto.error(
+                "GuardianReasoningTick: dropped-transcript archive row not saved: '{}' could not be read as a JSON "
+                "list, and writing it would replace the rows already archived".format(GUARDIAN_DROPPED_TRANSCRIPT_LIST_NAME)
+            )
+            if isinstance(loop_state, dict):
+                loop_state["archive_write_skipped"] = int(loop_state.get("archive_write_skipped") or 0) + 1
+            return
         rows = rows + [row]
         if len(rows) > GUARDIAN_DROPPED_TRANSCRIPT_MAX_ROWS:
             rows = rows[-GUARDIAN_DROPPED_TRANSCRIPT_MAX_ROWS:]
@@ -4414,7 +4604,7 @@ def guardian_tick_extract_pending(tool_result):
     return None
 
 
-def guardian_tick_redispatch_approved_tool(row, tick, run_id):
+def guardian_tick_redispatch_approved_tool(row, tick, run_id, loop_state=None):
     """Row is an `approved`, `kind:"tool"` ledger row -- re-dispatch it
     through `GuardianToolBridge` WITH the approved token so it executes
     exactly once, and build the `"[System]: ..."` transcript note describing
@@ -4449,6 +4639,8 @@ def guardian_tick_redispatch_approved_tool(row, tick, run_id):
         )
 
     contents = guardian_tick_last_contents(result["data"])
+    if isinstance(contents, dict):
+        guardian_tick_count_audit_write(loop_state, contents.get("audit"))
     tool_result = contents.get("tool_result") if isinstance(contents, dict) else None
     if not isinstance(tool_result, dict):
         return (
@@ -4465,7 +4657,7 @@ def guardian_tick_redispatch_approved_tool(row, tick, run_id):
         "dispatched, but FAILED: {}".format(tool_name, approval_id, resolved_by, tool_result.get("error"))
 
 
-def guardian_tick_redispatch_plan_step(step, plan_approval_id, step_index, tick, run_id):
+def guardian_tick_redispatch_plan_step(step, plan_approval_id, step_index, tick, run_id, loop_state=None):
     """One step of :func:`guardian_tick_redispatch_approved_plan` -- calls
     `GuardianToolBridge` with the plan-scoped token for exactly ONE step.
 
@@ -4496,6 +4688,8 @@ def guardian_tick_redispatch_plan_step(step, plan_approval_id, step_index, tick,
         return "step {} ({}): re-dispatch call failed: {}".format(step_index, tool_name, result["error"])
 
     contents = guardian_tick_last_contents(result["data"])
+    if isinstance(contents, dict):
+        guardian_tick_count_audit_write(loop_state, contents.get("audit"))
     tool_result = contents.get("tool_result") if isinstance(contents, dict) else None
     if not isinstance(tool_result, dict):
         return "step {} ({}): bridge returned no usable result".format(step_index, tool_name)
@@ -4504,7 +4698,7 @@ def guardian_tick_redispatch_plan_step(step, plan_approval_id, step_index, tick,
     return "step {} ({}): FAILED -- {}".format(step_index, tool_name, tool_result.get("error"))
 
 
-def guardian_tick_redispatch_approved_plan(row, tick, run_id):
+def guardian_tick_redispatch_approved_plan(row, tick, run_id, loop_state=None):
     """Row is an `approved`, `kind:"plan"` ledger row -- re-dispatch EVERY
     step through `GuardianToolBridge` with that step's own plan-scoped
     token (per-step gate skipped, every step still individually audited),
@@ -4519,7 +4713,7 @@ def guardian_tick_redispatch_approved_plan(row, tick, run_id):
     steps = row.get("steps") if isinstance(row.get("steps"), list) else []
 
     summaries = [
-        guardian_tick_redispatch_plan_step(step, approval_id, index, tick, run_id) for index, step in enumerate(steps)
+        guardian_tick_redispatch_plan_step(step, approval_id, index, tick, run_id, loop_state) for index, step in enumerate(steps)
     ]
 
     return "[System]: plan approval_id={} was APPROVED by {} -- executed {} step(s):\n- {}".format(
@@ -5094,6 +5288,8 @@ def guardian_tick_charge_turn_cost(turn, run_id, loop_state, trigger, tick_count
     )
     if not result["ok"]:
         demisto.error("GuardianReasoningTick: GuardianCostLedger call failed: {}".format(result["error"]))
+        # This turn is missing from the run total and from the cost field: count it so the narration can say so.
+        loop_state["cost_write_failures"] = int(loop_state.get("cost_write_failures") or 0) + 1
         return ""
 
     contents = guardian_tick_last_contents(result["data"])
@@ -5213,7 +5409,7 @@ def guardian_tick_scope_violation(tool_name, arguments, scope_incident):
     ).format(own=own, tool=tool_name)
 
 
-def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=None, limits=None):
+def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=None, limits=None, loop_state=None):
     """Dispatch one model `tool_call` through GuardianToolBridge -- the
     single security chokepoint -- and return the normalized
     `Guardian.ToolResult` shape. Never raises.
@@ -5228,6 +5424,8 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
         for an unscoped run. See :func:`guardian_tick_scope_violation`.
     :param limits: The run's derived limits (`settings["limits"]`). The bridge cuts a result at the same
         per-result ceiling this tick uses, so it is handed the numbers rather than resolving them again.
+    :param loop_state: The run's state; ``audit_write_failures`` counts the call's audit rows that did not reach the
+        shared audit List.
     :return: ``{"tool_call_id", "tool_name", "status", "ok", "result",
         "error", "truncated", "truncation_note"}`` -- GuardianToolBridge's
         own `Guardian.ToolResult` shape, or a locally-synthesized error of
@@ -5289,6 +5487,8 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
     # Guardian.ToolResult in Context -- see the "Component callers" comment
     # block on same-execution Context staleness.
     contents = guardian_tick_last_contents(result["data"])
+    if isinstance(contents, dict):
+        guardian_tick_count_audit_write(loop_state, contents.get("audit"))
     tool_result = contents.get("tool_result") if isinstance(contents, dict) else None
     if not isinstance(tool_result, dict):
         return {
@@ -6488,7 +6688,8 @@ def guardian_tick_attempt_compaction(messages, settings, loop_state, run_id, tri
         # never blocks or fails compaction.
         guardian_tick_persist_dropped_transcript(
             plan["dropped"], run_id, loop_state.get("tick"), settings.get("evidence_truncate_bytes"),
-            (settings.get("raw") or {}).get("dropped_transcript_max_bytes"), loop_state.get("session_id"))
+            (settings.get("raw") or {}).get("dropped_transcript_max_bytes"), loop_state.get("session_id"),
+            loop_state=loop_state)
 
         loop_state["dropped_count"] = loop_state.get("dropped_count", 0) + messages_summarized
         loop_state["compact_cooldown"] = 0
@@ -7259,7 +7460,7 @@ def guardian_tick_write_parsed_verdict(parsed, incident_id, source=None, loop_st
     }
     # A failed write must not be recorded as "ok" (the summary fields would stay empty while the audit trail
     # claimed success), and must not look like a missing verdict either.
-    save_status, save_reason = guardian_tick_field_write(loop_state, incident_id, fields)
+    save_status, save_reason = guardian_tick_field_write(loop_state, incident_id, fields, force=True)
     verdict_detail = {"verdict": parsed["verdict"], "confidence": parsed["confidence"], "techniques": parsed["techniques"]}
     if isinstance(loop_state, dict):
         loop_state["verdict"] = dict(verdict_detail)
@@ -7274,7 +7475,7 @@ def guardian_tick_write_parsed_verdict(parsed, incident_id, source=None, loop_st
     if source:
         verdict_detail["source"] = source
     try:
-        guardian_execute(
+        audit_result = guardian_execute(
             "GuardianAuditWrite",
             {
                 "action": "verdict_write",
@@ -7283,6 +7484,7 @@ def guardian_tick_write_parsed_verdict(parsed, incident_id, source=None, loop_st
                 "detail": json.dumps(verdict_detail),
             },
         )
+        guardian_tick_count_audit_write(loop_state, audit_result)
     except Exception:
         pass
     return True
@@ -7411,7 +7613,8 @@ def guardian_tick_record_unstructured_outcome(conclusion_prose, raw_answer, inci
         written = guardian_execute("GuardianAuditWrite", row)
         if isinstance(written, dict) and written.get("ok") is False:
             # An older GuardianAuditWrite does not know the status "warning"; the row must not be lost.
-            guardian_execute("GuardianAuditWrite", dict(row, status="error"))
+            written = guardian_execute("GuardianAuditWrite", dict(row, status="error"))
+        guardian_tick_count_audit_write(loop_state, written)
     except Exception as exc:
         demisto.debug("GuardianReasoningTick: could not write the format violation audit row: {}".format(exc))
     if not recorded:
@@ -7825,11 +8028,20 @@ def guardian_reasoning_tick_run(args):
     triage_run = guardian_tick_is_triage(loop_state)
     guardian_tick_arm_route(loop_state)
 
+    state_at_start = loop_state.get("status") if isinstance(loop_state, dict) else None
+
     def _finish(narration, **kwargs):
         if prefix_lines:
             narration = "\n".join(prefix_lines) + "\n" + narration
         if not fields_were_off and isinstance(loop_state, dict) and loop_state.get("field_writes_off"):
             narration += "\n\n" + guardian_tick_field_writes_warning(loop_state)
+        # Only the turn that concludes the session says what was lost: not a stray re-entry of an ended one.
+        ended_now = kwargs.get("loop_state") if isinstance(kwargs.get("loop_state"), dict) else {}
+        if (not kwargs.get("reschedule") and state_at_start not in GUARDIAN_TICK_FINAL_STATUSES
+                and ended_now.get("status") in GUARDIAN_TICK_FINAL_STATUSES):
+            lost_writes = guardian_tick_lost_writes_note(loop_state)
+            if lost_writes:
+                narration += "\n\n" + lost_writes
         return guardian_tick_outcome(narration, **kwargs)
 
     def _persist(state):
@@ -8033,9 +8245,9 @@ def guardian_reasoning_tick_run(args):
             # model reacts to the outcome as soon as possible, no extra idle
             # tick.
             if (row.get("kind") or "tool") == "plan":
-                note = guardian_tick_redispatch_approved_plan(row, tick, run_id)
+                note = guardian_tick_redispatch_approved_plan(row, tick, run_id, loop_state)
             else:
-                note = guardian_tick_redispatch_approved_tool(row, tick, run_id)
+                note = guardian_tick_redispatch_approved_tool(row, tick, run_id, loop_state)
             messages.append({"role": "user", "content": note})
             loop_state["pending"] = None
             loop_state["pending_ticks"] = 0
@@ -8084,9 +8296,9 @@ def guardian_reasoning_tick_run(args):
                     # the action still executes THIS tick instead of being
                     # orphaned by a loop that's about to stop for good.
                     if (refreshed_row.get("kind") or "tool") == "plan":
-                        note = guardian_tick_redispatch_approved_plan(refreshed_row, tick, run_id)
+                        note = guardian_tick_redispatch_approved_plan(refreshed_row, tick, run_id, loop_state)
                     else:
-                        note = guardian_tick_redispatch_approved_tool(refreshed_row, tick, run_id)
+                        note = guardian_tick_redispatch_approved_tool(refreshed_row, tick, run_id, loop_state)
                     messages.append({"role": "user", "content": note})
                     loop_state["pending"] = None
                     loop_state["pending_ticks"] = 0
@@ -8431,8 +8643,8 @@ def guardian_reasoning_tick_run(args):
         # fresh via getList, not in loop_state (Context), which a timed-out ScheduledCommand
         # re-poll reads stale. `run_dispatch_ledger` is the whole
         # {run_id: {tool: count}} object; `tool_dispatch_counts` is THIS run's slice.
-        run_dispatch_ledger = guardian_tick_load_run_dispatch_counts()
-        tool_dispatch_counts = run_dispatch_ledger.get(run_id)
+        run_dispatch_ledger = guardian_tick_load_run_dispatch_counts()  # None: unreadable, never written back
+        tool_dispatch_counts = run_dispatch_ledger.get(run_id) if isinstance(run_dispatch_ledger, dict) else None
         if not isinstance(tool_dispatch_counts, dict):
             tool_dispatch_counts = {}
         # Each result of this turn is cut to the per-result ceiling, or to an equal split of the turn's share of
@@ -8501,7 +8713,7 @@ def guardian_reasoning_tick_run(args):
                 else:
                     tool_result = guardian_tick_dispatch_tool_call(
                         tool_call, tick, run_id, loop_state.get("scope_incident"),
-                        guardian_tick_bridge_limits(settings, result_cap))
+                        guardian_tick_bridge_limits(settings, result_cap), loop_state=loop_state)
                     tool_dispatch_counts[tool_name] = tool_dispatch_counts.get(tool_name, 0) + 1
                     guardian_tick_record_evidence(
                         loop_state, tool_name, (tool_call.get("function") or {}).get("arguments"), tool_result

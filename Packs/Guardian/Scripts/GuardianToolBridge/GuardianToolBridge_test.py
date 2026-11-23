@@ -4025,3 +4025,223 @@ def test_run_read_only_spl_in_a_list_query_is_dispatched_as_text(monkeypatch):
 
     assert result["data"]["tool_result"]["status"] == "ok"
     assert executed == [{"query": "index=notable | head 5"}]
+
+
+# --- stored War Room error entries and partial answers of a plain read -------
+
+
+def _multi_handler(*entries):
+    return lambda args: list(entries)
+
+
+_STALE_ENTRY = {
+    "Type": 4,
+    "Brand": "ExampleBrand",
+    "ModuleName": "example_stale",
+    "Contents": "Login failed: 401 Unauthorized Bearer abcdefghijklmnop1234",
+}
+_HEALTHY_ENTRY = {"Type": 1, "Brand": "ExampleBrand", "ModuleName": "example_healthy", "Contents": {"rows": [1, 2]}}
+
+
+def test_run_get_entries_marks_a_stored_error_entry_and_does_not_fail_the_call(monkeypatch):
+    stored = {"Type": 4, "ID": "21@1", "Contents": "Login failed: 401 Unauthorized"}
+    note = {"Type": 1, "ID": "22@1", "Contents": "an analyst note"}
+    audit = _install_gates(
+        monkeypatch,
+        allowlist={"commands": ["getEntries"]},
+        command_handlers={"getEntries": _multi_handler(stored, note)},
+    )
+
+    result = gtb.guardian_tool_bridge_run("getEntries", {"id": "1"})
+
+    tool_result = result["data"]["tool_result"]
+    assert tool_result["status"] == "ok"
+    assert tool_result["ok"] is True
+    assert tool_result["error"] is None
+    marked, plain = tool_result["result"]
+    assert marked[gtb.GUARDIAN_BRIDGE_STORED_ERROR_KEY] is True
+    assert "not a failure of this call" in marked["note"]
+    assert marked["contents"] == "Login failed: 401 Unauthorized"
+    assert plain == "an analyst note"
+    assert audit["calls"][0]["status"] == "ok"
+    assert audit["calls"][0]["detail"]["is_auth_error"] is False
+
+
+def test_run_get_entries_error_entry_without_an_id_is_still_a_failure(monkeypatch):
+    _install_gates(
+        monkeypatch,
+        allowlist={"commands": ["getEntries"]},
+        command_handlers={"getEntries": _multi_handler({"Type": 4, "Contents": "no such investigation"})},
+    )
+
+    tool_result = gtb.guardian_tool_bridge_run("getEntries", {"id": "1"})["data"]["tool_result"]
+
+    assert tool_result["status"] == "error"
+    assert tool_result["ok"] is False
+    assert "partial_errors_note" not in tool_result
+
+
+def test_run_plain_read_with_one_failed_instance_succeeds_and_says_so(monkeypatch):
+    audit = _install_gates(
+        monkeypatch,
+        policy={},
+        command_handlers={"domain": _multi_handler(_HEALTHY_ENTRY, _STALE_ENTRY)},
+    )
+
+    result = gtb.guardian_tool_bridge_run("domain", {"domain": "example.org"})
+
+    tool_result = result["data"]["tool_result"]
+    assert tool_result["status"] == "ok"
+    assert tool_result["ok"] is True
+    assert tool_result["error"] is None
+    assert tool_result["result"] == {"rows": [1, 2]}  # the failed instance's raw text is not in the result
+    note = tool_result["partial_errors_note"]
+    assert note.startswith("1 instance(s) failed")
+    assert "[ExampleBrand/example_stale] Login failed" in note
+    assert "abcdefghijklmnop1234" not in note  # scrubbed like detail.error
+    detail = audit["calls"][0]["detail"]
+    assert len(detail["partial_errors"]) == 1
+    assert "[ExampleBrand/example_stale] Login failed" in detail["partial_errors"][0]
+    assert "abcdefghijklmnop1234" not in detail["partial_errors"][0]
+
+
+def test_run_plain_read_without_a_failure_has_no_partial_errors_key(monkeypatch):
+    audit = _install_gates(monkeypatch, policy={}, command_handlers={"domain": _multi_handler(_HEALTHY_ENTRY)})
+
+    tool_result = gtb.guardian_tool_bridge_run("domain", {"domain": "example.org"})["data"]["tool_result"]
+
+    assert "partial_errors_note" not in tool_result
+    assert "partial_errors" not in audit["calls"][0]["detail"]
+
+
+def test_run_guardian_script_never_opts_in_to_a_partial_answer(monkeypatch):
+    _install_gates(
+        monkeypatch,
+        policy={},
+        allowlist={"commands": ["GuardianMemory"]},
+        command_handlers={"GuardianMemory": _multi_handler(_HEALTHY_ENTRY, _STALE_ENTRY)},
+    )
+
+    tool_result = gtb.guardian_tool_bridge_run("GuardianMemory", {"op": "search"})["data"]["tool_result"]
+
+    assert tool_result["status"] == "error"
+    assert tool_result["ok"] is False
+    assert "partial_errors_note" not in tool_result
+
+
+def test_run_passes_partial_ok_only_for_a_plain_read(monkeypatch):
+    seen = {}
+    real_execute = gtb.guardian_execute
+
+    def spy(command, args, using=None, partial_ok=False):
+        if command in ("domain", "GuardianMemory"):
+            seen[command] = partial_ok
+        return real_execute(command, args, using=using, partial_ok=partial_ok)
+
+    _install_gates(
+        monkeypatch,
+        policy={},
+        allowlist={"commands": ["domain", "GuardianMemory"]},
+        command_handlers={"domain": _multi_handler(_HEALTHY_ENTRY), "GuardianMemory": _multi_handler(_HEALTHY_ENTRY)},
+    )
+    monkeypatch.setattr(gtb, "guardian_execute", spy)
+
+    gtb.guardian_tool_bridge_run("domain", {"domain": "example.org"})
+    gtb.guardian_tool_bridge_run("GuardianMemory", {"op": "search"})
+
+    assert seen == {"domain": True, "GuardianMemory": False}
+
+
+@pytest.mark.parametrize(
+    "tool_name, risk_tier, in_policy, decision, on_allowlist, approved_via, expected",
+    [
+        ("ip", "soft", False, "allow", True, None, True),
+        ("ip", "destructive", False, "allow", True, None, False),
+        ("ip", "credential", False, "allow", True, None, False),
+        ("ip", "soft", True, "require_approval", True, None, False),
+        ("ip", "soft", False, "allow", False, None, False),
+        ("ip", "soft", False, "allow", True, {"approval_id": "x"}, False),
+        ("GuardianCaseNote", "soft", False, "allow", True, None, False),
+        ("", "soft", False, "allow", True, None, True),
+    ],
+)
+def test_is_plain_read_only_for_an_allowlisted_soft_unclassified_read(
+    tool_name, risk_tier, in_policy, decision, on_allowlist, approved_via, expected
+):
+    policy_check = {"in_policy": in_policy, "decision": decision}
+
+    assert gtb.guardian_bridge_is_plain_read(tool_name, risk_tier, policy_check, on_allowlist, approved_via) is expected
+
+
+def test_run_get_entries_masks_a_token_in_a_stored_error_entry(monkeypatch):
+    """The call no longer fails on a stored red entry, so the error path's scrub does not run: the entry's text is masked
+    here before it can reach the model."""
+    fake_token = "xo" "xb-1234567890abcdefghij"
+    stored = {"Type": 4, "ID": "21@1", "Contents": "Login failed, token " + fake_token + " rejected"}
+    _install_gates(
+        monkeypatch, allowlist={"commands": ["getEntries"]}, command_handlers={"getEntries": _multi_handler(stored)}
+    )
+
+    tool_result = gtb.guardian_tool_bridge_run("getEntries", {"id": "1"})["data"]["tool_result"]
+
+    assert tool_result["status"] == "ok" and tool_result["ok"] is True
+    marked = tool_result["result"]
+    assert marked[gtb.GUARDIAN_BRIDGE_STORED_ERROR_KEY] is True
+    assert fake_token not in json.dumps(tool_result) and "Login failed" in marked["contents"]
+
+
+def test_run_a_command_only_on_the_runtime_allowlist_never_opts_in_to_a_partial_answer(monkeypatch):
+    seen = {}
+    real_execute = gtb.guardian_execute
+
+    def spy(command, args, using=None, partial_ok=False):
+        if command == "domain":
+            seen[command] = partial_ok
+        return real_execute(command, args, using=using, partial_ok=partial_ok)
+
+    _install_gates(
+        monkeypatch,
+        policy={},
+        allowlist={"commands": ["ip"]},  # the pack-seeded baseline does not name it
+        runtime_allowlist={"commands": ["ip", "domain"]},  # an operator added it
+        command_handlers={"domain": _multi_handler(_HEALTHY_ENTRY, _STALE_ENTRY)},
+    )
+    monkeypatch.setattr(gtb, "guardian_execute", spy)
+
+    tool_result = gtb.guardian_tool_bridge_run("domain", {"domain": "example.org"})["data"]["tool_result"]
+
+    assert seen == {"domain": False}
+    assert tool_result["status"] == "error" and "partial_errors_note" not in tool_result
+
+
+def test_run_a_command_on_both_allowlists_opts_in_to_a_partial_answer(monkeypatch):
+    seen = {}
+    real_execute = gtb.guardian_execute
+
+    def spy(command, args, using=None, partial_ok=False):
+        if command == "domain":
+            seen[command] = partial_ok
+        return real_execute(command, args, using=using, partial_ok=partial_ok)
+
+    _install_gates(
+        monkeypatch,
+        policy={},
+        allowlist={"commands": ["domain"]},
+        runtime_allowlist={"commands": ["domain"]},
+        command_handlers={"domain": _multi_handler(_HEALTHY_ENTRY, _STALE_ENTRY)},
+    )
+    monkeypatch.setattr(gtb, "guardian_execute", spy)
+
+    tool_result = gtb.guardian_tool_bridge_run("domain", {"domain": "example.org"})["data"]["tool_result"]
+
+    assert seen == {"domain": True} and tool_result["status"] == "ok"
+
+
+def test_the_baseline_allowlist_check_is_false_when_the_baseline_cannot_be_read(monkeypatch):
+    monkeypatch.setattr(gtb, "guardian_bridge_load_list_json", lambda name: gtb.guardian_envelope(False, error="boom"))
+    assert gtb.guardian_bridge_on_baseline_allowlist("domain") is False
+    monkeypatch.setattr(gtb, "guardian_bridge_load_list_json", lambda name: gtb.guardian_envelope(True, data="not an allowlist"))
+    assert gtb.guardian_bridge_on_baseline_allowlist("domain") is False
+    monkeypatch.setattr(gtb, "guardian_bridge_load_list_json", lambda name: gtb.guardian_envelope(True, data={"commands": ["domain"]}))
+    assert gtb.guardian_bridge_on_baseline_allowlist("domain") is True
+    assert gtb.guardian_bridge_on_baseline_allowlist("ip") is False

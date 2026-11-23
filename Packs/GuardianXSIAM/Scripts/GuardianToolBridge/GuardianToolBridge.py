@@ -584,7 +584,46 @@ def _guardian_classify_error_text(message):
     return is_auth_error, retryable
 
 
-def guardian_execute(command, args, using=None):
+def _guardian_entry_carries_data(candidate):
+    """True when a War Room entry holds a payload a caller can use.
+
+    An empty entry, an error entry and a warning that only holds text are not data.
+    """
+    if not isinstance(candidate, dict):
+        return False
+    if candidate.get("Type") == GUARDIAN_ERROR_ENTRY_TYPE:
+        return False
+    candidate_contents = candidate.get("Contents")
+    if candidate_contents in (None, "", [], {}):
+        return False
+    # another warning that only holds text is not data; any other entry is
+    return not (candidate.get("Type") == GUARDIAN_WARNING_ENTRY_TYPE and isinstance(candidate_contents, str))
+
+
+def _guardian_entry_is_stored(entry):
+    """True for an entry that `getEntries` read back from the War Room: a stored entry has an ID."""
+    entry_id = entry.get("ID")
+    return entry_id is not None and str(entry_id).strip() != ""
+
+
+def _guardian_entry_source(entry):
+    """The brand and instance an entry came from, as ``brand/instance`` (empty when it carries neither)."""
+    metadata = entry.get("Metadata") if isinstance(entry.get("Metadata"), dict) else {}
+    brand = metadata.get("brand") or entry.get("Brand") or ""
+    instance = metadata.get("instance") or entry.get("ModuleName") or ""
+    parts = [str(part) for part in (brand, instance) if part]
+    if len(parts) == 2 and parts[0] == parts[1]:
+        parts = parts[:1]
+    return "/".join(parts)
+
+
+def _guardian_entry_error_text(entry, message):
+    """Prefix an error message with the brand and instance that produced it, when the entry names them."""
+    source = _guardian_entry_source(entry)
+    return f"[{source}] {message}" if source else message
+
+
+def guardian_execute(command, args, using=None, partial_ok=False):
     """Run a Cortex platform command via ``demisto.executeCommand`` with the Guardian
     no-silent-success discipline.
 
@@ -603,6 +642,8 @@ def guardian_execute(command, args, using=None):
     ``ok=False`` if **any** entry is an error entry — this function itself
     also never raises (a Python exception from the call itself, e.g. a bad
     command name, is caught and turned into a ``retryable`` envelope).
+    One exception: ``getEntries`` returns the War Room's STORED entries, and an old red entry
+    (it carries an ``ID``) is data of that read, not a failure of this call.
 
     :param command: The Cortex platform command / script name to run (e.g. ``"ip"``,
         ``"setIncident"``).
@@ -612,11 +653,17 @@ def guardian_execute(command, args, using=None):
     :param using: Optional integration instance name to pin the command to
         (passed through as the ``using`` arg Cortex platform recognizes).
     :type using: ``str`` or ``None``
+    :param partial_ok: Only for a plain read that several integration instances may answer. When
+        some entries are errors and at least one other entry carries data, the call is ``ok`` and
+        the error messages are returned under one extra key, ``partial_errors``. Leave it off for
+        any command that changes something: one failed instance must stay a failure.
+    :type partial_ok: ``bool``
     :return: A :func:`guardian_envelope`. ``data`` on success is the raw list
         of War Room entries returned by ``executeCommand`` (callers needing a
         single JSON payload should pull ``entry["Contents"]`` themselves —
         multi-entry results are common and this helper doesn't guess which
-        entry the caller wants).
+        entry the caller wants). Every error message names the brand and instance of its entry
+        when the entry has them.
     :rtype: ``dict``
     """
     import json  # defensive: this block is injected verbatim into other
@@ -639,6 +686,8 @@ def guardian_execute(command, args, using=None):
     if not entries:
         return guardian_envelope(True, data=[])
 
+    command_name = str(command or "")
+    stored_entries_are_data = command_name.lower() == "getentries"
     error_messages = []
     is_auth_error = False
     retryable = False
@@ -646,6 +695,8 @@ def guardian_execute(command, args, using=None):
         if not isinstance(entry, dict):
             continue
         if entry.get("Type") == GUARDIAN_ERROR_ENTRY_TYPE:
+            if stored_entries_are_data and _guardian_entry_is_stored(entry):
+                continue
             # Redact BEFORE flattening to text -- mirrors the success path
             # (GuardianToolBridge's guardian_bridge_shape_result also runs
             # guardian_redact on the structured Contents before
@@ -664,7 +715,7 @@ def guardian_execute(command, args, using=None):
                 message = json.dumps(contents, default=str)
             else:
                 message = entry.get("HumanReadable") or f"{command} failed"
-            error_messages.append(message)
+            error_messages.append(_guardian_entry_error_text(entry, message))
             entry_auth, entry_retryable = _guardian_classify_error_text(message)
             is_auth_error = is_auth_error or entry_auth
             retryable = retryable or entry_retryable
@@ -677,21 +728,11 @@ def guardian_execute(command, args, using=None):
     # JSON string), a memory value or a war-room entry read back can quote the same words
     # as data. A warning without the wording, or next to a data entry, is a normal result and
     # is passed through unchanged, and so is any data that merely mentions the word "error".
-    command_name = str(command or "")
     reads_stored_data = command_name.lower() in _GUARDIAN_STORED_DATA_READERS or command_name.startswith("Guardian")
     if not error_messages and not reads_stored_data:
         import re  # defensive: see the module docstring
 
-        def _carries_data(candidate):
-            if not isinstance(candidate, dict):
-                return False
-            candidate_contents = candidate.get("Contents")
-            if candidate_contents in (None, "", [], {}):
-                return False
-            # another warning that only holds text is not data; any other entry is
-            return not (candidate.get("Type") == GUARDIAN_WARNING_ENTRY_TYPE and isinstance(candidate_contents, str))
-
-        if not any(_carries_data(entry) for entry in entries):
+        if not any(_guardian_entry_carries_data(entry) for entry in entries):
             for entry in entries:
                 if not isinstance(entry, dict) or entry.get("Type") != GUARDIAN_WARNING_ENTRY_TYPE:
                     continue
@@ -704,7 +745,7 @@ def guardian_execute(command, args, using=None):
                     parsed = None
                 if isinstance(parsed, (dict, list)):
                     continue  # a JSON document is data that quotes the wording, not a failure report
-                error_messages.append(contents)
+                error_messages.append(_guardian_entry_error_text(entry, contents))
                 entry_auth, entry_retryable = _guardian_classify_error_text(contents)
                 is_auth_error = is_auth_error or entry_auth
                 retryable = retryable or entry_retryable
@@ -716,6 +757,13 @@ def guardian_execute(command, args, using=None):
     # True alongside is_auth_error -- retrying without fixing credentials
     # will never help regardless of what else looked transient.
     retryable = retryable and not is_auth_error
+
+    if error_messages and partial_ok and any(_guardian_entry_carries_data(entry) for entry in entries):
+        # A plain read answered by several instances: the healthy one returned the rows. The
+        # failures are handed back so the caller can say which instance failed.
+        partial = guardian_envelope(True, data=entries)
+        partial["partial_errors"] = error_messages
+        return partial
 
     if error_messages:
         return guardian_envelope(
@@ -1308,6 +1356,35 @@ def _guardian_rest_post(uri, body_obj):
     )
 
 
+#: Pauses (seconds) before each retry of an incident write that lost a version collision (`errOptimisticLock`):
+#: the analyst's edit that won it is usually done within a moment, so a short wait lets the next read-merge-write
+#: succeed. The number of pauses is the number of retries.
+_GUARDIAN_FIELD_WRITE_RETRY_PAUSES = (0.5, 1, 2)
+
+#: Wording of a server-side failure (an HTTP 5xx from the platform client or the REST API) that a later call can survive.
+_GUARDIAN_FIELD_WRITE_SERVER_ERROR_PATTERN_STR = (
+    r"(?i)status[ :]*\[?5\d\d\]?|\(5\d\d\)|\bhttp[ /\d.]*5\d\d\b|internal server error|bad gateway|"
+    r"service unavailable|gateway time-?out"
+)
+
+
+def _guardian_field_write_retryable(error_text, classified_retryable=False):
+    """True when a failed incident-field write is worth trying again later: a version collision, a timeout or a
+    server-side (5xx) failure. Anything else (a field the incident type does not have, a missing incident, a
+    permission or authentication failure, a malformed reply) is permanent: the same call fails the same way.
+
+    :param error_text: The failure text.
+    :param classified_retryable: ``retryable`` as `guardian_execute` already classified it (timeouts, 429, 502-504).
+    :rtype: ``bool``
+    """
+    import re  # defensive: see the module docstring
+
+    text = (error_text or "").lower()
+    if "optimistic lock" in text or "erroptimisticlock" in text:
+        return True
+    return bool(classified_retryable) or bool(re.search(_GUARDIAN_FIELD_WRITE_SERVER_ERROR_PATTERN_STR, text))
+
+
 def guardian_set_incident_fields(incident_id, fields):
     """Persist `fields` onto an incident's `CustomFields` via the REST
     full-object merge -- the only form that reliably persists custom-field
@@ -1338,10 +1415,13 @@ def guardian_set_incident_fields(incident_id, fields):
     cliName), `POST /incident` with the FULL merged object. On a detected
     `errOptimisticLock` failure (the version drifted between this helper's
     own read and write -- a narrow race window, since read-then-write is not
-    atomic), retries the whole read-merge-write cycle once with a fresh read
-    before giving up. Never raises -- every failure mode (incident not found,
-    a REST error, a malformed response shape) resolves to a
-    :func:`guardian_envelope`.
+    atomic), retries the whole read-merge-write cycle with a fresh read up to
+    three times, pausing 0.5, 1 and 2 seconds before them, before giving up.
+    Never raises -- every failure mode (incident not found, a REST error, a
+    malformed response shape) resolves to a :func:`guardian_envelope`. On a
+    failure its ``retryable`` flag says whether trying again later can help
+    (a version collision that outlasted the retries, a timeout, a 5xx) or the
+    failure is permanent.
 
     :param incident_id: The incident id to update (e.g.
         ``demisto.incident().get("id")``).
@@ -1361,16 +1441,21 @@ def guardian_set_incident_fields(incident_id, fields):
     if not fields:
         return guardian_envelope(True, data={"id": incident_id, "fields": {}})
 
+    import time  # defensive: see the module docstring
+
     last_error = None
     last_retryable = False
     last_is_auth_error = False
-    for _attempt in range(2):  # one retry on a detected optimistic-lock collision
+    for attempt in range(len(_GUARDIAN_FIELD_WRITE_RETRY_PAUSES) + 1):  # retries only a detected optimistic-lock collision
+        if attempt:
+            time.sleep(_GUARDIAN_FIELD_WRITE_RETRY_PAUSES[attempt - 1])
         read_result = _guardian_rest_post("/incidents/search", {"filter": {"id": [str(incident_id)]}})
         if not read_result["ok"]:
             return guardian_envelope(
                 False,
                 error="guardian_set_incident_fields: incident read failed: {}".format(read_result["error"]),
-                retryable=read_result["retryable"],
+                retryable=_guardian_field_write_retryable(read_result["error"], read_result["retryable"])
+                and not read_result["is_auth_error"],
                 is_auth_error=read_result["is_auth_error"],
             )
 
@@ -1392,7 +1477,7 @@ def guardian_set_incident_fields(incident_id, fields):
             return guardian_envelope(True, data={"id": incident_id, "fields": fields})
 
         last_error = write_result["error"]
-        last_retryable = write_result["retryable"]
+        last_retryable = _guardian_field_write_retryable(last_error, write_result["retryable"])
         last_is_auth_error = write_result["is_auth_error"]
         if "optimistic lock" not in (last_error or "").lower() and "erroptimisticlock" not in (
             last_error or ""
@@ -1404,7 +1489,7 @@ def guardian_set_incident_fields(incident_id, fields):
     return guardian_envelope(
         False,
         error="guardian_set_incident_fields: incident write failed: {}".format(last_error),
-        retryable=last_retryable,
+        retryable=last_retryable and not last_is_auth_error,
         is_auth_error=last_is_auth_error,
     )
 
@@ -5287,6 +5372,7 @@ def _guardian_bridge_finalize(
     truncated=False,
     truncation_note=None,
     full_payload=None,
+    partial_errors_note=None,
 ):
     """Step 7 + 8, the single chokepoint every decision path funnels
     through: write exactly one `GuardianAuditWrite` row, then build the
@@ -5303,6 +5389,10 @@ def _guardian_bridge_finalize(
     :param truncation_note: Human-readable description of what was cut, or
         ``None``.
     :type truncation_note: ``str`` or ``None``
+    :param partial_errors_note: Set only when a plain read was answered by several instances and some of them
+        failed: one scrubbed line naming the failures. It appears in `tool_result` under ``partial_errors_note`` and
+        is absent otherwise.
+    :type partial_errors_note: ``str`` or ``None``
     :param full_payload: The complete, REDACTED, pre-truncation payload when
         `truncated` is `True`, else `None`. Deliberately NOT placed inside
         `tool_result` -- `guardian_tick_tool_message` serializes the WHOLE
@@ -5360,6 +5450,8 @@ def _guardian_bridge_finalize(
         "truncated": bool(truncated),
         "truncation_note": truncation_note,
     }
+    if partial_errors_note:
+        tool_result["partial_errors_note"] = partial_errors_note
 
     return guardian_envelope(
         True, data={"tool_result": tool_result, "audit": audit_result, "full_payload": full_payload}
@@ -5514,6 +5606,106 @@ def guardian_bridge_flatten_list_args(tool_name, parsed_args):
 #: The most characters of a failed call's error text kept on its audit row. The text is already scrubbed of secrets
 #: (`guardian_scrub_secrets`); the cap keeps a long payload out of the audit List.
 GUARDIAN_BRIDGE_AUDIT_ERROR_MAX_CHARS = 300
+
+
+#: A stored War Room error entry that `getEntries` hands back is marked with this key, so the model never reads an old
+#: red entry as a failure of the call it just made.
+GUARDIAN_BRIDGE_STORED_ERROR_KEY = "_guardian_stored_error_entry"
+GUARDIAN_BRIDGE_STORED_ERROR_NOTE = (
+    "an earlier error entry of the War Room, returned as data of this read; it is not a failure of this call"
+)
+
+
+def guardian_bridge_on_baseline_allowlist(tool_name):
+    """True when `tool_name` is on the pack-seeded baseline allowlist (`guardian_tool_allowlist`), whatever the
+    operator-editable runtime allowlist says. An unreadable or malformed baseline answers ``False``.
+
+    :rtype: ``bool``
+    """
+    baseline = guardian_bridge_load_list_json(GUARDIAN_STATIC_ALLOWLIST_LIST_NAME)
+    if not baseline["ok"]:
+        return False
+    checked = guardian_bridge_validate_allowlist_payload(baseline["data"], GUARDIAN_STATIC_ALLOWLIST_LIST_NAME)
+    return bool(checked["ok"] and tool_name in checked["data"])
+
+
+def guardian_bridge_is_plain_read(tool_name, risk_tier, policy_check, on_allowlist, approved_via):
+    """True only for a call this bridge can tell is a plain read: a command on the curated read-only allowlist that
+    `guardian_policy` does not classify at all, at the soft risk tier, running without an approval (the caller also
+    requires the command to be on the pack-seeded baseline allowlist, see :func:`guardian_bridge_on_baseline_allowlist`:
+    a command an operator added to the runtime allowlist is never a plain read). Guardian's own
+    scripts are never counted (some of them write), and neither is any command the policy tiers or the risk tier
+    singles out; an unknown command is not a read.
+
+    :return: ``True`` when the call may accept a partial answer from several integration instances.
+    :rtype: ``bool``
+    """
+    return bool(
+        on_allowlist
+        and risk_tier == "soft"
+        and approved_via is None
+        and not policy_check["in_policy"]
+        and policy_check["decision"] == "allow"
+        and not str(tool_name or "").startswith("Guardian")
+    )
+
+
+def guardian_bridge_is_failed_entry(tool_name, entry):
+    """True for an error entry that is a failure of THIS call (a stored War Room entry read by `getEntries` is not)."""
+    if not isinstance(entry, dict) or entry.get("Type") != GUARDIAN_ERROR_ENTRY_TYPE:
+        return False
+    return not (str(tool_name or "").lower() == "getentries" and _guardian_entry_is_stored(entry))
+
+
+def guardian_bridge_prepare_entries(tool_name, entries, partial_errors):
+    """Shape the entry list the model will see.
+
+    Under a partial answer the failed instances' entries are left out (their messages travel in the tool result's
+    partial-errors line, scrubbed). For `getEntries`, a stored error entry is marked as an earlier War Room entry.
+
+    :param partial_errors: ``partial_errors`` from :func:`guardian_execute`, or ``None``.
+    :return: The entry list to shape.
+    :rtype: ``list``
+    """
+    if not isinstance(entries, list):
+        return entries
+    if partial_errors:
+        entries = [entry for entry in entries if not guardian_bridge_is_failed_entry(tool_name, entry)]
+    if str(tool_name or "").lower() != "getentries":
+        return entries
+    prepared = []
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("Type") == GUARDIAN_ERROR_ENTRY_TYPE and _guardian_entry_is_stored(entry):
+            entry = dict(entry)
+            entry["Contents"] = {
+                GUARDIAN_BRIDGE_STORED_ERROR_KEY: True,
+                "note": GUARDIAN_BRIDGE_STORED_ERROR_NOTE,
+                # The call no longer fails on this entry, so the error path's scrub no longer runs over it: an old red
+                # entry can hold a token, and must not reach the model unmasked.
+                "contents": _guardian_bridge_scrub_error_evidence(entry.get("Contents")),
+            }
+        prepared.append(entry)
+    return prepared
+
+
+def guardian_bridge_partial_errors(partial_errors):
+    """The scrubbed, length-limited messages of a partial answer's failed instances.
+
+    :return: A list of single-line messages, each cut like the audit row's ``detail.error``.
+    :rtype: ``list``
+    """
+    cleaned = []
+    for message in partial_errors or []:
+        text = " ".join(str(guardian_scrub_secrets(str(message))).split())
+        cleaned.append(text[:GUARDIAN_BRIDGE_AUDIT_ERROR_MAX_CHARS])
+    return cleaned
+
+
+def guardian_bridge_partial_errors_note(cleaned_errors):
+    """The one line that tells the model some instances failed while the rest answered."""
+    return "{} instance(s) failed and are left out; the result holds the data of the others: {}".format(
+        len(cleaned_errors), "; ".join(cleaned_errors)[:GUARDIAN_BRIDGE_AUDIT_ERROR_MAX_CHARS]
+    )
 
 
 def guardian_tool_bridge_run(
@@ -5999,6 +6191,9 @@ def guardian_tool_bridge_run(
 
     parsed_args, case_id_error = guardian_bridge_normalize_case_id_args(tool_name, parsed_args)
 
+    plain_read = guardian_bridge_is_plain_read(
+        tool_name, risk_tier, policy_check, on_allowlist, approved_via
+    ) and guardian_bridge_on_baseline_allowlist(tool_name)
     start = time.monotonic()
     if case_id_error is not None:
         exec_result = guardian_envelope(False, error=case_id_error)
@@ -6028,15 +6223,19 @@ def guardian_tool_bridge_run(
         # this bridge's plain executeCommand dispatch can never drive to
         # completion -- see guardian_bridge_normalize_splunk_search_args.
         splunk_args, splunk_polling_stripped = guardian_bridge_normalize_splunk_search_args(parsed_args)
-        exec_result = guardian_execute(tool_name, splunk_args, using=using)
+        exec_result = guardian_execute(tool_name, splunk_args, using=using, partial_ok=plain_read)
         duration_ms = _guardian_bridge_elapsed_ms(start)
     else:
-        exec_result = guardian_execute(tool_name, parsed_args, using=using)
+        exec_result = guardian_execute(tool_name, parsed_args, using=using, partial_ok=plain_read)
         duration_ms = _guardian_bridge_elapsed_ms(start)
 
     # --- Step 6: shape the result (redact, THEN size-cap) --------------------
+    partial_errors = guardian_bridge_partial_errors(exec_result.get("partial_errors"))
     shaped_result, truncated, truncation_note, full_payload = guardian_bridge_shape_result(
-        exec_result["data"], evidence_truncate_bytes, evidence_head_tail_bytes)
+        guardian_bridge_prepare_entries(tool_name, exec_result["data"], partial_errors),
+        evidence_truncate_bytes,
+        evidence_head_tail_bytes,
+    )
 
     status = "ok" if exec_result["ok"] else "error"
 
@@ -6112,6 +6311,10 @@ def guardian_tool_bridge_run(
         ),
     }
 
+    if partial_errors:
+        # A plain read some of whose instances failed while the others answered.
+        detail["partial_errors"] = partial_errors
+
     # --- Step 7 + 8: audit + normalized return -------------------------------
     return finalize(
         tool_name,
@@ -6128,6 +6331,7 @@ def guardian_tool_bridge_run(
         truncated=truncated,
         truncation_note=truncation_note,
         full_payload=full_payload,
+        partial_errors_note=guardian_bridge_partial_errors_note(partial_errors) if partial_errors else None,
     )
 
 

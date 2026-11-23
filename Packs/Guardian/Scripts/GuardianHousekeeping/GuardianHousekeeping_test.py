@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import GuardianHousekeeping as hk
 
 
@@ -415,6 +417,156 @@ def test_rotate_audit_shard_write_failure_keeps_rows_in_live_list(monkeypatch):
     if live_calls:
         kept = json.loads(live_calls[-1]["listData"])
         assert any(r["action"] == "old1" for r in kept)
+
+
+def _rotation_world(monkeypatch, shard_contents):
+    """One old audit row; the day-shard for it holds `shard_contents` (a text) or does not exist (``None``)."""
+    rows = [{"ts": "2026-05-01T00:00:00.000Z", "action": "old1"}, {"ts": "2026-07-06T11:00:00.000Z", "action": "recent"}]
+    lists = {"guardian_audit": json.dumps(rows)}
+    if shard_contents is not None:
+        lists["guardian_audit_shard_2026-05-01"] = shard_contents
+    set_calls, create_calls = {}, {}
+    _install(
+        monkeypatch,
+        {
+            "getList": _get_list_router(lists),
+            "setList": _capturing_set_list(set_calls),
+            "createList": _capturing_create_list(create_calls),
+        },
+    )
+    return set_calls, create_calls
+
+
+@pytest.mark.parametrize("damaged", ["{not json", "this is not json at all", json.dumps({"a": "dict, not a list"}), json.dumps("a string")])
+def test_rotate_audit_leaves_a_damaged_shard_untouched_and_writes_a_fresh_one(monkeypatch, damaged):
+    set_calls, create_calls = _rotation_world(monkeypatch, damaged)
+
+    result = hk.guardian_hk_rotate_audit("2026-07-06T12:00:00.000Z", 30)
+
+    assert result["ok"] is True and result["rotated_count"] == 1
+    assert result["shards_touched"] == ["guardian_audit_shard_2026-05-01_r1"]
+    assert result["damaged_shards"] == [{"shard": "guardian_audit_shard_2026-05-01", "written_to": "guardian_audit_shard_2026-05-01_r1"}]
+    written = [c["listName"] for c in set_calls.get("calls", []) + create_calls.get("calls", [])]
+    assert "guardian_audit_shard_2026-05-01" not in written  # the damaged shard is never written to
+    fresh = [c for c in create_calls["calls"] if c["listName"] == "guardian_audit_shard_2026-05-01_r1"]
+    assert [r["action"] for r in json.loads(fresh[0]["listData"])] == ["old1"]
+    live = [c for c in set_calls["calls"] if c["listName"] == "guardian_audit"]
+    assert [r["action"] for r in json.loads(live[0]["listData"])] == ["recent"]  # the rows are archived, so trimmed
+
+
+@pytest.mark.parametrize("blank", ["", "  \n", None])
+def test_rotate_audit_writes_a_blank_shard_normally_and_does_not_call_it_damaged(monkeypatch, blank):
+    rows = [{"ts": "2026-05-01T00:00:00.000Z", "action": "old1"}]
+    set_calls = {}
+    _install(
+        monkeypatch,
+        {
+            "getList": lambda args: [{"Type": 1, "Contents": json.dumps(rows)}] if args["listName"] == "guardian_audit"
+            else [{"Type": 1, "Contents": blank}],
+            "setList": _capturing_set_list(set_calls),
+        },
+    )
+
+    result = hk.guardian_hk_rotate_audit("2026-07-06T12:00:00.000Z", 30)
+
+    assert result["ok"] is True and "damaged_shards" not in result
+    assert result["shards_touched"] == ["guardian_audit_shard_2026-05-01"]
+    shard = [c for c in set_calls["calls"] if c["listName"] == "guardian_audit_shard_2026-05-01"]
+    assert [r["action"] for r in json.loads(shard[0]["listData"])] == ["old1"]
+
+
+def test_the_report_has_no_damaged_line_for_a_blank_shard(monkeypatch):
+    hk.RESULTS.clear()
+    rows = [{"ts": "2026-05-01T00:00:00.000Z", "action": "old1"}]
+    _install(
+        monkeypatch,
+        {
+            "GetTime": _get_time_handler(),
+            "getList": _get_list_router({
+                "guardian_audit": json.dumps(rows), "guardian_audit_shard_2026-05-01": "",
+                "guardian_approvals_ledger": "[]", "guardian_memory": "[]", "guardian_settings": "{}"}),
+            "setList": lambda args: [{"Type": 1, "Contents": "Done"}],
+            "demisto-api-post": lambda args: [{"Type": 1, "Contents": {"response": {"data": []}}}],
+            "GuardianAuditWrite": lambda args: [{"Type": 1, "Contents": "Guardian audit row written"}],
+        },
+    )
+
+    hk.main()
+
+    assert "DAMAGED" not in hk.RESULTS[0].readable_output
+
+
+def test_rotate_audit_appends_to_the_fresh_shard_of_an_earlier_sweep(monkeypatch):
+    rows = [{"ts": "2026-05-01T00:00:00.000Z", "action": "old-new"}]
+    earlier = [{"ts": "2026-05-01T00:00:00.000Z", "action": "old-earlier"}]
+    set_calls = {}
+    _install(
+        monkeypatch,
+        {
+            "getList": _get_list_router({
+                "guardian_audit": json.dumps(rows),
+                "guardian_audit_shard_2026-05-01": "{not json",
+                "guardian_audit_shard_2026-05-01_r1": json.dumps(earlier),
+            }),
+            "setList": _capturing_set_list(set_calls),
+        },
+    )
+
+    result = hk.guardian_hk_rotate_audit("2026-07-06T12:00:00.000Z", 30)
+
+    assert result["ok"] is True and result["shards_touched"] == ["guardian_audit_shard_2026-05-01_r1"]
+    merged = [c for c in set_calls["calls"] if c["listName"] == "guardian_audit_shard_2026-05-01_r1"]
+    assert [r["action"] for r in json.loads(merged[0]["listData"])] == ["old-earlier", "old-new"]
+
+
+def test_rotate_audit_keeps_the_rows_when_every_shard_name_is_damaged(monkeypatch):
+    rows = [{"ts": "2026-05-01T00:00:00.000Z", "action": "old1"}]
+    lists = {"guardian_audit": json.dumps(rows)}
+    for suffix in ("",) + hk.GUARDIAN_HK_SHARD_FALLBACK_SUFFIXES:
+        lists["guardian_audit_shard_2026-05-01" + suffix] = "{not json"
+    set_calls, create_calls = {}, {}
+    _install(
+        monkeypatch,
+        {"getList": _get_list_router(lists), "setList": _capturing_set_list(set_calls), "createList": _capturing_create_list(create_calls)},
+    )
+
+    result = hk.guardian_hk_rotate_audit("2026-07-06T12:00:00.000Z", 30)
+
+    assert result["ok"] is False and result["rotated_count"] == 0
+    assert "damaged" in result["shard_errors"][0]["error"]
+    assert create_calls == {} and [c for c in set_calls.get("calls", []) if c["listName"].startswith("guardian_audit_shard")] == []
+
+
+def test_rotate_audit_with_a_healthy_or_missing_shard_reports_no_damage(monkeypatch):
+    for shard in (json.dumps([]), None):
+        _rotation_world(monkeypatch, shard)
+        result = hk.guardian_hk_rotate_audit("2026-07-06T12:00:00.000Z", 30)
+        assert result["ok"] is True and "damaged_shards" not in result
+        assert result["shards_touched"] == ["guardian_audit_shard_2026-05-01"]
+
+
+def test_the_report_names_a_damaged_shard(monkeypatch):
+    hk.RESULTS.clear()
+    rows = [{"ts": "2026-05-01T00:00:00.000Z", "action": "old1"}]
+    _install(
+        monkeypatch,
+        {
+            "GetTime": _get_time_handler(),
+            "getList": _get_list_router({
+                "guardian_audit": json.dumps(rows), "guardian_audit_shard_2026-05-01": "{not json",
+                "guardian_approvals_ledger": "[]", "guardian_memory": "[]", "guardian_settings": "{}"}),
+            "setList": lambda args: [{"Type": 1, "Contents": "Done"}],
+            "createList": lambda args: [{"Type": 1, "Contents": "Done"}],
+            "demisto-api-post": lambda args: [{"Type": 1, "Contents": {"response": {"data": []}}}],
+            "GuardianAuditWrite": lambda args: [{"Type": 1, "Contents": "Guardian audit row written"}],
+        },
+    )
+
+    hk.main()
+
+    text = hk.RESULTS[0].readable_output
+    assert "DAMAGED shard guardian_audit_shard_2026-05-01 left untouched" in text
+    assert "guardian_audit_shard_2026-05-01_r1" in text
 
 
 # --- guardian_hk_consolidate_ledgers -----------------------------------------------

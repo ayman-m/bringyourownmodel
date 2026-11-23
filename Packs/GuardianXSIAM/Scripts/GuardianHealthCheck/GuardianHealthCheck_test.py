@@ -1405,3 +1405,14 @@ def test_the_configured_alias_is_not_called_again_when_it_is_routed_and_the_inst
     results, _state = run({})
     assert len(tenant.llm_calls) == 1
     assert by_name(results)["Routed models"]["status"] == "PASS"
+
+
+@pytest.mark.parametrize("prefix", ["", "[ExampleBrand/example_instance] ", "[Builtin] "])
+def test_a_model_error_is_recognised_behind_the_brand_and_instance_prefix(prefix):
+    """`guardian_execute` names the instance in front of an error entry's text; the provider's tags still lead the message."""
+    unavailable = hc.guardian_hc_model_error("Model", "Routed model ghost", prefix + "MODEL_NOT_AVAILABLE: no deployment named ghost", True)
+    assert unavailable["status"] == "FAIL" and unavailable["problem"] == "model_not_available"
+    unsupported = hc.guardian_hc_model_error("Model", "Routed model ghost", prefix + "MODEL_SELECTION_UNSUPPORTED: no model argument", True)
+    assert unsupported["status"] == "WARN" and unsupported["problem"] == "model_selection_unsupported"
+    other = hc.guardian_hc_model_error("Model", "Routed model ghost", prefix + "connection refused", True)
+    assert other["status"] == "FAIL" and other["problem"] != "model_not_available"
