@@ -20,7 +20,7 @@ comment: >-
   queued in `Guardian.Loop.pending_user_input` and added to the transcript at the start of the next tick,
   before the model is called, which changes the agent's course. It also answers a question the agent paused on
   through `GuardianAskAnalyst`. If the loop has already finished (done, stopped or error), the command
-  re-opens it, but to resume ticking you must then re-run the `GuardianAgentLoop` playbook on the incident.
+  re-opens it, but it continues only if it was started by GuardianAgentLoop: run that playbook again. A triage playbook or a (no scheduling) playbook run again starts a new session.
   The command says so when that applies.
 commonfields:
   id: guardian-chat

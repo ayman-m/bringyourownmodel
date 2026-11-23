@@ -125,3 +125,12 @@ def test_main_blank_question_calls_return_error(monkeypatch):
         aa.main()
     assert "required" in str(exc_info.value)
     assert len(csp.RESULTS) == 0
+
+
+def test_the_question_note_is_posted_with_ignore_auto_extract(monkeypatch):
+    calls = _install(monkeypatch)
+
+    ok, _result = aa.guardian_ask_analyst_run("Is 198.51.100.7 the same host as 203.0.113.9?")
+
+    assert ok is True
+    assert calls[0]["entries"][0]["IgnoreAutoExtract"] is True

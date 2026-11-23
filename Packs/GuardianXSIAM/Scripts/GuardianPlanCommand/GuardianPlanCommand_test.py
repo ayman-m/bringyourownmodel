@@ -381,3 +381,18 @@ def test_main_failure_calls_return_error(monkeypatch):
     with pytest.raises(SystemExit):
         plan_cmd.main()
     assert len(csp.RESULTS) == 0
+
+
+def test_the_plan_note_is_posted_with_ignore_auto_extract(monkeypatch):
+    posted = []
+
+    def capture(args):
+        posted.append(args)
+        return [{"Type": 1, "Contents": "Done"}]
+
+    _install(monkeypatch, addentries_handler=capture)
+
+    result = plan_cmd.guardian_plan_cmd_post_note("1. Block 198.51.100.7 at the firewall.")
+
+    assert result["ok"] is True
+    assert posted[0]["entries"][0]["IgnoreAutoExtract"] is True

@@ -657,13 +657,16 @@ def test_a_blocked_or_failed_attempt_does_not_escalate_on_its_own_in_every_defin
 
 
 CASE_NOTE_LENGTH_WORDING = (
-    "Keep the case note under 2500 characters. Notes over 4000 are rejected and cost a retry. Cut repetition and raw lists "
-    "before findings: name each item once, summarise counts, and keep the verdict, key evidence and next steps.")
+    "Keep the case note under 2500 characters. A note longer than about 4,000 characters is posted as numbered parts, at most four, "
+    "and cut after that. "
+    "Cut repetition and raw lists before findings: name each item once, summarise counts, and keep the verdict, key evidence "
+    "and next steps.")
 RESOURCE_ID_WORDING = ("When you cite a cloud resource, copy its full resource id exactly as it appears in the evidence. "
                        "Never shorten it with '...'.")
 #: The wording this replaced: a soft target in a parenthesis, which small models read as optional.
 OLD_CASE_NOTE_WORDINGS = ("aim for about 2500", "the tool rejects more than 4000", "4000 characters at most", "4,000-character limit",
-                          "under 3000 characters")
+                          "under 3000 characters", "Notes over 4000 are rejected", "cost a retry", "has a hard length limit",
+                          "A note over 4000 is posted")
 
 
 def _case_note_prompts():
@@ -673,8 +676,9 @@ def _case_note_prompts():
 
 
 def test_the_case_note_length_rule_and_the_full_resource_id_rule_are_stated_the_same_way_everywhere():
-    """The tool rejects a note over 4000 characters (a retry), and the secret scrub masks the tail of an elided
-    resource id, so every prompt and report format says to stay under 2500 and to copy a resource id whole."""
+    """The tool posts a note longer than about 4,000 characters as numbered parts and cuts it after four, and the secret scrub masks the
+    tail of an elided resource id, so every prompt and report format says to stay under 2500 and to copy a resource id
+    whole."""
     prompts = list(_case_note_prompts())
     assert len(prompts) == 10  # the nine focused sessions and the general investigation
     for name, prompt in prompts:
@@ -682,7 +686,7 @@ def test_the_case_note_length_rule_and_the_full_resource_id_rule_are_stated_the_
         for old in OLD_CASE_NOTE_WORDINGS:
             assert old not in prompt, (name, old)
     tail = json.loads(_list_data("guardian_prompt_tail"))["tail"]
-    assert "has a hard length limit, and cannot create attachments. {} {} Ground every claim".format(
+    assert "is split into numbered parts when it is long, and cannot create attachments. {} {} Ground every claim".format(
         CASE_NOTE_LENGTH_WORDING, RESOURCE_ID_WORDING) in tail
     skills = 0
     for path in sorted(LISTS.glob("list-guardian_skill_*.json")):
@@ -699,9 +703,9 @@ def test_the_case_note_length_rule_and_the_full_resource_id_rule_are_stated_the_
 
 def test_the_case_note_length_wording_matches_the_limit_the_tool_enforces():
     source = (SCRIPTS / "GuardianCaseNote" / "GuardianCaseNote.py").read_text()
-    assert re.search(r"^GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN = 4000$", source, re.MULTILINE)  # the "Notes over 4000" in the prompts
+    assert re.search(r"^GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN = 4000$", source, re.MULTILINE)  # the "about 4,000 characters" in the prompts
     target = int(re.search(r"under (\d+) characters", CASE_NOTE_LENGTH_WORDING).group(1))
-    assert target == 2500 and "over 4000" in CASE_NOTE_LENGTH_WORDING
+    assert target == 2500 and "longer than about 4,000 characters" in CASE_NOTE_LENGTH_WORDING
 
 
 def test_the_triage_skill_limits_identities_to_principals_and_assets_to_cortex_asset_ids():
@@ -1230,3 +1234,12 @@ def test_the_health_check_is_operator_owned_denylisted_and_never_a_tool():
     assert not [c for c in _allowed() if "HealthCheck" in c]
     for path in PLAYBOOKS.glob("*.yml"):
         assert "GuardianHealthCheck" not in path.read_text(), path.name   # an operator runs it; no playbook does
+
+
+def test_the_case_note_tool_description_and_the_prompt_tail_say_a_long_note_is_split_not_refused():
+    described = yaml.safe_load((SCRIPTS / "GuardianCaseNote" / "GuardianCaseNote.yml").read_text())
+    text = described["comment"] + " " + described["args"][0]["description"]
+    for phrase in ("consecutive notes", "part N of M", "about 2,500", "about 4,000", "at most four", "cut"):
+        assert phrase in text, phrase
+    tail = json.loads(_list_data("guardian_prompt_tail"))["tail"]
+    assert "is split into numbered parts when it is long" in tail

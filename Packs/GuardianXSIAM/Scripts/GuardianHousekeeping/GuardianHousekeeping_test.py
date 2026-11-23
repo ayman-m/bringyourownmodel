@@ -1021,3 +1021,16 @@ def test_main_unexpected_exception_return_error(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         hk.main()
     assert "unexpectedly" in str(exc_info.value)
+
+
+def test_main_probe_mode_entry_is_posted_with_ignore_auto_extract(monkeypatch):
+    hk.RESULTS.clear()
+    monkeypatch.setattr(hk.demisto, "args", lambda: {"probe_key": "AuditBuffer"})
+    monkeypatch.setattr(
+        hk.demisto, "context", lambda: {"Guardian": {"AuditBuffer": [{"action": "ip", "target": "198.51.100.7"}]}}
+    )
+
+    hk.main()
+
+    assert len(hk.RESULTS) == 1
+    assert hk.RESULTS[0].to_context()["IgnoreAutoExtract"] is True

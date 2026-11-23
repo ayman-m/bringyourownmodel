@@ -119,3 +119,18 @@ def test_main_falls_back_to_markdown_when_the_html_builder_raises(monkeypatch):
     layout.main()
     assert len(csp.RESULTS) == 1
     assert "```text" in csp.RESULTS[0].readable_output
+
+
+def test_the_html_section_is_held_to_30000_bytes_and_says_how_many_characters_are_not_shown():
+    html = layout.guardian_soc_persona_render_html(_ok('"&<' * 2000))
+    assert len(html.encode("utf-8")) <= 30000
+    assert "characters not shown" in html[-400:] and "guardian_persona List" in html[-400:]
+    assert "Display is capped at" in html
+
+
+def test_the_markdown_fallback_keeps_the_start_of_the_persona_within_the_limit(monkeypatch):
+    # 6,000 characters are at most 24,000 bytes in Markdown, so a lower limit shows the trimming.
+    monkeypatch.setattr(layout, "GUARDIAN_LAYOUT_MAX_BYTES", 3000)
+    text = layout.guardian_soc_persona_render(_ok("Be terse. " * 600))
+    assert len(text.encode("utf-8")) <= 3000
+    assert "characters not shown. The full text is the guardian_persona List." in text and text.count("Be terse.") > 100

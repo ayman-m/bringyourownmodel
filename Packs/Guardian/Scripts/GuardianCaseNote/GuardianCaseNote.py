@@ -2375,6 +2375,62 @@ def guardian_html_or_fallback(build_html, build_fallback, context=None):
         return build_fallback()
 
 
+#: The most bytes a dynamic section may return, measured as UTF-8 after all escaping. The incident page fails with
+#: "Too much data to display in widget" somewhere between 34 KB and 57 KB.
+GUARDIAN_LAYOUT_MAX_BYTES = 30000
+
+
+def guardian_layout_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_layout_cut(output, max_bytes=None):
+    """``output`` cut by bytes, at a UTF-8 character boundary, to at most ``max_bytes``, ending with a line that says it was cut.
+
+    Markup is cut back to before a tag or entity that was cut in half; the elements still open are closed by the browser.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    is_html = isinstance(output, GuardianHtml)
+    note = "This section was cut to fit the display limit."
+    tail = '<div style="margin-top:8px;opacity:.85">{}</div>'.format(note) if is_html else "\n\n_{}_".format(note)
+    body = str(output).encode("utf-8")[: max(0, limit - len(tail.encode("utf-8")))].decode("utf-8", "ignore")
+    if is_html:
+        if body.rfind("<") > body.rfind(">"):
+            body = body[: body.rfind("<")]
+        amp = body.rfind("&")
+        if amp != -1 and ";" not in body[amp:]:
+            body = body[:amp]
+        return GuardianHtml(body + tail)
+    return body + tail
+
+
+def guardian_layout_fit(build, available, max_bytes=None):
+    """The output of ``build(kept)`` for the largest ``kept`` that fits ``max_bytes``.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) with the ``kept`` items that matter most
+        (the newest, or the first); it must itself say how many items are not shown and where the full record is.
+    :param available: The most items that may be shown (the items there are, within any row cap of the section).
+    :param max_bytes: The size limit; ``GUARDIAN_LAYOUT_MAX_BYTES`` when omitted.
+    :return: The output for the largest ``kept`` that fits. When not even ``build(0)`` fits, it is cut by bytes and says so
+        (:func:`guardian_layout_cut`), so the result is never over the limit.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    available = max(0, int(available))
+    full = build(available)
+    if guardian_layout_bytes(full) <= limit:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_layout_bytes(candidate) <= limit:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best if guardian_layout_bytes(best) <= limit else guardian_layout_cut(best, limit)
+
+
 def guardian_ts_parse(value):
     """Parse an ISO-8601 timestamp (``Z`` or offset, any number of fractional digits) into an aware
     UTC ``datetime``, or ``None`` when it is empty or unparseable."""
@@ -2853,16 +2909,83 @@ def guardian_strip_issue_section_deep(value, _depth=0):
 
 
 GUARDIAN_CASE_NOTE_TAG = "guardian-case-note"
+#: The most characters one posted note may have, heading included.
 GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN = 4000
+#: A longer note is split into at most this many consecutive notes; what is beyond them is cut.
+GUARDIAN_CASE_NOTE_MAX_PARTS = 4
 
 
-def guardian_case_note_format(content):
-    """Render one already-sanitized case note in a stable, reviewable shape."""
-    return "**Guardian Case Note**\n\n{}".format(content)
+def guardian_case_note_format(content, part=1, parts=1):
+    """Render one already-sanitized case note (or one part of a split note) in a stable, reviewable shape."""
+    if parts <= 1:
+        return "**Guardian Case Note**\n\n{}".format(content)
+    return "**Guardian Case Note (part {} of {})**\n\n{}".format(part, parts, content)
+
+
+def guardian_case_note_cut_marker(total):
+    """The line that ends the last part of a note that was cut: it says how long the whole note was."""
+    return "\n\n_[Note cut here. The whole note was {} characters long.]_".format(total)
+
+
+def guardian_case_note_cut_at(text, room):
+    """Where to cut ``text`` (at most ``room`` characters): after the last paragraph break, else line break, that lies in the
+    last quarter of the part; at ``room`` when there is none."""
+    window = text[:room]
+    floor = room - room // 4
+    for brk in ("\n\n", "\n"):
+        pos = window.rfind(brk)
+        if pos != -1 and pos + len(brk) >= floor:
+            return pos + len(brk)
+    return room
+
+
+def guardian_case_note_split(content):
+    """Split sanitized ``content`` into the bodies of the notes to post.
+
+    The posted note, heading included, never has more than ``GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN`` characters. At most
+    ``GUARDIAN_CASE_NOTE_MAX_PARTS`` parts are made; beyond them the content is cut, and the last body is short enough for
+    the marker that :func:`guardian_case_note_run` adds.
+
+    :return: ``(bodies, truncated)``.
+    """
+    if len(content) <= GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN - len(guardian_case_note_format("")):
+        return [content], False
+    # the heading of a part is the same length for every part, since there are at most nine
+    room = GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN - len(guardian_case_note_format("", 1, GUARDIAN_CASE_NOTE_MAX_PARTS))
+    reserve = len(guardian_case_note_cut_marker(len(content)))
+    bodies, start = [], 0
+    while True:
+        remaining = len(content) - start
+        if remaining <= room:
+            bodies.append(content[start:].strip())
+            return bodies, False
+        if len(bodies) == GUARDIAN_CASE_NOTE_MAX_PARTS - 1:
+            end = start + guardian_case_note_cut_at(content[start:], room - reserve)
+            bodies.append(content[start:end].rstrip())
+            return bodies, True
+        end = start + guardian_case_note_cut_at(content[start:], room)
+        bodies.append(content[start:end].strip())
+        start = end
+        while start < len(content) and content[start].isspace():
+            start += 1
+
+
+def guardian_case_note_reply(result):
+    """The sentence the model and the operator read after a note was posted."""
+    if result["parts"] <= 1:
+        return "Documented a Guardian case note ({} characters).".format(result["content_length"])
+    text = "Documented the Guardian case note as {} notes ({} characters in total).".format(
+        result["parts"], result["content_length"]
+    )
+    if result["truncated"]:
+        text += " It was too long for {} notes, so it was cut after {} of {} characters: the rest is not in the War Room.".format(
+            GUARDIAN_CASE_NOTE_MAX_PARTS, result["content_length"], result["original_length"]
+        )
+    return text
 
 
 def guardian_case_note_run(content):
-    """Write one bounded documentation note to the current incident's War Room.
+    """Write one documentation note, or a few consecutive ones when it is long, to the current incident's War Room.
 
     ``addEntries`` inherits the active incident from XSOAR's execution
     context; deliberately accepting no incident-id argument prevents an agent
@@ -2876,19 +2999,22 @@ def guardian_case_note_run(content):
         return False, {"error": "NEEDS_CONTEXT: 'content' is required and must be a non-empty string."}
 
     content = guardian_scrub_secrets(content.strip(), keep_identifiers=True)
-    if len(content) > GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN:
-        return False, {
-            "error": "NEEDS_CONTEXT: 'content' is {} characters, over the {}-character limit -- write a concise "
-            "evidence note instead.".format(len(content), GUARDIAN_CASE_NOTE_MAX_CONTENT_LEN)
-        }
+    bodies, truncated = guardian_case_note_split(content)
+    written = sum(len(body) for body in bodies)
+    if truncated:
+        bodies[-1] += guardian_case_note_cut_marker(len(content))
 
+    # IgnoreAutoExtract: the note holds indicators by design, and auto-extracting them would drop the context writes this
+    # run made earlier.
     entries = [
         {
-            "Contents": guardian_case_note_format(content),
+            "Contents": guardian_case_note_format(body, number, len(bodies)),
             "ContentsFormat": "markdown",
             "Tags": [GUARDIAN_CASE_NOTE_TAG],
             "Note": True,
+            "IgnoreAutoExtract": True,
         }
+        for number, body in enumerate(bodies, 1)
     ]
     write_result = guardian_execute("addEntries", {"entries": entries})
     if not write_result["ok"]:
@@ -2896,8 +3022,11 @@ def guardian_case_note_run(content):
 
     return True, {
         "status": "documented",
-        "content_length": len(content),
+        "content_length": written,
         "tag": GUARDIAN_CASE_NOTE_TAG,
+        "parts": len(bodies),
+        "truncated": truncated,
+        "original_length": len(content),
     }
 
 
@@ -2914,7 +3043,7 @@ def main():
 
     return_results(
         CommandResults(
-            readable_output="Documented a Guardian case note ({} characters).".format(result["content_length"]),
+            readable_output=guardian_case_note_reply(result),
             outputs_prefix="Guardian.CaseNote",
             outputs=result,
             raw_response=result,

@@ -57,7 +57,11 @@ def guardian_button_resume(reason):
     ok, result = _guardian_button_run("guardian-killswitch", {"state": "off", "reason": reason, "actor": GUARDIAN_BUTTON_ACTOR})
     if not ok:
         return False, result
-    return True, "Guardian runs are resumed (kill switch off). A run that was halted needs its playbook re-run to continue."
+    return True, (
+        "Guardian runs are resumed (kill switch off). A session that was halted stays stopped: send !guardian-chat to "
+        "reopen it, then run GuardianAgentLoop again if it was started by it. Any other Guardian playbook run again starts a "
+        "new session."
+    )
 
 
 def main():

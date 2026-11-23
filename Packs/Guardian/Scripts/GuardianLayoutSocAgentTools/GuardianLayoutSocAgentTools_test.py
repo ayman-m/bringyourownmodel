@@ -189,3 +189,29 @@ def test_main_falls_back_to_markdown_when_the_html_builder_raises(monkeypatch):
     layout.main()
     assert len(csp.RESULTS) == 1
     assert "runtime operator selection" in csp.RESULTS[0].readable_output
+
+
+def _fat_tool_lists():
+    names = ["cmd{:03d}-".format(index) + "<&" * 30 for index in range(200)]
+    return {
+        "guardian_tool_allowlist_runtime": {"commands": names},
+        "guardian_tool_available": {
+            "commands": [{"name": name, "instances": ["A<&", "B<&"]} for name in names],
+            "total_instances": 2,
+        },
+    }
+
+
+def test_the_html_section_is_held_to_30000_bytes_and_says_how_many_commands_are_not_shown(monkeypatch):
+    html = layout.guardian_soc_agent_render_html(*_load(monkeypatch, _fat_tool_lists()))
+    assert len(html.encode("utf-8")) <= 30000
+    assert "allowed command(s)" in html and "command name(s) not shown" in html
+    assert "guardian_tool_allowlist_runtime" in html and "guardian_tool_available" in html
+    assert "cmd000-" in html and "cmd199-" not in html
+
+
+def test_the_markdown_fallback_is_held_to_30000_bytes_and_says_how_many_commands_are_not_shown(monkeypatch):
+    text = layout.guardian_soc_agent_render(*_load(monkeypatch, _fat_tool_lists()))
+    assert len(text.encode("utf-8")) <= 30000
+    assert "allowed command(s)" in text and "command name(s) not shown" in text
+    assert "cmd000-" in text and "cmd199-" not in text

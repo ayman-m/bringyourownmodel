@@ -803,6 +803,18 @@ def test_dispatch_tool_call_bridge_failure(monkeypatch):
     assert "GuardianToolBridge call failed" in result["error"]
 
 
+def test_the_evidence_file_entry_is_posted_with_ignore_auto_extract(monkeypatch):
+    monkeypatch.setattr(tick, "fileResult", lambda filename, data: {"Type": 3, "File": filename})
+    results_calls = []
+    monkeypatch.setattr(tick.demisto, "results", lambda entry: results_calls.append(entry))
+    tool_result = {"tool_name": "ip", "truncation_note": "cut."}
+
+    tick.guardian_tick_attach_truncated_evidence(tool_result, {"host": "198.51.100.7"}, "call_1")
+
+    assert results_calls[0]["IgnoreAutoExtract"] is True and results_calls[0]["Type"] == 3
+    assert "attached to the War Room" in tool_result["truncation_note"]
+
+
 def test_dispatch_tool_call_attaches_full_payload_when_truncated(monkeypatch):
     """Task Backlog-Board item 14: a truncated tool_result must trigger a
     real fileResult attach, and the model-facing tool_result itself must
@@ -2126,6 +2138,11 @@ def test_pending_approval_force_exits_after_pending_ticks_limit(monkeypatch):
     assert outcome["reschedule"] is False
     assert "ESCALATED" in outcome["narration"]
     assert "approval-1" in outcome["narration"]
+    narration = outcome["narration"]
+    assert "The request was not run" in narration and "!guardian-chat" in narration
+    assert "run GuardianAgentLoop again if this session was started by it" in narration
+    assert "any other Guardian playbook run again starts a new session" in narration
+    assert "re-run GuardianAgentLoop to resume" not in narration
     loop = ctx["Guardian"]["Loop"]
     assert loop["status"] == "stopped"
     assert loop["pending"] is None

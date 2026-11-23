@@ -530,8 +530,8 @@ inputs:
       memory row is an earlier conclusion, often Guardian's own: check it against this issue's evidence instead of adopting
       it. How analysts closed earlier issues of the rule is in prior_rules; a resolution as a false positive is evidence.
 
-      5) DOCUMENT: call GuardianCaseNote once, in the report format the skill gives. Keep the case note under 2500 characters. Notes over 4000 are
-      rejected and cost a retry. Cut repetition and raw lists before findings: name each item once, summarise
+      5) DOCUMENT: call GuardianCaseNote once, in the report format the skill gives. Keep the case note under 2500 characters. A note longer than about 4,000 characters is posted as
+      numbered parts, at most four, and cut after that. Cut repetition and raw lists before findings: name each item once, summarise
       counts, and keep the verdict, key evidence and next steps. When you cite a cloud resource, copy its full
       resource id exactly as it appears in the evidence. Never shorten it with '...'.
 

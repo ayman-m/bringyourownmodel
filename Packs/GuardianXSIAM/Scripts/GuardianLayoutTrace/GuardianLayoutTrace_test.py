@@ -380,3 +380,42 @@ def test_trace_still_says_pending_without_a_field_or_a_loop_verdict():
     assert "_pending_" in glt.guardian_trace_render({"CustomFields": {}}, SAMPLE_LOOP)
     assert "pending" in glt.guardian_trace_render_html({"CustomFields": {}}, dict(SAMPLE_LOOP, verdict="junk"))
     assert glt.guardian_trace_verdict({}, {"verdict": {"verdict": "Benign"}}) == "Benign"
+
+
+def _fat_loop(turns):
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    for index in range(turns):
+        call_id = "c{}".format(index)
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "<&\u4e2d>" * 300,
+                "tool_calls": [_tool_call(call_id, "ip", json.dumps({"ip": "203.0.113.{}".format(index)}))],
+            }
+        )
+        messages.append(_tool_message(call_id, {"ok": True, "status": "ok"}))
+    return {"status": "running", "tick": turns, "messages": messages}
+
+
+def test_the_html_section_is_held_to_30000_bytes_and_ends_with_the_not_shown_line():
+    html = glt.guardian_trace_render_html({}, _fat_loop(30))
+    assert len(html.encode("utf-8")) <= 30000
+    assert "earlier turn(s) not shown" in html[-400:] and "Guardian.Loop.messages" in html[-400:]
+    assert "Turn 30 -" in html and "Turn 1 -" not in html
+
+
+def test_the_markdown_fallback_is_held_to_30000_bytes_and_ends_with_the_not_shown_line():
+    markdown = glt.guardian_trace_render({}, _fat_loop(30))
+    assert len(markdown.encode("utf-8")) <= 30000
+    assert markdown.endswith("Guardian.Loop.messages in this incident's context._")
+    assert "**Turn 30**" in markdown and "**Turn 1**" not in markdown
+
+
+def test_the_closing_line_does_not_say_earlier_when_not_one_turn_fits():
+    calls = [_tool_call("c{}".format(i), "ip", json.dumps({"ip": "<&" * 70})) for i in range(300)]
+    loop = {"messages": [{"role": "assistant", "content": "checking", "tool_calls": calls}]}
+    html = glt.guardian_trace_render_html({}, loop)
+    markdown = glt.guardian_trace_render({}, loop)
+    for text in (html, markdown):
+        assert len(text.encode("utf-8")) <= 30000
+        assert "No turn is shown: the 1 turn(s) are too large" in text and "earlier" not in text

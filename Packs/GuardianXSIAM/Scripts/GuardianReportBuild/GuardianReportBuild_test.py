@@ -1393,3 +1393,9 @@ def test_a_kill_switch_thrown_during_the_model_calls_stops_the_verdict_write(mon
 
     assert [c for c, a in log["execute"] if c == "addEntries"] == [] and record["war_room_note"] == "none"
 
+
+def test_the_report_note_is_posted_with_ignore_auto_extract(monkeypatch):
+    log = _tenant(monkeypatch, context={"Loop": LOOP, "ToolCatalog": [{"function": {"name": n}} for n in TOOLS]}, replies=[CORE, STORY, CLOSE])
+    rb.guardian_report_run_all()
+    notes = [a for c, a in log["execute"] if c == "addEntries"]
+    assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True

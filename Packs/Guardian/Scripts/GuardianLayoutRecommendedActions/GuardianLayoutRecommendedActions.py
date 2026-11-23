@@ -2412,6 +2412,62 @@ def guardian_html_or_fallback(build_html, build_fallback, context=None):
         return build_fallback()
 
 
+#: The most bytes a dynamic section may return, measured as UTF-8 after all escaping. The incident page fails with
+#: "Too much data to display in widget" somewhere between 34 KB and 57 KB.
+GUARDIAN_LAYOUT_MAX_BYTES = 30000
+
+
+def guardian_layout_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_layout_cut(output, max_bytes=None):
+    """``output`` cut by bytes, at a UTF-8 character boundary, to at most ``max_bytes``, ending with a line that says it was cut.
+
+    Markup is cut back to before a tag or entity that was cut in half; the elements still open are closed by the browser.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    is_html = isinstance(output, GuardianHtml)
+    note = "This section was cut to fit the display limit."
+    tail = '<div style="margin-top:8px;opacity:.85">{}</div>'.format(note) if is_html else "\n\n_{}_".format(note)
+    body = str(output).encode("utf-8")[: max(0, limit - len(tail.encode("utf-8")))].decode("utf-8", "ignore")
+    if is_html:
+        if body.rfind("<") > body.rfind(">"):
+            body = body[: body.rfind("<")]
+        amp = body.rfind("&")
+        if amp != -1 and ";" not in body[amp:]:
+            body = body[:amp]
+        return GuardianHtml(body + tail)
+    return body + tail
+
+
+def guardian_layout_fit(build, available, max_bytes=None):
+    """The output of ``build(kept)`` for the largest ``kept`` that fits ``max_bytes``.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) with the ``kept`` items that matter most
+        (the newest, or the first); it must itself say how many items are not shown and where the full record is.
+    :param available: The most items that may be shown (the items there are, within any row cap of the section).
+    :param max_bytes: The size limit; ``GUARDIAN_LAYOUT_MAX_BYTES`` when omitted.
+    :return: The output for the largest ``kept`` that fits. When not even ``build(0)`` fits, it is cut by bytes and says so
+        (:func:`guardian_layout_cut`), so the result is never over the limit.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    available = max(0, int(available))
+    full = build(available)
+    if guardian_layout_bytes(full) <= limit:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_layout_bytes(candidate) <= limit:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best if guardian_layout_bytes(best) <= limit else guardian_layout_cut(best, limit)
+
+
 def guardian_ts_parse(value):
     """Parse an ISO-8601 timestamp (``Z`` or offset, any number of fractional digits) into an aware
     UTC ``datetime``, or ``None`` when it is empty or unparseable."""
@@ -3075,6 +3131,15 @@ def guardian_recommended_describe_action(row):
     return row.get("tool_name") or "?"
 
 
+def guardian_recommended_not_shown_text(count, kept):
+    """The closing line that says how many pending rows are not shown and where the whole ledger is. The oldest rows are the
+    ones shown: they are the closest to their approval deadline."""
+    showing = " -- showing the oldest {}".format(kept) if kept else ""
+    return "{} later pending row(s) not shown{}. The full list is the {} List.".format(
+        count, showing, GUARDIAN_APPROVALS_LEDGER_LIST_NAME
+    )
+
+
 def guardian_recommended_build_pending_section(pending_rows):
     """Render the "awaiting approval" table + note for `pending_rows`.
 
@@ -3086,8 +3151,8 @@ def guardian_recommended_build_pending_section(pending_rows):
     dropped_note = ""
     if len(pending_rows) > GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS:
         dropped = len(pending_rows) - GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS
-        pending_rows = pending_rows[-GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS :]
-        dropped_note = "\n\n_({} earlier pending row(s) not shown -- showing the most recent {}.)_".format(
+        pending_rows = pending_rows[:GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS]
+        dropped_note = "\n\n_({} later pending row(s) not shown -- showing the oldest {}.)_".format(
             dropped, GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS
         )
 
@@ -3132,37 +3197,45 @@ def guardian_recommended_render(incident, loop, pending_load_fn=guardian_recomme
     loop = loop if isinstance(loop, dict) else {}
     incident_id = incident.get("id")
 
-    sections = [SECTION_TITLE, SOURCE_NOTE]
-
+    pending_rows = []
+    approvals = None
     if incident_id:
         load_result = pending_load_fn()
         if not load_result["ok"]:
-            sections.append(
-                "_Could not read the `guardian_approvals_ledger` List for pending approvals: {}_".format(
-                    load_result["error"]
-                )
+            approvals = "_Could not read the `guardian_approvals_ledger` List for pending approvals: {}_".format(
+                load_result["error"]
             )
         else:
             pending_rows = guardian_recommended_pending_rows(load_result["data"], incident_id)
-            if pending_rows:
-                sections.append(guardian_recommended_build_pending_section(pending_rows))
-            else:
-                sections.append("_No tool calls are currently awaiting approval for this incident._")
+            if not pending_rows:
+                approvals = "_No tool calls are currently awaiting approval for this incident._"
     else:
-        sections.append(
+        approvals = (
             "_No incident context available (this section renders empty in the Playground) -- pending-"
             "approval status cannot be checked without an incident id._"
         )
 
     conclusion = guardian_recommended_final_conclusion(loop)
     if conclusion:
-        sections.append("**Agent's conclusion:**\n\n{}".format(conclusion))
+        conclusion_text = "**Agent's conclusion:**\n\n{}".format(conclusion)
     elif not isinstance(loop.get("messages"), list) or not loop.get("messages"):
-        sections.append("_No recommendations yet -- this run hasn't produced a model turn._")
+        conclusion_text = "_No recommendations yet -- this run hasn't produced a model turn._"
     else:
-        sections.append("_No final conclusion recorded yet -- the run is still in progress._")
+        conclusion_text = "_No final conclusion recorded yet -- the run is still in progress._"
 
-    return "\n\n---\n\n".join(sections)
+    total = len(pending_rows)
+
+    def build(kept):
+        text = approvals
+        if text is None:
+            shown = pending_rows[:kept]
+            pieces = [guardian_recommended_build_pending_section(shown)] if shown else []
+            if total - kept:
+                pieces.append("_{}_".format(guardian_recommended_not_shown_text(total - kept, kept)))
+            text = "\n\n".join(pieces)
+        return "\n\n---\n\n".join([SECTION_TITLE, SOURCE_NOTE, text, conclusion_text])
+
+    return guardian_layout_fit(build, min(total, GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS))
 
 
 # --- HTML rendering (the section's normal output; the Markdown above is its fallback) ----
@@ -3245,7 +3318,7 @@ def guardian_recommended_build_pending_html(pending_rows, sla_minutes=None, now=
     """
     dropped = max(0, len(pending_rows) - GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS)
     if dropped:
-        pending_rows = pending_rows[-GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS:]
+        pending_rows = pending_rows[:GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS]
 
     table_rows = []
     any_expired = False
@@ -3319,7 +3392,7 @@ def guardian_recommended_build_pending_html(pending_rows, sla_minutes=None, now=
     if dropped:
         parts.append(
             guardian_html_note(
-                "{} earlier pending row(s) not shown -- showing the most recent {}.".format(
+                "{} later pending row(s) not shown -- showing the oldest {}.".format(
                     dropped, GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS
                 )
             )
@@ -3422,9 +3495,7 @@ def guardian_recommended_render_html(incident, loop, load_result, sla_minutes=No
         )
     else:
         pending_rows = guardian_recommended_pending_rows(load_result["data"], incident_id)
-        if pending_rows:
-            approvals_part = guardian_recommended_build_pending_html(pending_rows, sla_minutes, now)
-        else:
+        if not pending_rows:
             approvals_part = guardian_html_empty(
                 "No actions are waiting for approval",
                 "When the agent proposes an action that needs a person, it appears here with Approve and Deny instructions.",
@@ -3462,16 +3533,31 @@ def guardian_recommended_render_html(incident, loop, load_result, sla_minutes=No
         "Source: the agent's final conclusion (Guardian.Loop.messages) and the pending rows of guardian_approvals_ledger. "
         "This section only displays; it changes nothing."
     )
-    return guardian_html_page(
-        [
-            header,
-            guardian_html_heading("Awaiting your decision"),
-            approvals_part,
-            guardian_html_heading("Conclusion"),
-            conclusion_part,
-            source,
-        ]
-    )
+    def page(approvals):
+        return guardian_html_page(
+            [
+                header,
+                guardian_html_heading("Awaiting your decision"),
+                approvals,
+                guardian_html_heading("Conclusion"),
+                conclusion_part,
+                source,
+            ]
+        )
+
+    if approvals_part is not None:
+        return page(approvals_part)
+
+    total = len(pending_rows)
+
+    def build(kept):
+        shown = pending_rows[:kept]
+        pieces = [guardian_recommended_build_pending_html(shown, sla_minutes, now)] if shown else []
+        if total - kept:
+            pieces.append(guardian_html_note(guardian_recommended_not_shown_text(total - kept, kept)))
+        return page(guardian_html_join(pieces))
+
+    return guardian_layout_fit(build, min(total, GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS))
 
 
 def main():

@@ -3,7 +3,7 @@
 Asks for a message (mandatory) and queues it through the existing `guardian-chat` command, which
 adds it to the agent's transcript as "[Analyst]: ..." on its next tick. It also answers a question
 the agent paused on. If the loop has already finished, `guardian-chat` re-opens it and its note
-(returned here) says to re-run the GuardianAgentLoop playbook to resume ticking.
+(returned here) says that it continues only if GuardianAgentLoop or GuardianInvestigateIssue started it (run that playbook again), and that any other playbook run again starts a new session.
 
 Operator-only: listed in the code-level GUARDIAN_OPERATOR_ONLY_COMMANDS sets of GuardianToolBridge
 and GuardianToolCatalogBuilder, so the model can neither see nor call it.

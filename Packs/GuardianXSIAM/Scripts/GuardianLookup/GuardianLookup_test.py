@@ -228,3 +228,13 @@ def test_an_error_note_names_the_brand_and_instance_that_failed():
     entry = {"Type": 4, "Brand": "ExampleBrand", "ModuleName": "example_stale", "Contents": "Login failed: 401"}
     assert gl.guardian_lookup_error_text(entry) == "[ExampleBrand/example_stale] Login failed: 401"
     assert gl.guardian_lookup_error_text({"Type": 4, "Contents": "plain failure"}) == "plain failure"
+
+
+def test_the_success_entry_keeps_auto_extraction_so_the_indicators_of_a_lookup_are_still_extracted(monkeypatch):
+    _tenant, entry = _run(monkeypatch, "core-get-issues", {"asset_ids": "a1"}, reply=[ISSUE_ENTRY])
+    assert "IgnoreAutoExtract" not in entry
+
+
+def test_the_failure_entry_is_posted_with_ignore_auto_extract_because_its_error_text_can_hold_host_names(monkeypatch):
+    _tenant, failed = _run(monkeypatch, "core-get-issues", {"asset_ids": "a1"}, exc=RuntimeError("down"))
+    assert failed["Type"] == 1 and failed["IgnoreAutoExtract"] is True

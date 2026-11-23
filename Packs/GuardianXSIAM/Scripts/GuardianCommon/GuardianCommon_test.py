@@ -1662,6 +1662,54 @@ def test_html_or_fallback_falls_back_when_the_builder_raises(monkeypatch):
     assert errors and "html builder broke" in errors[0]
 
 
+def test_layout_fit_returns_the_full_output_when_it_fits():
+    assert gc.guardian_layout_fit(lambda kept: "x" * kept, 10, max_bytes=10) == "x" * 10
+
+
+def test_layout_fit_keeps_the_most_items_that_fit_measured_in_utf8():
+    def build(kept):
+        return "\u4e2d" * kept + "|{} left".format(10 - kept)
+
+    out = gc.guardian_layout_fit(build, 10, max_bytes=20)
+    assert out == "\u4e2d" * 4 + "|6 left" and gc.guardian_layout_bytes(out) == 19
+    assert gc.guardian_layout_bytes(build(5)) > 20
+
+
+def test_layout_fit_returns_the_closing_line_alone_when_no_item_fits():
+    assert gc.guardian_layout_fit(lambda kept: "<<{} not shown>>".format(5 - kept) + "y" * 100 * kept, 5, max_bytes=100) == "<<5 not shown>>"
+    assert gc.guardian_layout_fit(lambda kept: "empty", 0, max_bytes=100) == "empty"
+
+
+def test_layout_fit_cuts_a_single_enormous_markdown_item_by_bytes_at_a_character_boundary():
+    out = gc.guardian_layout_fit(lambda kept: "\u4e2d" * 50000, 1, max_bytes=1000)
+    assert gc.guardian_layout_bytes(out) <= 1000
+    assert out.endswith("_This section was cut to fit the display limit._")
+    out.encode("utf-8")  # no half character
+    assert out.startswith("\u4e2d" * 300)
+
+
+def test_layout_fit_cuts_a_single_enormous_html_item_without_leaving_half_a_tag_or_entity():
+    for filler in ("<b>x&amp;y</b>", "<span title='\u4e2d'>\u4e2d</span>&lt;"):
+        huge = gc.guardian_html_trusted("<div>" + filler * 20000 + "</div>")
+        out = gc.guardian_layout_fit(lambda kept: huge, 1, max_bytes=2001)
+        assert isinstance(out, gc.GuardianHtml) and gc.guardian_layout_bytes(out) <= 2001
+        assert out.endswith("This section was cut to fit the display limit.</div>")
+        body = out[: out.rindex('<div style="margin-top:8px')]
+        assert body.rfind("<") <= body.rfind(">")
+        assert ";" in body[body.rfind("&"):] if "&" in body else True
+
+
+def test_layout_fit_never_returns_more_than_the_limit_even_when_nothing_is_available():
+    assert gc.guardian_layout_bytes(gc.guardian_layout_fit(lambda kept: "z" * 5000, 0, max_bytes=500)) <= 500
+
+
+def test_layout_fit_defaults_to_the_30000_byte_limit_read_at_call_time(monkeypatch):
+    assert gc.GUARDIAN_LAYOUT_MAX_BYTES == 30000
+    assert len(gc.guardian_layout_fit(lambda kept: "z" * kept, 40000)) == 30000
+    monkeypatch.setattr(gc, "GUARDIAN_LAYOUT_MAX_BYTES", 100)
+    assert len(gc.guardian_layout_fit(lambda kept: "z" * kept, 40000)) == 100
+
+
 def test_ts_parse_handles_z_offsets_and_long_fractions():
     assert gc.guardian_ts_parse("2026-07-04T13:10:53.786Z").isoformat() == "2026-07-04T13:10:53.786000+00:00"
     assert gc.guardian_ts_parse("2026-07-04T13:10:53.123456789+00:00").second == 53

@@ -2375,6 +2375,62 @@ def guardian_html_or_fallback(build_html, build_fallback, context=None):
         return build_fallback()
 
 
+#: The most bytes a dynamic section may return, measured as UTF-8 after all escaping. The incident page fails with
+#: "Too much data to display in widget" somewhere between 34 KB and 57 KB.
+GUARDIAN_LAYOUT_MAX_BYTES = 30000
+
+
+def guardian_layout_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_layout_cut(output, max_bytes=None):
+    """``output`` cut by bytes, at a UTF-8 character boundary, to at most ``max_bytes``, ending with a line that says it was cut.
+
+    Markup is cut back to before a tag or entity that was cut in half; the elements still open are closed by the browser.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    is_html = isinstance(output, GuardianHtml)
+    note = "This section was cut to fit the display limit."
+    tail = '<div style="margin-top:8px;opacity:.85">{}</div>'.format(note) if is_html else "\n\n_{}_".format(note)
+    body = str(output).encode("utf-8")[: max(0, limit - len(tail.encode("utf-8")))].decode("utf-8", "ignore")
+    if is_html:
+        if body.rfind("<") > body.rfind(">"):
+            body = body[: body.rfind("<")]
+        amp = body.rfind("&")
+        if amp != -1 and ";" not in body[amp:]:
+            body = body[:amp]
+        return GuardianHtml(body + tail)
+    return body + tail
+
+
+def guardian_layout_fit(build, available, max_bytes=None):
+    """The output of ``build(kept)`` for the largest ``kept`` that fits ``max_bytes``.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) with the ``kept`` items that matter most
+        (the newest, or the first); it must itself say how many items are not shown and where the full record is.
+    :param available: The most items that may be shown (the items there are, within any row cap of the section).
+    :param max_bytes: The size limit; ``GUARDIAN_LAYOUT_MAX_BYTES`` when omitted.
+    :return: The output for the largest ``kept`` that fits. When not even ``build(0)`` fits, it is cut by bytes and says so
+        (:func:`guardian_layout_cut`), so the result is never over the limit.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    available = max(0, int(available))
+    full = build(available)
+    if guardian_layout_bytes(full) <= limit:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_layout_bytes(candidate) <= limit:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best if guardian_layout_bytes(best) <= limit else guardian_layout_cut(best, limit)
+
+
 def guardian_ts_parse(value):
     """Parse an ISO-8601 timestamp (``Z`` or offset, any number of fractional digits) into an aware
     UTC ``datetime``, or ``None`` when it is empty or unparseable."""
@@ -2905,6 +2961,21 @@ def guardian_soc_persona_load():
     return guardian_envelope(True, data=contents)
 
 
+def guardian_soc_persona_cut(persona, kept):
+    """The first ``kept`` characters of ``persona`` (the last one is an ellipsis when it was cut), and how many were left out."""
+    if kept >= len(persona):
+        return persona, 0
+    shown = persona[: max(kept - 1, 0)] + ("…" if kept else "")
+    return shown, len(persona) - max(kept - 1, 0)
+
+
+def guardian_soc_persona_not_shown_text(hidden, kept):
+    """The closing line that says how many characters are not shown and where the whole persona is."""
+    return "Display is capped at {} characters; {} characters not shown. The full text is the {} List.".format(
+        kept, hidden, GUARDIAN_PERSONA_LIST_NAME
+    )
+
+
 def guardian_soc_persona_render(load_result):
     """Render the active persona as bounded, literal Markdown text."""
     title = "### SOC Agent Persona"
@@ -2921,20 +2992,21 @@ def guardian_soc_persona_render(load_result):
         ).format(title)
 
     persona = guardian_scrub_secrets(persona.strip())
-    truncated = len(persona) > GUARDIAN_PERSONA_MAX_CHARS
-    if truncated:
-        persona = persona[: GUARDIAN_PERSONA_MAX_CHARS - 1] + "…"
-    # Keep persona text literal so user-authored Markdown cannot reshape the
-    # surrounding layout section. Avoid a closing code fence supplied in text.
-    persona = persona.replace("```", "` ` `")
 
-    note = (
-        "This is the `guardian_persona` configuration read by `GuardianPromptBuilder` on every agent tick. "
-        "It guides tone and analysis, but cannot override Guardian policy, approval, or safety boundaries."
-    )
-    if truncated:
-        note += " Display is capped at {} characters.".format(GUARDIAN_PERSONA_MAX_CHARS)
-    return "{}\n\n{}\n\n```text\n{}\n```".format(title, note, persona)
+    def build(kept):
+        shown, hidden = guardian_soc_persona_cut(persona, kept)
+        # Keep persona text literal so user-authored Markdown cannot reshape the
+        # surrounding layout section. Avoid a closing code fence supplied in text.
+        shown = shown.replace("```", "` ` `")
+        note = (
+            "This is the `guardian_persona` configuration read by `GuardianPromptBuilder` on every agent tick. "
+            "It guides tone and analysis, but cannot override Guardian policy, approval, or safety boundaries."
+        )
+        if hidden:
+            note += " " + guardian_soc_persona_not_shown_text(hidden, kept)
+        return "{}\n\n{}\n\n```text\n{}\n```".format(title, note, shown)
+
+    return guardian_layout_fit(build, min(len(persona), GUARDIAN_PERSONA_MAX_CHARS))
 
 
 def guardian_soc_agent_persona_run():
@@ -2981,24 +3053,26 @@ def guardian_soc_persona_render_html(load_result):
         )
 
     persona = guardian_scrub_secrets(persona.strip())
-    truncated = len(persona) > GUARDIAN_PERSONA_MAX_CHARS
     header = guardian_html_header(
         title,
         badges=[guardian_html_badge("read on every tick", "info")],
         facts=[("Characters", len(persona)), ("Source", GUARDIAN_PERSONA_LIST_NAME)],
     )
-    notes = [
-        "The persona guides tone and analysis. It cannot override Guardian's policy, approval or safety boundaries."
-    ]
-    if truncated:
-        notes.append("Display is capped at {} characters.".format(GUARDIAN_PERSONA_MAX_CHARS))
-    return guardian_html_page(
-        [
-            header,
-            guardian_html_card(None, guardian_html_text_block(persona, GUARDIAN_PERSONA_MAX_CHARS), kind="info"),
-            guardian_html_note(" ".join(notes)),
+
+    def build(kept):
+        shown, hidden = guardian_soc_persona_cut(persona, kept)
+        notes = [
+            "The persona guides tone and analysis. It cannot override Guardian's policy, approval or safety boundaries."
         ]
-    )
+        if hidden:
+            notes.append(guardian_soc_persona_not_shown_text(hidden, kept))
+        parts = [header]
+        if shown:
+            parts.append(guardian_html_card(None, guardian_html_text_block(shown, len(shown)), kind="info"))
+        parts.append(guardian_html_note(" ".join(notes)))
+        return guardian_html_page(parts)
+
+    return guardian_layout_fit(build, min(len(persona), GUARDIAN_PERSONA_MAX_CHARS))
 
 
 def main():

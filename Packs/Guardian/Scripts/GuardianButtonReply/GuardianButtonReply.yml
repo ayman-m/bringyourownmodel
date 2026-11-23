@@ -9,8 +9,9 @@ args:
 comment: >-
   Guardian Agent Run layout button. Sends your message to the agent through the existing `guardian-chat`
   command; it is added to the transcript as an analyst message on the agent's next tick, and it answers a
-  question the agent paused on. If the run has already finished, the result says to re-run the
-  GuardianAgentLoop playbook to resume it. Operator-only: the agent cannot call it.
+  question the agent paused on. If the run has already finished, the result says
+  that it continues only if GuardianAgentLoop started it (run that playbook again) and that any other playbook run again starts a
+  new session. Operator-only: the agent cannot call it.
 commonfields:
   id: GuardianButtonReply
   version: -1

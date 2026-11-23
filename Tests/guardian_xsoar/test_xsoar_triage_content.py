@@ -511,7 +511,7 @@ def test_every_model_sub_playbook_runs_an_investigation_after_appending_clearing
         prompt = inputs["prompt"]
         for phrase in ("${Guardian.Triage.investigation_type}", "${Guardian.Triage.severity}", "GuardianCaseNote", "op=store",
                        "Do NOT change anything", "no setIncident", "was skipped, not failed", "that is unknown, not clean",
-                       "Keep the case note under 2500 characters. Notes over 4000 are rejected"):
+                       "Keep the case note under 2500 characters. A note longer than about 4,000 characters is posted as numbered parts, at most four, and cut after that"):
             assert phrase in prompt, (name, phrase)
         assert prompt.index("READ THE EVIDENCE PACKET") < prompt.index("DOCUMENT") < prompt.index("REMEMBER") < prompt.index("END with")
         used = sorted(set(re.findall(r"Guardian\.Triage\.inputs\.([a-z_0-9]+)", json.dumps(doc["tasks"]))))
@@ -934,3 +934,12 @@ def test_the_health_check_is_operator_owned_denylisted_and_never_a_tool():
     assert not [c for c in _allowed() if "HealthCheck" in c]
     for path in PLAYBOOKS.glob("*.yml"):
         assert "GuardianHealthCheck" not in path.read_text(), path.name   # an operator runs it; no playbook does
+
+
+def test_the_case_note_tool_description_and_the_prompt_tail_say_a_long_note_is_split_not_refused():
+    described = yaml.safe_load((SCRIPTS / "GuardianCaseNote" / "GuardianCaseNote.yml").read_text())
+    text = described["comment"] + " " + described["args"][0]["description"]
+    for phrase in ("consecutive notes", "part N of M", "about 2,500", "about 4,000", "at most four", "cut"):
+        assert phrase in text, phrase
+    tail = json.loads(_list_data("guardian_prompt_tail"))["tail"]
+    assert "numbered parts when it is longer than about 4,000 characters (at most four, cut after that, so aim for about 2,500 characters)" in tail

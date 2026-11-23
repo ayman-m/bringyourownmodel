@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -192,7 +193,7 @@ def test_build_pending_section_caps_rows(monkeypatch):
     monkeypatch.setattr(gra, "GUARDIAN_RECOMMENDED_MAX_PENDING_ROWS", 1)
     rows = gra.guardian_recommended_pending_rows(SAMPLE_LEDGER_ROWS, "22486")
     section = gra.guardian_recommended_build_pending_section(rows)
-    assert "1 earlier pending row(s) not shown" in section
+    assert "1 later pending row(s) not shown" in section
 
 
 def test_build_pending_section_renders_plan_rows():
@@ -437,7 +438,7 @@ def test_html_pending_caps_rows_and_commands(monkeypatch):
         for i in range(15)
     ]
     html = gra.guardian_recommended_build_pending_html(rows, 60, NOW)
-    assert "3 earlier pending row(s) not shown" in html
+    assert "3 later pending row(s) not shown" in html
     assert "+2 more" in html  # 12 shown, 10 command lines
 
 
@@ -592,3 +593,41 @@ def test_the_verdict_block_does_not_change_the_other_sections():
     html = str(gra.guardian_recommended_render_html({"id": "22486"}, _loop_with(json.dumps(VERDICT)),
                                                     _ok_load(SAMPLE_LEDGER_ROWS), sla_minutes=60, now=NOW))
     assert "closeInvestigation" in html and "Awaiting your decision" in html and "2 awaiting approval" in html
+
+
+def _fat_pending_rows(count):
+    return [
+        {"approval_id": "id-{:03d}".format(i) + "<&" * 10, "kind": "tool", "tool_name": "<&" * 30, "risk_tier": "soft",
+         "status": "pending", "created_ts": "2026-07-04T13:{:02d}:{:02d}Z".format(i // 60, i % 60), "incident_id": "1",
+         "tool_args_redacted": {"q": "<&\u4e2d>" * 40}}
+        for i in range(count)
+    ]
+
+
+def test_the_html_section_is_held_to_30000_bytes_and_says_how_many_rows_are_not_shown():
+    html = gra.guardian_recommended_render_html({"id": "1"}, SAMPLE_LOOP, _ok_load(_fat_pending_rows(60)), None, NOW)
+    assert len(html.encode("utf-8")) <= 30000
+    assert "later pending row(s) not shown" in html and "guardian_approvals_ledger List" in html
+    assert "id-000" in html and "id-059" not in html
+    assert "Recommend closing as False Positive" in html
+
+
+def test_the_markdown_fallback_is_held_to_30000_bytes_and_says_how_many_rows_are_not_shown():
+    rows = _fat_pending_rows(60)
+    markdown = gra.guardian_recommended_render({"id": "1"}, SAMPLE_LOOP, pending_load_fn=lambda: _ok_load(rows))
+    assert len(markdown.encode("utf-8")) <= 30000
+    assert "later pending row(s) not shown" in markdown and "guardian_approvals_ledger List" in markdown
+    assert "id-000" in markdown and "id-059" not in markdown
+
+
+def test_when_rows_are_dropped_the_oldest_pending_rows_are_kept_and_no_resolved_row_takes_their_place():
+    rows = _fat_pending_rows(60)
+    resolved = [dict(row, approval_id="done-{:02d}".format(i), status="approved", created_ts="2026-07-04T14:00:{:02d}Z".format(i))
+                for i, row in enumerate(_fat_pending_rows(5))]
+    mixed = list(reversed(rows)) + resolved
+    html = gra.guardian_recommended_render_html({"id": "1"}, SAMPLE_LOOP, _ok_load(mixed), None, NOW)
+    assert len(html.encode("utf-8")) <= 30000
+    assert "id-000" in html and "id-059" not in html and "done-" not in html
+    shown = sorted({int(n) for n in re.findall(r"id-(\d{3})", html)})
+    assert shown == list(range(len(shown)))
+

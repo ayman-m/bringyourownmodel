@@ -2380,6 +2380,62 @@ def guardian_html_or_fallback(build_html, build_fallback, context=None):
         return build_fallback()
 
 
+#: The most bytes a dynamic section may return, measured as UTF-8 after all escaping. The incident page fails with
+#: "Too much data to display in widget" somewhere between 34 KB and 57 KB.
+GUARDIAN_LAYOUT_MAX_BYTES = 30000
+
+
+def guardian_layout_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_layout_cut(output, max_bytes=None):
+    """``output`` cut by bytes, at a UTF-8 character boundary, to at most ``max_bytes``, ending with a line that says it was cut.
+
+    Markup is cut back to before a tag or entity that was cut in half; the elements still open are closed by the browser.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    is_html = isinstance(output, GuardianHtml)
+    note = "This section was cut to fit the display limit."
+    tail = '<div style="margin-top:8px;opacity:.85">{}</div>'.format(note) if is_html else "\n\n_{}_".format(note)
+    body = str(output).encode("utf-8")[: max(0, limit - len(tail.encode("utf-8")))].decode("utf-8", "ignore")
+    if is_html:
+        if body.rfind("<") > body.rfind(">"):
+            body = body[: body.rfind("<")]
+        amp = body.rfind("&")
+        if amp != -1 and ";" not in body[amp:]:
+            body = body[:amp]
+        return GuardianHtml(body + tail)
+    return body + tail
+
+
+def guardian_layout_fit(build, available, max_bytes=None):
+    """The output of ``build(kept)`` for the largest ``kept`` that fits ``max_bytes``.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) with the ``kept`` items that matter most
+        (the newest, or the first); it must itself say how many items are not shown and where the full record is.
+    :param available: The most items that may be shown (the items there are, within any row cap of the section).
+    :param max_bytes: The size limit; ``GUARDIAN_LAYOUT_MAX_BYTES`` when omitted.
+    :return: The output for the largest ``kept`` that fits. When not even ``build(0)`` fits, it is cut by bytes and says so
+        (:func:`guardian_layout_cut`), so the result is never over the limit.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    available = max(0, int(available))
+    full = build(available)
+    if guardian_layout_bytes(full) <= limit:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_layout_bytes(candidate) <= limit:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best if guardian_layout_bytes(best) <= limit else guardian_layout_cut(best, limit)
+
+
 def guardian_ts_parse(value):
     """Parse an ISO-8601 timestamp (``Z`` or offset, any number of fractional digits) into an aware
     UTC ``datetime``, or ``None`` when it is empty or unparseable."""
@@ -2977,6 +3033,21 @@ def guardian_soc_agent_escape(value):
     return str(value or "").replace("|", "\\|").replace("\n", " ").replace("\r", " ")
 
 
+def guardian_soc_agent_not_shown_text(allowed_hidden, names_hidden, allowlist):
+    """The closing line that says how many commands are not shown and which Lists hold the whole record."""
+    counts = []
+    if allowed_hidden:
+        counts.append("{} allowed command(s)".format(allowed_hidden))
+    if names_hidden:
+        counts.append("{} command name(s)".format(names_hidden))
+    lists = [GUARDIAN_AVAILABLE_TOOLS_LIST_NAME]
+    if allowlist["ok"]:
+        lists.insert(0, allowlist["data"]["list_name"])
+    return "{} not shown. The full lists are the {} List{}.".format(
+        " and ".join(counts), " and ".join(lists), "s" if len(lists) > 1 else ""
+    )
+
+
 def guardian_soc_agent_render(allowlist, available_snapshot):
     """Render the complete SOC Agent tool-management view as Markdown."""
     sections = ["### SOC Agent Tool Registry"]
@@ -3019,46 +3090,54 @@ def guardian_soc_agent_render(allowlist, available_snapshot):
         )
     )
 
-    if allowlist["ok"]:
-        selected = allowlist["data"]["commands"]
-        lines = ["| Allowed command | Live availability | Source instance(s) |", "|---|---|---|"]
-        for name in selected:
-            row = by_name.get(name)
-            if row:
-                availability = "Available"
-                instances = ", ".join("`{}`".format(guardian_soc_agent_escape(v)) for v in row["instances"]) or "—"
-            else:
-                availability = "**Not on latest snapshot**"
-                instances = "—"
-            lines.append("| `{}` | {} | {} |".format(guardian_soc_agent_escape(name), availability, instances))
-        if len(lines) == 2:
-            lines.append("| _None selected_ | — | — |")
-        sections.append("\n".join(lines))
-
+    selected = allowlist["data"]["commands"] if allowlist["ok"] else []
     instance_map = {}
     for row in rows:
         for instance in row["instances"] or ["(unattributed)"]:
             instance_map.setdefault(instance, []).append(row["name"])
-    available_blocks = []
-    for instance in sorted(instance_map, key=str.lower):
-        commands = instance_map[instance]
-        available_blocks.append(
-            "**`{}` — {} command(s)**\n\n{}".format(
-                guardian_soc_agent_escape(instance),
-                len(commands),
-                ", ".join("`{}`".format(guardian_soc_agent_escape(command)) for command in commands),
+
+    def build(kept):
+        out = list(sections)
+        allowed_hidden = len(selected) - min(kept, len(selected))
+        if allowlist["ok"]:
+            lines = ["| Allowed command | Live availability | Source instance(s) |", "|---|---|---|"]
+            for name in selected[:kept]:
+                row = by_name.get(name)
+                if row:
+                    availability = "Available"
+                    instances = ", ".join("`{}`".format(guardian_soc_agent_escape(v)) for v in row["instances"]) or "—"
+                else:
+                    availability = "**Not on latest snapshot**"
+                    instances = "—"
+                lines.append("| `{}` | {} | {} |".format(guardian_soc_agent_escape(name), availability, instances))
+            if len(lines) == 2:
+                lines.append("| _None selected_ | — | — |" if not selected else "| _Not shown_ | — | — |")
+            out.append("\n".join(lines))
+
+        names_hidden = 0
+        available_blocks = []
+        for instance in sorted(instance_map, key=str.lower):
+            commands = instance_map[instance]
+            names_hidden += max(0, len(commands) - kept)
+            listing = ", ".join("`{}`".format(guardian_soc_agent_escape(command)) for command in commands[:kept])
+            available_blocks.append(
+                "**`{}` — {} command(s)**\n\n{}".format(guardian_soc_agent_escape(instance), len(commands), listing)
             )
-        )
-    sections.append("#### Available commands by configured instance\n\n" + "\n\n".join(available_blocks))
-    if allowlist["ok"]:
-        sections.append(
-            "To change the agent selection, copy command names from this snapshot and edit only the `commands` array in "
-            "**Settings → Advanced → Lists → `{}`**. Save, then start a new agent run. A selected command is still subject "
-            "to the Guardian denylist, policy tier, hard risk gate, and approval flow.".format(
-                allowlist["data"]["list_name"]
+        out.append("#### Available commands by configured instance\n\n" + "\n\n".join(available_blocks))
+        if allowed_hidden or names_hidden:
+            out.append("_{}_".format(guardian_soc_agent_not_shown_text(allowed_hidden, names_hidden, allowlist)))
+        if allowlist["ok"]:
+            out.append(
+                "To change the agent selection, copy command names from this snapshot and edit only the `commands` array in "
+                "**Settings → Advanced → Lists → `{}`**. Save, then start a new agent run. A selected command is still subject "
+                "to the Guardian denylist, policy tier, hard risk gate, and approval flow.".format(
+                    allowlist["data"]["list_name"]
+                )
             )
-        )
-    return "\n\n---\n\n".join(sections)
+        return "\n\n---\n\n".join(out)
+
+    longest = max([len(commands) for commands in instance_map.values()] or [0])
+    return guardian_layout_fit(build, max(len(selected), longest))
 
 
 def guardian_soc_agent_tools_load():
@@ -3146,44 +3225,55 @@ def guardian_soc_agent_render_html(allowlist, available_snapshot):
     facts.append(("Snapshot", guardian_ts_short(refreshed_at) if refreshed_at else "unknown"))
     parts[0] = guardian_html_header("Tool registry", badges=badges, facts=facts)
 
-    if allowlist["ok"]:
-        parts.append(guardian_html_heading("Allowed commands"))
-        table_rows = []
-        for name in selected:
-            row = by_name.get(name)
-            if row:
-                availability = guardian_html_badge("available", "ok")
-                instances = guardian_html_join([guardian_html_code(v, 60) for v in row["instances"]], sep=", ") if row["instances"] else guardian_html_muted("-")
-            else:
-                availability = guardian_html_badge("not on latest snapshot", "warn", 30)
-                instances = guardian_html_muted("-")
-            table_rows.append([guardian_html_code(name, 80), availability, instances])
-        if table_rows:
-            parts.append(guardian_html_table(["Allowed command", "Live availability", "Source instance(s)"], table_rows, nowrap_cols=(1,)))
-        else:
-            parts.append(
-                guardian_html_empty("No commands are allowed", "The agent can only use commands listed in the allowlist; add some to the commands array.")
-            )
-
     instance_map = {}
     for row in rows:
         for instance in row["instances"] or ["(unattributed)"]:
             instance_map.setdefault(instance, []).append(row["name"])
-    instance_rows = []
-    for instance in sorted(instance_map, key=str.lower):
-        commands = instance_map[instance]
-        shown = commands[:GUARDIAN_TOOLS_HTML_MAX_COMMANDS_PER_INSTANCE]
-        listing = guardian_html_join([guardian_html_code(command, 60) for command in shown], sep=", ")
-        if len(commands) > len(shown):
-            listing = guardian_html_join([listing, " ", guardian_html_muted("(+{} more)".format(len(commands) - len(shown)))])
-        instance_rows.append([guardian_html_code(instance, 60), guardian_html_escape(len(commands)), listing])
-    parts.append(guardian_html_heading("Available commands by configured instance"))
-    parts.append(
-        guardian_html_table(["Instance", "Commands", "Command names"], instance_rows, aligns=["left", "right", "left"], nowrap_cols=(0, 1))
-    )
-    if allowlist["ok"]:
-        parts.append(guardian_soc_agent_edit_hint_html(allowlist["data"]["list_name"]))
-    return guardian_html_page(parts)
+
+    def build(kept):
+        out = list(parts)
+        allowed_hidden = len(selected) - min(kept, len(selected))
+        if allowlist["ok"]:
+            out.append(guardian_html_heading("Allowed commands"))
+            table_rows = []
+            for name in selected[:kept]:
+                row = by_name.get(name)
+                if row:
+                    availability = guardian_html_badge("available", "ok")
+                    instances = guardian_html_join([guardian_html_code(v, 60) for v in row["instances"]], sep=", ") if row["instances"] else guardian_html_muted("-")
+                else:
+                    availability = guardian_html_badge("not on latest snapshot", "warn", 30)
+                    instances = guardian_html_muted("-")
+                table_rows.append([guardian_html_code(name, 80), availability, instances])
+            if table_rows:
+                out.append(guardian_html_table(["Allowed command", "Live availability", "Source instance(s)"], table_rows, nowrap_cols=(1,)))
+            elif not selected:
+                out.append(
+                    guardian_html_empty("No commands are allowed", "The agent can only use commands listed in the allowlist; add some to the commands array.")
+                )
+
+        names_hidden = 0
+        instance_rows = []
+        for instance in sorted(instance_map, key=str.lower):
+            commands = instance_map[instance]
+            shown = commands[: min(kept, GUARDIAN_TOOLS_HTML_MAX_COMMANDS_PER_INSTANCE)]
+            names_hidden += len(commands) - len(shown)
+            listing = guardian_html_join([guardian_html_code(command, 60) for command in shown], sep=", ")
+            if len(commands) > len(shown):
+                listing = guardian_html_join([listing, " ", guardian_html_muted("(+{} more)".format(len(commands) - len(shown)))])
+            instance_rows.append([guardian_html_code(instance, 60), guardian_html_escape(len(commands)), listing])
+        out.append(guardian_html_heading("Available commands by configured instance"))
+        out.append(
+            guardian_html_table(["Instance", "Commands", "Command names"], instance_rows, aligns=["left", "right", "left"], nowrap_cols=(0, 1))
+        )
+        if allowed_hidden or names_hidden:
+            out.append(guardian_html_note(guardian_soc_agent_not_shown_text(allowed_hidden, names_hidden, allowlist)))
+        if allowlist["ok"]:
+            out.append(guardian_soc_agent_edit_hint_html(allowlist["data"]["list_name"]))
+        return guardian_html_page(out)
+
+    longest = max([min(len(commands), GUARDIAN_TOOLS_HTML_MAX_COMMANDS_PER_INSTANCE) for commands in instance_map.values()] or [0])
+    return guardian_layout_fit(build, max(len(selected), longest))
 
 
 def guardian_soc_agent_edit_hint_html(list_name):

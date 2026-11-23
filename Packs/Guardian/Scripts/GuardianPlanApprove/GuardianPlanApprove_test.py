@@ -362,3 +362,13 @@ def test_the_denylist_check_of_a_plan_step_sees_a_flattened_listname(monkeypatch
     steps = json.dumps([{"tool_name": "setList", "tool_args": {"listName": ["guardian_policy"], "listData": "{}"}}])
     ok, result = plan.guardian_plan_approve_run(steps)
     assert ok is False and "guardian_policy" in result["error"]
+
+
+def test_the_plan_note_is_posted_with_ignore_auto_extract(monkeypatch):
+    _ledger, notes = _install(monkeypatch, incident={"id": "42"})
+    steps = json.dumps([{"tool_name": "setIncident", "tool_args": {"id": "42", "details": "Block 198.51.100.7"}}])
+
+    ok, _result = plan.guardian_plan_approve_run(steps, summary="Block 198.51.100.7")
+
+    assert ok is True
+    assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True

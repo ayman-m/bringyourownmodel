@@ -223,6 +223,8 @@ def test_narrate_never_started():
         {"ever_started": False, "reopened": False, "previous_status": None, "pending_count": 1}
     )
     assert any("No active Guardian Agent Loop" in line for line in lines)
+    joined = "\n".join(lines)
+    assert "Start GuardianAgentLoop on this" in joined and "begins a clean session and does not read it" in joined
 
 
 def test_narrate_running_not_reopened():
@@ -239,7 +241,10 @@ def test_narrate_reopened_mentions_playbook_rerun():
     )
     joined = "\n".join(lines)
     assert "RE-OPENED" in joined
-    assert "GuardianAgentLoop" in joined
+    assert "marked running again" in joined
+    assert "continues only if it was started by GuardianAgentLoop" in joined
+    assert "starts a new session and does not read this message" in joined
+    assert "Re-run the `GuardianAgentLoop`" not in joined
     assert "done" in joined
 
 

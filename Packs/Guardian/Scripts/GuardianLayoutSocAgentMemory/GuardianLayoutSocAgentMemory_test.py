@@ -169,3 +169,33 @@ def test_main_falls_back_to_markdown_when_the_html_builder_raises(monkeypatch):
     layout.main()
     assert len(csp.RESULTS) == 1
     assert "1 memory row(s)" in csp.RESULTS[0].readable_output
+
+
+def _fat_memory_rows():
+    return [
+        {"key": "<&" * 44 + "{:02d}".format(index), "scope": "<&" * 30, "tags": ["<&\u4e2d>" * 6] * 6, "ttl": 3600,
+         "updated_at": "2026-08-18T00:{:02d}:00Z".format(index), "hits": index}
+        for index in range(30)
+    ]
+
+
+def test_the_html_section_is_held_to_30000_bytes_and_says_how_many_rows_are_not_shown(monkeypatch):
+    _install(monkeypatch, _fat_memory_rows())
+
+    html = layout.guardian_soc_memory_render_html(layout.guardian_soc_memory_load_rows())
+
+    assert len(html.encode("utf-8")) <= 30000
+    assert "older row(s) not shown" in html and "guardian_memory List" in html
+    assert "29</code>" in html and "Showing the 25 most recently updated" not in html
+
+
+def test_the_markdown_fallback_keeps_the_newest_rows_within_the_limit(monkeypatch):
+    # The Markdown rows are never escaped, so 25 capped rows stay under 30,000 bytes; a lower limit shows the trimming.
+    monkeypatch.setattr(layout, "GUARDIAN_LAYOUT_MAX_BYTES", 3000)
+    _install(monkeypatch, _fat_memory_rows())
+
+    text = layout.guardian_soc_agent_memory_run()
+
+    assert len(text.encode("utf-8")) <= 3000
+    assert text.endswith("older row(s) not shown. The full inventory is the guardian_memory List._")
+    assert "Showing the 25 most recently updated" not in text and "29" in text

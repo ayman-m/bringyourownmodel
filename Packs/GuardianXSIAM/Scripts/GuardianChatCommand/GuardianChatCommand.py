@@ -37,7 +37,7 @@ kill-switch-halted run. The command does not re-arm the tick's own self-reschedu
 `ScheduledCommand` chain: on Cortex platform, a bare War Room command's `ScheduledCommand`
 result never auto-re-invokes (only a task running the script inside a playbook does), so
 returning a `scheduled_command` from here would silently never fire. Instead, the analyst
-(or an automated job) re-runs the `GuardianAgentLoop` playbook on the incident. Because
+(or an automated job) runs GuardianAgentLoop or GuardianInvestigateIssue again on the incident (a triage playbook run again starts a new session and does not read the message). Because
 `messages`/`tick`/cost history are all preserved by this command, that re-run's tick 0
 sees `Guardian.Loop.messages` already populated, skips its init branch and continues as an
 ordinary re-entrant tick on the same transcript (including this queued message, now
@@ -51,7 +51,7 @@ If the loop is still `"running"` (the common case -- including a loop currently 
 `awaiting_analyst`), no re-arm is needed: its self-rescheduling chain is alive and will
 drain this message on its own next tick.
 
-If no `Guardian.Loop` exists yet (GuardianAgentLoop was never started on this incident),
+If no `Guardian.Loop` exists yet (no Guardian playbook was ever started on this incident),
 the message is still queued (creating a minimal `{"pending_user_input": [...]}`
 skeleton) so it is not dropped; GuardianReasoningTick.py's tick-0 init carries any
 pre-existing `pending_user_input` forward into the new loop state.
@@ -2425,6 +2425,62 @@ def guardian_html_or_fallback(build_html, build_fallback, context=None):
         return build_fallback()
 
 
+#: The most bytes a dynamic section may return, measured as UTF-8 after all escaping. The incident page fails with
+#: "Too much data to display in widget" somewhere between 34 KB and 57 KB.
+GUARDIAN_LAYOUT_MAX_BYTES = 30000
+
+
+def guardian_layout_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_layout_cut(output, max_bytes=None):
+    """``output`` cut by bytes, at a UTF-8 character boundary, to at most ``max_bytes``, ending with a line that says it was cut.
+
+    Markup is cut back to before a tag or entity that was cut in half; the elements still open are closed by the browser.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    is_html = isinstance(output, GuardianHtml)
+    note = "This section was cut to fit the display limit."
+    tail = '<div style="margin-top:8px;opacity:.85">{}</div>'.format(note) if is_html else "\n\n_{}_".format(note)
+    body = str(output).encode("utf-8")[: max(0, limit - len(tail.encode("utf-8")))].decode("utf-8", "ignore")
+    if is_html:
+        if body.rfind("<") > body.rfind(">"):
+            body = body[: body.rfind("<")]
+        amp = body.rfind("&")
+        if amp != -1 and ";" not in body[amp:]:
+            body = body[:amp]
+        return GuardianHtml(body + tail)
+    return body + tail
+
+
+def guardian_layout_fit(build, available, max_bytes=None):
+    """The output of ``build(kept)`` for the largest ``kept`` that fits ``max_bytes``.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) with the ``kept`` items that matter most
+        (the newest, or the first); it must itself say how many items are not shown and where the full record is.
+    :param available: The most items that may be shown (the items there are, within any row cap of the section).
+    :param max_bytes: The size limit; ``GUARDIAN_LAYOUT_MAX_BYTES`` when omitted.
+    :return: The output for the largest ``kept`` that fits. When not even ``build(0)`` fits, it is cut by bytes and says so
+        (:func:`guardian_layout_cut`), so the result is never over the limit.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    available = max(0, int(available))
+    full = build(available)
+    if guardian_layout_bytes(full) <= limit:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_layout_bytes(candidate) <= limit:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best if guardian_layout_bytes(best) <= limit else guardian_layout_cut(best, limit)
+
+
 def guardian_ts_parse(value):
     """Parse an ISO-8601 timestamp (``Z`` or offset, any number of fractional digits) into an aware
     UTC ``datetime``, or ``None`` when it is empty or unparseable."""
@@ -3042,8 +3098,9 @@ def guardian_chat_narrate(result):
     if not result["ever_started"]:
         return [
             "No active Guardian Agent Loop found on this incident yet -- your message has been queued "
-            "anyway. Start GuardianAgentLoop on this incident and it will pick this up as part of its "
-            "first tick."
+            "anyway. Start GuardianAgentLoop or GuardianInvestigateIssue on this incident and it will pick this up "
+            "as part of its first tick; a triage playbook "
+            "started instead begins a clean session and does not read it."
         ]
     if result["reopened"]:
         return [
@@ -3051,9 +3108,10 @@ def guardian_chat_narrate(result):
                 result["previous_status"]
             ),
             "IMPORTANT: a bare War Room command cannot re-arm GuardianReasoningTick's self-rescheduling "
-            "chain. Re-run the `GuardianAgentLoop` "
-            "playbook on this incident to actually resume ticking. The existing transcript/tick-count/cost "
-            "history is preserved and will pick up right where it left off, including this message.",
+            "chain. The session is marked running again, but it continues only if it was started by GuardianAgentLoop or GuardianInvestigateIssue: "
+            "run that playbook again on this incident and it picks up where it stopped, including this message "
+            "(the transcript, tick count and cost history are kept). A triage playbook run again starts a new "
+            "session and does not read this message.",
         ]
     return [
         "Message queued -- it will be added to the transcript on the loop's next scheduled tick "

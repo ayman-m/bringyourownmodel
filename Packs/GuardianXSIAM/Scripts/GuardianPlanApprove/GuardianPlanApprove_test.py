@@ -373,3 +373,13 @@ def test_a_plan_step_for_a_single_case_command_keeps_its_list_as_the_bridge_does
     bridge = _load_bridge()
     assert "core-get-case-extra-data" in bridge.GUARDIAN_BRIDGE_SINGLE_CASE_ID_TOOLS
     assert plan.GUARDIAN_PLAN_SINGLE_CASE_ID_TOOLS == bridge.GUARDIAN_BRIDGE_SINGLE_CASE_ID_TOOLS
+
+
+def test_the_plan_note_is_posted_with_ignore_auto_extract(monkeypatch):
+    _ledger, notes = _install(monkeypatch, incident={"id": "42"})
+    steps = json.dumps([{"tool_name": "setIncident", "tool_args": {"id": "42", "details": "Block 198.51.100.7"}}])
+
+    ok, _result = plan.guardian_plan_approve_run(steps, summary="Block 198.51.100.7")
+
+    assert ok is True
+    assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True

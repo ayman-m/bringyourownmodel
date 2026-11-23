@@ -2,12 +2,14 @@ args:
 - name: content
   required: true
   description: >-
-    A concise, evidence-based note for the current incident's War Room, written as markdown. The note is
-    always added to the incident the command runs in.
+    A concise, evidence-based note for the current incident's War Room, written as markdown. Aim for about 2,500
+    characters. A note longer than about 4,000 characters is not refused: it is posted as consecutive notes marked
+    "part N of M", each within 4,000 characters, at most four. Anything beyond four parts is cut, and the reply
+    says so. The note is always added to the incident the command runs in.
 comment: >-
-  Lets the agent document its findings. Writes one bounded War Room note to the current incident with the
-  fixed `guardian-case-note` tag, after removing secrets. It cannot target another incident or run other
-  commands.
+  Lets the agent document its findings. Writes a War Room note to the current incident with the fixed
+  `guardian-case-note` tag, after removing secrets. From about 4,000 characters it is posted as up to four
+  "part N of M" notes. It cannot target another incident or run other commands.
 commonfields:
   id: GuardianCaseNote
   version: -1
@@ -18,7 +20,16 @@ outputs:
   description: Always `documented` when the note write succeeds.
   type: String
 - contextPath: Guardian.CaseNote.content_length
-  description: Number of sanitized note characters written.
+  description: Number of sanitized note characters written, headings not counted.
+  type: Number
+- contextPath: Guardian.CaseNote.parts
+  description: Number of War Room notes posted (1 to 4).
+  type: Number
+- contextPath: Guardian.CaseNote.truncated
+  description: True when the text was longer than four notes allow and the end was cut.
+  type: Boolean
+- contextPath: Guardian.CaseNote.original_length
+  description: Number of sanitized characters the caller sent.
   type: Number
 - contextPath: Guardian.CaseNote.tag
   description: Fixed War Room tag applied to the note.

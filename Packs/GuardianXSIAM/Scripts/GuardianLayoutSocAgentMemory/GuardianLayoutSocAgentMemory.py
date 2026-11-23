@@ -2375,6 +2375,62 @@ def guardian_html_or_fallback(build_html, build_fallback, context=None):
         return build_fallback()
 
 
+#: The most bytes a dynamic section may return, measured as UTF-8 after all escaping. The incident page fails with
+#: "Too much data to display in widget" somewhere between 34 KB and 57 KB.
+GUARDIAN_LAYOUT_MAX_BYTES = 30000
+
+
+def guardian_layout_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_layout_cut(output, max_bytes=None):
+    """``output`` cut by bytes, at a UTF-8 character boundary, to at most ``max_bytes``, ending with a line that says it was cut.
+
+    Markup is cut back to before a tag or entity that was cut in half; the elements still open are closed by the browser.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    is_html = isinstance(output, GuardianHtml)
+    note = "This section was cut to fit the display limit."
+    tail = '<div style="margin-top:8px;opacity:.85">{}</div>'.format(note) if is_html else "\n\n_{}_".format(note)
+    body = str(output).encode("utf-8")[: max(0, limit - len(tail.encode("utf-8")))].decode("utf-8", "ignore")
+    if is_html:
+        if body.rfind("<") > body.rfind(">"):
+            body = body[: body.rfind("<")]
+        amp = body.rfind("&")
+        if amp != -1 and ";" not in body[amp:]:
+            body = body[:amp]
+        return GuardianHtml(body + tail)
+    return body + tail
+
+
+def guardian_layout_fit(build, available, max_bytes=None):
+    """The output of ``build(kept)`` for the largest ``kept`` that fits ``max_bytes``.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) with the ``kept`` items that matter most
+        (the newest, or the first); it must itself say how many items are not shown and where the full record is.
+    :param available: The most items that may be shown (the items there are, within any row cap of the section).
+    :param max_bytes: The size limit; ``GUARDIAN_LAYOUT_MAX_BYTES`` when omitted.
+    :return: The output for the largest ``kept`` that fits. When not even ``build(0)`` fits, it is cut by bytes and says so
+        (:func:`guardian_layout_cut`), so the result is never over the limit.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    available = max(0, int(available))
+    full = build(available)
+    if guardian_layout_bytes(full) <= limit:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_layout_bytes(candidate) <= limit:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best if guardian_layout_bytes(best) <= limit else guardian_layout_cut(best, limit)
+
+
 def guardian_ts_parse(value):
     """Parse an ISO-8601 timestamp (``Z`` or offset, any number of fractional digits) into an aware
     UTC ``datetime``, or ``None`` when it is empty or unparseable."""
@@ -2966,6 +3022,14 @@ def guardian_soc_memory_build_table(rows):
     return "\n".join(lines)
 
 
+def guardian_soc_memory_not_shown_text(count, kept):
+    """The closing line that says how many rows are not shown and where the whole inventory is."""
+    showing = "Showing the {} most recently updated; ".format(kept) if kept else ""
+    return "{}{} older row(s) not shown. The full inventory is the {} List.".format(
+        showing, count, GUARDIAN_MEMORY_LIST_NAME
+    )
+
+
 def guardian_soc_memory_render(load_result):
     """Render the full memory-inventory section as Markdown."""
     title = "### SOC Agent Memory"
@@ -2997,17 +3061,24 @@ def guardian_soc_memory_render(load_result):
         else:
             permanent += 1
 
-    display_rows = rows[:GUARDIAN_MEMORY_MAX_ROWS]
     summary = (
         "**{} memory row(s):** {} permanent, {} time-bound. Shared across all Guardian runs. "
         "Stored values are intentionally not rendered in an indicator layout."
     ).format(len(rows), permanent, time_bound)
     if skipped:
         summary += " {} malformed row(s) omitted.".format(skipped)
-    if len(rows) > GUARDIAN_MEMORY_MAX_ROWS:
-        summary += " Showing the {} most recently updated.".format(GUARDIAN_MEMORY_MAX_ROWS)
 
-    return "{}\n\n{}\n\n{}".format(title, summary, guardian_soc_memory_build_table(display_rows))
+    total = len(rows)
+
+    def build(kept):
+        parts = [title, summary]
+        if kept:
+            parts.append(guardian_soc_memory_build_table(rows[:kept]))
+        if total - kept:
+            parts.append("_{}_".format(guardian_soc_memory_not_shown_text(total - kept, kept)))
+        return "\n\n".join(parts)
+
+    return guardian_layout_fit(build, min(total, GUARDIAN_MEMORY_MAX_ROWS))
 
 
 def guardian_soc_agent_memory_run():
@@ -3110,14 +3181,21 @@ def guardian_soc_memory_render_html(load_result):
         guardian_html_badge("{} time-bound".format(time_bound), "info"),
     ]
     header = guardian_html_header(title, badges=badges, facts=[("Rows", len(rows)), ("Scope", "shared by every Guardian run")])
-    parts = [header, guardian_soc_memory_build_html_table(rows[:GUARDIAN_MEMORY_MAX_ROWS])]
-    notes = ["Metadata only: stored values are never shown in an indicator layout."]
-    if len(rows) > GUARDIAN_MEMORY_MAX_ROWS:
-        notes.append("Showing the {} most recently updated.".format(GUARDIAN_MEMORY_MAX_ROWS))
-    if skipped:
-        notes.append("{} malformed row(s) omitted.".format(skipped))
-    parts.append(guardian_html_note(" ".join(notes)))
-    return guardian_html_page(parts)
+    total = len(rows)
+
+    def build(kept):
+        parts = [header]
+        if kept:
+            parts.append(guardian_soc_memory_build_html_table(rows[:kept]))
+        notes = ["Metadata only: stored values are never shown in an indicator layout."]
+        if total - kept:
+            notes.append(guardian_soc_memory_not_shown_text(total - kept, kept))
+        if skipped:
+            notes.append("{} malformed row(s) omitted.".format(skipped))
+        parts.append(guardian_html_note(" ".join(notes)))
+        return guardian_html_page(parts)
+
+    return guardian_layout_fit(build, min(total, GUARDIAN_MEMORY_MAX_ROWS))
 
 
 def main():

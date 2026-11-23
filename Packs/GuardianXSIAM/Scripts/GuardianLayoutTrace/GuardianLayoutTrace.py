@@ -2415,6 +2415,62 @@ def guardian_html_or_fallback(build_html, build_fallback, context=None):
         return build_fallback()
 
 
+#: The most bytes a dynamic section may return, measured as UTF-8 after all escaping. The incident page fails with
+#: "Too much data to display in widget" somewhere between 34 KB and 57 KB.
+GUARDIAN_LAYOUT_MAX_BYTES = 30000
+
+
+def guardian_layout_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_layout_cut(output, max_bytes=None):
+    """``output`` cut by bytes, at a UTF-8 character boundary, to at most ``max_bytes``, ending with a line that says it was cut.
+
+    Markup is cut back to before a tag or entity that was cut in half; the elements still open are closed by the browser.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    is_html = isinstance(output, GuardianHtml)
+    note = "This section was cut to fit the display limit."
+    tail = '<div style="margin-top:8px;opacity:.85">{}</div>'.format(note) if is_html else "\n\n_{}_".format(note)
+    body = str(output).encode("utf-8")[: max(0, limit - len(tail.encode("utf-8")))].decode("utf-8", "ignore")
+    if is_html:
+        if body.rfind("<") > body.rfind(">"):
+            body = body[: body.rfind("<")]
+        amp = body.rfind("&")
+        if amp != -1 and ";" not in body[amp:]:
+            body = body[:amp]
+        return GuardianHtml(body + tail)
+    return body + tail
+
+
+def guardian_layout_fit(build, available, max_bytes=None):
+    """The output of ``build(kept)`` for the largest ``kept`` that fits ``max_bytes``.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) with the ``kept`` items that matter most
+        (the newest, or the first); it must itself say how many items are not shown and where the full record is.
+    :param available: The most items that may be shown (the items there are, within any row cap of the section).
+    :param max_bytes: The size limit; ``GUARDIAN_LAYOUT_MAX_BYTES`` when omitted.
+    :return: The output for the largest ``kept`` that fits. When not even ``build(0)`` fits, it is cut by bytes and says so
+        (:func:`guardian_layout_cut`), so the result is never over the limit.
+    """
+    limit = GUARDIAN_LAYOUT_MAX_BYTES if max_bytes is None else max_bytes
+    available = max(0, int(available))
+    full = build(available)
+    if guardian_layout_bytes(full) <= limit:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_layout_bytes(candidate) <= limit:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best if guardian_layout_bytes(best) <= limit else guardian_layout_cut(best, limit)
+
+
 def guardian_ts_parse(value):
     """Parse an ISO-8601 timestamp (``Z`` or offset, any number of fractional digits) into an aware
     UTC ``datetime``, or ``None`` when it is empty or unparseable."""
@@ -2936,6 +2992,17 @@ def _guardian_trace_parse_tool_call(tool_call):
     return tool_call_id, function.get("name"), function.get("arguments")
 
 
+def guardian_trace_not_shown_text(count, kept):
+    """The closing line that says how many earlier turns are not shown and where the whole transcript is."""
+    if not kept:
+        return "No turn is shown: the {} turn(s) are too large for this section. The full transcript is Guardian.Loop.messages in this incident's context.".format(
+            count
+        )
+    return "{} earlier turn(s) not shown -- showing the most recent {}. The full transcript is Guardian.Loop.messages in this incident's context.".format(
+        count, kept
+    )
+
+
 def guardian_trace_format_args(arguments):
     """Compact, human-readable rendering of a tool call's raw `arguments`
     (a JSON-object string per the OpenAI wire shape, occasionally already a
@@ -3166,16 +3233,17 @@ def guardian_trace_render(incident, loop):
     if not turn_blocks:
         return header + "\n\n_No assistant turns recorded yet._"
 
-    dropped_note = ""
-    if len(turn_blocks) > GUARDIAN_TRACE_MAX_TURNS:
-        dropped = len(turn_blocks) - GUARDIAN_TRACE_MAX_TURNS
-        turn_blocks = turn_blocks[-GUARDIAN_TRACE_MAX_TURNS:]
-        dropped_note = "\n\n_({} earlier turn(s) not shown -- showing the most recent {}.)_".format(
-            dropped, GUARDIAN_TRACE_MAX_TURNS
-        )
+    total = len(turn_blocks)
 
-    body = "\n\n---\n\n".join(turn_blocks)
-    return header + "\n\n---\n\n" + body + dropped_note
+    def build(kept):
+        text = header
+        if kept:
+            text += "\n\n---\n\n" + "\n\n---\n\n".join(turn_blocks[total - kept :])
+        if total - kept:
+            text += "\n\n_{}_".format(guardian_trace_not_shown_text(total - kept, kept))
+        return text
+
+    return guardian_layout_fit(build, min(total, GUARDIAN_TRACE_MAX_TURNS))
 
 
 # --- HTML rendering (the section's normal output; the Markdown above is its fallback) ----
@@ -3306,17 +3374,17 @@ def guardian_trace_render_html(incident, loop):
             [header, guardian_html_empty("No assistant turns recorded yet", "The agent has not replied so far.")]
         )
 
-    dropped = max(0, len(turns) - GUARDIAN_TRACE_MAX_TURNS)
-    if dropped:
-        turns = turns[-GUARDIAN_TRACE_MAX_TURNS:]
-    parts = [header]
-    if dropped:
-        parts.append(
-            guardian_html_note("{} earlier turn(s) not shown -- showing the most recent {}.".format(dropped, GUARDIAN_TRACE_MAX_TURNS))
-        )
-    for turn_num, message, replies in turns:
-        parts.append(guardian_trace_build_turn_html(turn_num, message, replies))
-    return guardian_html_page(parts)
+    total = len(turns)
+
+    def build(kept):
+        parts = [header]
+        for turn_num, message, replies in turns[total - kept :] if kept else []:
+            parts.append(guardian_trace_build_turn_html(turn_num, message, replies))
+        if total - kept:
+            parts.append(guardian_html_note(guardian_trace_not_shown_text(total - kept, kept)))
+        return guardian_html_page(parts)
+
+    return guardian_layout_fit(build, min(total, GUARDIAN_TRACE_MAX_TURNS))
 
 
 def main():

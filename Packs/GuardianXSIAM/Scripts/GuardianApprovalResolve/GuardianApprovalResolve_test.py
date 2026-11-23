@@ -374,3 +374,12 @@ def test_main_self_resolve_calls_return_error(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         resolve.main()
     assert "self-resolve" in str(exc_info.value)
+
+
+def test_the_resolution_note_is_posted_with_ignore_auto_extract(monkeypatch):
+    _ledger, _audit, notes = _install(monkeypatch, ledger=[_pending_row(tool_args={"ip": "198.51.100.7"})])
+
+    ok, _result = resolve.guardian_approval_resolve_run("approval-1", actor="alice")
+
+    assert ok is True
+    assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True

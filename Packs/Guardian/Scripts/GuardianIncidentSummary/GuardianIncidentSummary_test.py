@@ -430,3 +430,9 @@ def test_a_dropped_routed_model_is_reported_as_the_configured_model():
     part = su.guardian_summary_investigation_part(loop, choice)
     assert "the provider's configured model" in note and "`gpt-x-typo` was not available" in note
     assert "Model: the provider's configured model (level high)." in part and "gpt-x-typo" not in part
+
+
+def test_the_summary_note_is_posted_with_ignore_auto_extract(tenant):
+    fake = tenant(details="Original details.")
+    _run()
+    assert fake.of("addEntries")[0]["entries"][0]["IgnoreAutoExtract"] is True

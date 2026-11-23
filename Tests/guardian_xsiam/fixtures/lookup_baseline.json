@@ -216,7 +216,7 @@
      "whole": "a86950d32df9cb7eabab8c43831ee10460af72d22f243e289de581bc7aea1f8b"
     }
    },
-   "top": "53629a63f9e7040b15d65c3fe5f5f05ab86409a8760b53510c1ad7c124c4ef47",
+   "top": "1f4bd429a1fdf4436a3aa4eccda7b9e0be22abdad27fbfcf67b25555cc10d8cc",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2265,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageCloudChange": {
@@ -412,7 +412,7 @@
      "whole": "cdf0bd31df3cfdc24778f2f13a4ffa498606d7faca74bb14f4500d10e0f628d0"
     }
    },
-   "top": "9621ee62477a6af5c7e07314d5ac6b7d9c52370ca676943bca9c607fd5a1665d",
+   "top": "a6c23b47eacf48d8d823cc96b1192e6485a10a7ebad4232f289df430564fa68d",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2635,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageCodeRisk": {
@@ -584,7 +584,7 @@
      "whole": "aa5c763470bf851509bb181bb4b1bb1cacee3f358d00db6cd8a78fac69b43d62"
     }
    },
-   "top": "f11255cbde2c4280ba523df34975cd6b3536b4af957a14109f43d9bfcd58ee52",
+   "top": "1b128917f81922ccf1d962cac29a777529ba1f2f5c7665d66f9e78460fea18b1",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2080,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageDataExposure": {
@@ -730,7 +730,7 @@
      "whole": "0a5628f0b5a12f559c44b72592a4561840af7d6e3123f8dd1da5a3c3c0a72ef1"
     }
    },
-   "top": "cf9378ecea091362bd7b1f714c34c088acad3a1fdd5f2ffebaa5aa6f55dd324d",
+   "top": "35292364efe351c22c462d9260122a0cd029d6f9f6ac382abd3aff48a348777a",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2080,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageEndpointThreat": {
@@ -945,7 +945,7 @@
      "whole": "2dce694f9f50a043892dc64495048ef89f0ae80a28cf44127743503735ebdf9a"
     }
    },
-   "top": "78457cce0d0a20f7cad4f8b184d086a4d3f89b29bc58db19c36fdacfef16ffb4",
+   "top": "2f0fc2d6957848399e034be7ca73a3a6771eda36d777124fa7aa1169ac923b7d",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2450,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageExcessivePrivilege": {
@@ -1114,7 +1114,7 @@
      "whole": "1cd39031f7ed8bc90b2e5158a067574bafa60282c1a080af20c4bb1ebe506ae3"
     }
    },
-   "top": "a5ce111549ce541b63941b95b02a133b3618120a350508345c70a00b5d7a3d9b",
+   "top": "8055b52f5e194b8b6dca52ccccf48842c1750369f5367f8a06ee92c3e0e814b2",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2265,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageIdentityThreat": {
@@ -1293,7 +1293,7 @@
      "whole": "f50918afda0a0e9f5e1682db90520ed69e92465e06bbc07ef93411bffa40dc56"
     }
    },
-   "top": "72b0c15f3dba069106c9a2b79d9b678f12a9f8f1f167c6c2b8dde6d9f989fe2a",
+   "top": "4e4b4c2bc629846dccacda0114806e92362a88ae1dffecf639828e0aa6bc742e",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2450,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageMisconfiguration": {
@@ -1470,7 +1470,7 @@
      "whole": "ed2e8e488b18d29153d55317bb943beda4b20eb06e24336895297f961f860dd9"
     }
    },
-   "top": "45f03fb6e3b180ca691ffb366ef6e09f37d452ba3a7c792caa7016e5e11dd37c",
+   "top": "885a1937441685a6edf93cff8ebd544da76cd1770a77fa7cffded1f0d0dd1820",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2265,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   },
   "GuardianTriageVulnerability": {
@@ -1694,7 +1694,7 @@
      "whole": "cce7e3045a4ba3b16e065640953166b0b8f257b8362890395cc005c694caaa9c"
     }
    },
-   "top": "72662699b12be683a55e04e99134e13852faf9af1898e2ba968b217f8f9f431c",
+   "top": "55d171c3c025a6b713df3f3e0b6bd30113e40ca064ce062d7191448785c00cc1",
    "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2635,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
   }
  }
