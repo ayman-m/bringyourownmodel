@@ -72,7 +72,7 @@ A list that shows a wrapper like that was loaded from a pack file: delete it and
 
 Skip the widgets and the `Dashboards/` folder: Cortex XSIAM does not install them, and that dashboard is in the XSOAR format. There is no pre-process rule.
 
-**Jobs by hand (step 10).** A Job is time triggered and recurring; the type is the platform default. Leave `GuardianIntakeSweep` out unless you want a model to triage the real issue queue.
+**Jobs by hand (step 10).** A Job is time triggered and recurring; the type is the platform default. Leave `GuardianIntakeSweep` out unless you want a model to triage the real issue queue. **Enable `GuardianHousekeeping`** when you create it (`tools/create_jobs.py` creates it enabled, the other Jobs disabled): it is the only thing that expires pending approvals, rotates the audit list, reaps old memory rows and watches for stalled runs, and the health check warns while it is off. Leave the other Jobs disabled until the model works.
 
 | Job | Playbook | Every |
 |---|---|---|

@@ -2951,21 +2951,22 @@ def guardian_jobguardcheck_run():
     return {"job_name": job_name, "proceed": "true", "halted": False, "reason": "Job {} is enabled".format(job_name)}
 
 
+#: What the context holds from the moment the check starts until it has its answer: a check that dies half-way leaves this, so the
+#: playbook halts, and never an earlier run's "true".
+GUARDIAN_JOBGUARDCHECK_UNFINISHED = {"proceed": "false", "halted": True, "reason": "the check did not finish"}
+
+
 def main():
     try:
+        # both writes replace: an outputs prefix without a key field would add to the key and make a list on a second run
+        guardian_ctx_write("Preflight.JobGuard", dict(GUARDIAN_JOBGUARDCHECK_UNFINISHED))
         result = guardian_jobguardcheck_run()
+        guardian_ctx_write("Preflight.JobGuard", result)
     except Exception as ex:  # a preflight check must never surface a traceback
         return_error("GuardianJobGuardCheck failed unexpectedly: {}".format(ex))
         return
     readable = "Job guard check: {} -- {}.".format("HALTED" if result["halted"] else "proceeding", result["reason"])
-    return_results(
-        CommandResults(
-            readable_output=readable,
-            outputs_prefix="Guardian.Preflight.JobGuard",
-            outputs=result,
-            raw_response=result,
-        )
-    )
+    return_results(CommandResults(readable_output=readable, raw_response=result, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

@@ -5941,7 +5941,7 @@ def test_playbooks_prepare_in_separate_tasks_and_keep_one_model_session_task():
         order, cur = [], pb["starttaskid"]
         while True:  # walk the default path from start to the end
             nxt = tasks[cur].get("nexttasks") or {}
-            nxt_ids = nxt.get("#none#") or nxt.get("#default#") or []
+            nxt_ids = nxt.get("#none#") or nxt.get("proceed") or nxt.get("#default#") or []
             if not nxt_ids:
                 break
             cur = nxt_ids[0]
@@ -5966,14 +5966,14 @@ def test_playbooks_prepare_in_separate_tasks_and_keep_one_model_session_task():
         session = next(t for t in tasks.values() if t["task"].get("script") == "GuardianReasoningTick")
         assert session["scriptarguments"]["use_prebuilt"] == {"simple": "true"}
         assert session["scriptarguments"]["prompt"] == {"simple": "${inputs.prompt}"}
-        # the kill-switch and job-guard branches halt only on an explicit "false"; a missing value (a
-        # failed preflight task) takes the default path and the run continues (fail-open, like the loop)
+        # the kill-switch and job-guard branches go on only on an explicit "true"; a missing value (a
+        # failed preflight task) takes the default path to the Halted task (fail closed)
         for cond_id in ("2", "4"):
             cond = tasks[cond_id]
-            assert set(cond["nexttasks"]) == {"#default#", "halted"}
+            assert set(cond["nexttasks"]) == {"#default#", "proceed"}
             op = cond["conditions"][0]["condition"][0][0]
-            assert op["operator"] == "isEqualString" and op["right"]["value"]["simple"] == "false"
-            assert tasks[cond["nexttasks"]["halted"][0]]["type"] == "title"
+            assert op["operator"] == "isEqualString" and op["right"]["value"]["simple"] == "true"
+            assert tasks[cond["nexttasks"]["#default#"][0]]["type"] == "title"
         # the three checks never stop the run on their own failure
         for tid, script in scripts.items():
             if script in ("GuardianKillSwitchCheck", "GuardianJobGuardCheck", "GuardianModelProfileCheck"):

@@ -80,12 +80,12 @@ tasks:
       brand: ""
     nexttasks:
       '#default#':
-      - "3"
-      halted:
       - "90"
+      proceed:
+      - "3"
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -94,7 +94,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: "false"
+              simple: "true"
           ignorecase: true
     view: |-
       {
@@ -219,13 +219,14 @@ tasks:
     task:
       id: 5b0f7e59-c232-494d-8f1c-c4aa45b91f9d
       version: -1
-      name: "Halted - kill switch is on"
+      name: "Halted - kill switch is on or could not be checked"
       type: title
       iscommand: false
       brand: ""
       description: >-
-        The Guardian kill switch is on, so the model was not probed and the profile was not changed. Turn it off with
-        !guardian-killswitch state=off and run this playbook again, or wait for the next daily run.
+        The Guardian kill switch is on, or the check could not be completed, so the model was not probed and the
+        profile was not changed. Open the output of the Check kill switch task: turn the switch off with !guardian-
+        killswitch state=off, or fix the failed check, and run this playbook again, or wait for the next daily run.
     separatecontext: false
     view: |-
       {

@@ -82,12 +82,12 @@ tasks:
       brand: ""
     nexttasks:
       '#default#':
-      - "3"
-      halted:
       - "32"
+      proceed:
+      - "3"
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -96,7 +96,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: "false"
+              simple: "true"
           ignorecase: true
     view: |-
       {
@@ -148,12 +148,12 @@ tasks:
       brand: ""
     nexttasks:
       '#default#':
-      - "5"
-      halted:
       - "33"
+      proceed:
+      - "5"
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -162,7 +162,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: "false"
+              simple: "true"
           ignorecase: true
     view: |-
       {
@@ -704,8 +704,10 @@ tasks:
       version: -1
       name: "Clear the kill switch result"
       description: >-
-        Deletes the earlier kill switch result so the second check below writes a single value instead of
-        adding a second one beside it.
+        Deletes the first kill switch result before the second check, so a second check that cannot run leaves
+        nothing for the condition to read and the run halts. A check that cannot run on a re-run of the same item
+        leaves the previous run's answer; that cannot make a halted session act, because the reasoning loop checks
+        the kill switch at the start of every turn and the tool bridge on every call.
       script: 'DeleteContext'
       type: regular
       iscommand: false
@@ -772,12 +774,12 @@ tasks:
       brand: ""
     nexttasks:
       '#default#':
-      - "19"
-      halted:
       - "34"
+      proceed:
+      - "19"
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -786,7 +788,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: "false"
+              simple: "true"
           ignorecase: true
     view: |-
       {
@@ -1632,10 +1634,12 @@ tasks:
     task:
       id: e9c48dcd-6c53-5b83-aa16-37f0c3e42837
       version: -1
-      name: "Halted - kill switch is on"
+      name: "Halted - kill switch is on or could not be checked"
       description: >-
-        The Guardian kill switch is on, so no model session was started. Turn it off with !guardian-killswitch
-        state=off (or Resume Agent) and start a new run.
+        The Guardian kill switch is on, or the check could not be completed, so no model session was started. Open
+        the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch
+        state=off (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task's error
+        says what) and start a new run.
       type: title
       iscommand: false
       brand: ""
@@ -1654,10 +1658,11 @@ tasks:
     task:
       id: 07f13397-e712-58cf-bc90-ade64aaada54
       version: -1
-      name: "Halted - Job is auto-disabled"
+      name: "Halted - Job is auto-disabled or could not be checked"
       description: >-
-        GuardianJobGuard auto-disabled the Job that started this run after repeated failures, so no model
-        session was started. Fix the cause and re-enable the Job.
+        GuardianJobGuard auto-disabled the Job that started this run after repeated failures, or the check could not
+        be completed, so no model session was started. Open the output of the Check job guard task: fix the cause
+        and re-enable the Job, or fix the failed check, and start a new run.
       type: title
       iscommand: false
       brand: ""
@@ -1676,10 +1681,10 @@ tasks:
     task:
       id: 2572b8fa-ff35-5167-a554-5b71e3f7df4f
       version: -1
-      name: "Halted - kill switch was thrown during triage"
+      name: "Halted - kill switch was thrown during triage or could not be checked"
       description: >-
-        The kill switch was thrown while the triage session ran. The triage answer was validated but not
-        applied to the issue and no sub-playbook ran.
+        The kill switch was thrown while the triage session ran, or the check before applying could not be
+        completed. The triage answer was validated but not applied to the issue and no sub-playbook ran.
       type: title
       iscommand: false
       brand: ""

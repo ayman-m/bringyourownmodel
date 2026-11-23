@@ -68,7 +68,7 @@ Guardian is content inside the tenant, but it relies on a few things outside the
 | An **engine** (Settings > Configurations > Data Broker > Engines), and the provider instance's *Run on* set to it | When the model platform is on a private network | The tenant runs in the cloud and cannot reach a private address; the engine, a Docker or Podman host in your network, makes the call for it | The provider instance's **Test** from the engine |
 | Network path and certificate from the engine (or the tenant) to the model platform | Yes | The model calls | **Test** on the instance; `CERTIFICATE_VERIFY_FAILED` means the certificate is not trusted |
 | The playbooks **adopted** (`tools/adopt_playbooks.py`) | Yes | A playbook that is not adopted cannot be attached to an issue or run by a Job | The script prints `adopted=True` for each |
-| The **Jobs** (`tools/create_jobs.py`), at least `GuardianHousekeeping` | Recommended | Housekeeping keeps the audit list, approvals and memory in bounds and restarts stalled runs | Health check line *Jobs* |
+| The **Jobs** (`tools/create_jobs.py`), at least `GuardianHousekeeping` | Recommended | Housekeeping keeps the audit list, approvals and memory in bounds and restarts stalled runs. `create_jobs.py` creates it enabled | Health check line *Jobs enabled* |
 | An **automation rule** that attaches `GuardianTriageAndInvestigateIssue` (or `GuardianInvestigateIssue`) to a narrow scope | When you go live | Which issues Guardian works on ([Which issues to run Guardian on](#which-issues-to-run-guardian-on)) | The issue's Work Plan |
 | The Guardian tab on your own issue types (a layout rule, or a General Purpose Dynamic Section running `GuardianLayoutAssessment`) | Optional | The report page on ordinary issues; the same content is in the War Room note | Open an issue Guardian has worked on |
 
@@ -196,8 +196,8 @@ The platform does not create Jobs from a pack install, and a Job is not part of 
 GUARDIAN_JOBS_DIR=tools/jobs GUARDIAN_SKIP_JOBS=GuardianIntakeSweep python3 tools/create_jobs.py
 ```
 
-**The Jobs are created disabled**, so nothing runs before you choose: enable the ones you want in the console (the Jobs page), or give the script `--enable`, which still leaves `GuardianIntakeSweep` disabled unless you add `--enable-intake-sweep`. It asks for the server and the key like the install script and has `--skip-certificate-check`.
-It is safe to run again: it updates a Job it already created and never duplicates one, and keeps the on/off state of an existing Job. A Job it creates is a recurring, time-triggered Job exactly as defined in its file; `GUARDIAN_SKIP_JOBS` is a comma-separated list of Job names the script leaves
+**`GuardianHousekeeping` is created enabled**: it is the only thing that expires pending approvals, rotates the audit list, reaps old memory rows and watches for stalled runs, so an install without it runs none of that. Give the script `--no-housekeeping` to create it disabled (then run `!GuardianHousekeeping` by hand; the health check warns). **Every other Job is created disabled**, so nothing else runs before you choose: enable the ones you want in the console (the Jobs page), or give the script `--enable`, which still leaves `GuardianIntakeSweep` disabled unless you add `--enable-intake-sweep`. It asks for the server and the key like the install script and has `--skip-certificate-check`.
+It is safe to run again: it updates a Job it already created and never duplicates one, and keeps the on/off state of an existing Job (a housekeeping Job you disabled stays disabled) unless you give `--enable`. A Job it creates is a recurring, time-triggered Job exactly as defined in its file; `GUARDIAN_SKIP_JOBS` is a comma-separated list of Job names the script leaves
 out, so nothing is created for them. To create a Job by hand instead (**Investigation & Response > Automation > Jobs > New Job**, time triggered, recurring), use the table:
 
 | Job | Playbook | Every |
@@ -292,7 +292,7 @@ network: run the instance on an engine that can. Then run `!guardian-model` to c
 1. Open any issue's War Room and run `!GuardianBootstrap` once. It creates the runtime lists.
    Then run `!GuardianHealthCheck` in the same War Room (or in the Playground, after you have added a model provider). It checks that the package is complete, the Lists agree, the model provider answers,
    the core scripts run and the tool chokepoint enforces the lists, and prints one report with the likely cause and the fix for every WARN and FAIL. A whole class of content that is not installed is reported as
-   "not in this edition"; a class that is partly installed is a FAIL. It also checks the Jobs and the SOC Agent indicator type and fields, and warns when `guardian_audit` is large and no `GuardianHousekeeping` Job trims it. It writes nothing, makes at most a few tiny model
+   "not in this edition"; a class that is partly installed is a FAIL. It also checks the Jobs and the SOC Agent indicator type and fields, warns when `GuardianHousekeeping` is missing or disabled, and warns when `guardian_audit` is large. It writes nothing, makes at most a few tiny model
    calls, and runs XQL only with `include_xql=true`.
 2. Run `!guardian-probe-model`, then the `GuardianModelAdaptation` Job once (or `!GuardianModelProfileUpdate` by hand). A hosted model in the model catalogue (one marked `probe: skip`) needs neither: its documented limits are saved when the first investigation starts. An open-weight model always needs both, even when it is in the catalogue: the window it is served with depends on the server, so Guardian never takes it from the catalogue, and the run says so. The catalogue still gives its size class.
 3. Investigate an issue: in its War Room run `!DeleteContext key=Guardian`, then `!setPlaybook name=GuardianInvestigateIssue`. A run of four to six ticks takes a few minutes.
@@ -308,7 +308,7 @@ More: [`../CORTEX_XSIAM_RUNBOOK.md`](../CORTEX_XSIAM_RUNBOOK.md) (operation), [`
 
 ## Upgrading
 
-Install the new pack (method A, B or C, or repeat D), run `tools/adopt_playbooks.py` and `tools/create_jobs.py` again (with the same `GUARDIAN_SKIP_JOBS` as before). Runtime lists (memory, audit, model profile) are kept. Then run `!GuardianHealthCheck`.
+Install the new pack (method A, B or C, or repeat D), run `tools/adopt_playbooks.py` and `tools/create_jobs.py` again (with the same `GUARDIAN_SKIP_JOBS` as before). A Job that exists keeps its on/off state: enable `GuardianHousekeeping` yourself if an earlier version created it disabled; the health check warns until you do. Runtime lists (memory, audit, model profile) are kept. Then run `!GuardianHealthCheck`.
 Before you push a playbook of a new version over an installed one that you have rearranged in the editor, keep your layout of it (the `view` blocks); see the release notes of the pack.
 
 ## If something goes wrong
@@ -324,7 +324,7 @@ Before you push a playbook of a new version over an installed one that you have 
 | Creating a simulated or follow-up issue fails | Install the Cortex REST API pack and add an enabled instance |
 | A new run stops at once ("loop already ... ignoring stray re-entry") | `!DeleteContext key=Guardian` in that issue's War Room, then start again |
 | No **Guardian** tab on an issue | The issue's type does not use `GuardianAgentRunLayout`: map it, or use the `!GuardianLayout...` commands |
-| The health check warns that `guardian_audit` is large | Create the `GuardianHousekeeping` Job, or run `!GuardianHousekeeping` by hand |
+| The health check warns that `guardian_audit` is large, or that `GuardianHousekeeping` is disabled | Create and enable the `GuardianHousekeeping` Job, or run `!GuardianHousekeeping` by hand |
 | Every XQL query fails with "Public API request unauthorized" | More than one enabled instance answers `xdr-xql-generic-query`: keep the built-in XQL Query Engine instance and disable the other |
 | An analyst cannot start Guardian on an issue | Their role lacks **Run Playbooks** under Cases and Issues |
 | The triage step cannot change the severity | The role of whoever started the run (or of the Core REST API key) lacks **Change Severity** |

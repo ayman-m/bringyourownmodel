@@ -11,12 +11,16 @@ OTHER content type; this script closes the Jobs gap.
 `POST /jobs` is upsert-by-object, not by-name, so posting a Job without the
 existing id/version creates a DUPLICATE. We search by name first and merge the
 server's id/version onto our payload (the JobCreator pattern) so re-running is
-idempotent.
+idempotent. When the search itself fails, that Job is skipped and counted as a failure: nothing is created while it is not known whether
+the Job already exists, because a second, enabled housekeeping Job would run beside the first.
 
-Jobs are created DISABLED: nothing runs before you choose. A Job is disabled with its writable `forceDisable` flag, the one the console's
-own "disable" action flips and the one the pack's GuardianJobGuard sets; the script then reads the Job back and says if it is still enabled.
---enable creates the Jobs enabled (scheduled), except GuardianIntakeSweep, which works through the incident queue with a model and costs
-tokens every run: add --enable-intake-sweep for that one too. A Job that already exists keeps its on/off state unless --enable is given.
+GuardianHousekeeping is created ENABLED: it is the only thing that expires pending approvals, rotates the audit list, reaps old memory rows and
+watches for stalled runs, and a tenant without it runs none of that. Add --no-housekeeping to create it disabled. Every other Job is created
+DISABLED, so nothing else runs before you choose. A Job is disabled with its writable `forceDisable` flag, the one the console's own "disable"
+action flips and the one the pack's GuardianJobGuard sets; the script then reads the Job back and says if it is still enabled.
+--enable creates the other Jobs enabled (scheduled) too, except GuardianIntakeSweep, which works through the incident queue with a model and
+costs tokens every run: add --enable-intake-sweep for that one too. A Job that already exists keeps its on/off state, whatever the default
+above, unless --enable is given.
 
 The server and the API key: DEMISTO_BASE_URL and DEMISTO_API_KEY from the environment (deploy.sh sources .env before calling this). When
 one is missing the script asks: the server as an IP address, a host name or a URL (it becomes https://...), the key at a hidden prompt.
@@ -55,6 +59,8 @@ DEFAULT_START_DATE = "2024-01-01T00:00:00Z"
 PAUSE_SECONDS = 1.5
 # The Job that reads the whole incident queue with a model: never enabled by --enable alone.
 INTAKE_SWEEP = "GuardianIntakeSweep"
+# The Job that does the maintenance nothing else does: created enabled unless --no-housekeeping is given.
+HOUSEKEEPING = "GuardianHousekeeping"
 
 
 def _normalise(text):
@@ -130,17 +136,27 @@ def _all_jobs(base, headers, ctx):
     return res.get("data") or res.get("jobs") or []
 
 
+class SearchFailed(Exception):
+    """The search for a Job did not answer: whether the Job exists is not known, so nothing may be created."""
+
+
 def _find_existing(base, headers, ctx, name):
-    """Return the existing job object (with id/version) or None."""
+    """The existing job object (with id/version), or None when the search worked and found no such Job. A search that fails, or
+    answers in a shape that cannot be read, raises SearchFailed: creating the Job then could add a second one beside it."""
     try:
         res = _post(base, headers, ctx, "/jobs/search", {"query": f'name:"{name}"', "page": 0, "size": 1})
     except SystemExit:
         raise
-    except Exception as exc:  # search failure shouldn't block a create attempt
-        print(f"  (jobs/search failed for {name!r}: {_mask(exc, headers)}; will attempt create)")
-        return None
-    data = res.get("data") or res.get("jobs") or []
-    return data[0] if data else None
+    except Exception as exc:
+        raise SearchFailed(_mask(exc, headers))
+    rows = res.get("data") if isinstance(res, dict) else None
+    if rows is None and isinstance(res, dict):
+        rows = res.get("jobs")
+    if rows is None and isinstance(res, dict) and res.get("total") in (0, "0"):
+        rows = []
+    if not isinstance(rows, list):
+        raise SearchFailed("the server answered in a shape this tool does not know")
+    return rows[0] if rows else None
 
 
 def _is_enabled(row):
@@ -155,9 +171,10 @@ def _is_enabled(row):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Create or update the Guardian Jobs over the REST API. They are created disabled.",
+        description="Create or update the Guardian Jobs over the REST API. GuardianHousekeeping is created enabled; the other Jobs are created disabled.",
         epilog="The server and the key come from DEMISTO_BASE_URL and DEMISTO_API_KEY, or are asked for. The key is never an argument.")
-    parser.add_argument("--enable", action="store_true", help="create the Jobs enabled (scheduled); GuardianIntakeSweep stays disabled unless --enable-intake-sweep is also given")
+    parser.add_argument("--enable", action="store_true", help="create the other Jobs enabled (scheduled) too, and enable the ones that exist; GuardianIntakeSweep stays disabled unless --enable-intake-sweep is also given")
+    parser.add_argument("--no-housekeeping", action="store_true", help="create GuardianHousekeeping disabled (by default it is created enabled), and leave it out of --enable")
     parser.add_argument("--enable-intake-sweep", action="store_true", help="also enable GuardianIntakeSweep (it works through the incident queue with a model and costs tokens every run)")
     parser.add_argument("--skip-certificate-check", action="store_true", help="accept the server's TLS certificate whatever it is (a self-signed certificate)")
     args = parser.parse_args(argv)
@@ -176,17 +193,31 @@ def main(argv=None) -> int:
             print(f"  - {name}: skipped (GUARDIAN_SKIP_JOBS)")
             continue
         job.setdefault("startDate", DEFAULT_START_DATE)
-        existing = _find_existing(base, headers, ctx, name)
-        enable = args.enable and (name != INTAKE_SWEEP or args.enable_intake_sweep)
+        try:
+            existing = _find_existing(base, headers, ctx, name)
+        except SearchFailed as exc:
+            print(f"  [failed] {name}: could not look up whether it exists ({exc}); skipped, nothing was created or changed")
+            failures += 1
+            continue
+        enable = args.enable and (name != INTAKE_SWEEP or args.enable_intake_sweep) and not (name == HOUSEKEEPING and args.no_housekeeping)
+        on_when_new = enable or (name == HOUSEKEEPING and not args.no_housekeeping)
         if existing:
             # Merge server id/version so this is an UPDATE, not a duplicate create.
             job["id"] = existing.get("id", job.get("id"))
             job["version"] = existing.get("version", -1)
             # an operator's on/off choice is kept unless --enable says otherwise
-            job["forceDisable"] = False if enable else bool(existing.get("forceDisable", False))
+            if enable:
+                job["forceDisable"] = False
+            else:
+                state = _is_enabled(existing) if "forceDisable" not in existing else not existing["forceDisable"]
+                if state is None:
+                    # neither field tells: posting the Job could switch it on, so it is left exactly as found
+                    print(f"  {name}: the server does not report whether it is enabled; left as found, nothing was sent")
+                    continue
+                job["forceDisable"] = not state
         else:
             job.setdefault("version", -1)
-            job["forceDisable"] = not enable
+            job["forceDisable"] = not on_when_new
         wanted_enabled[name] = not job["forceDisable"]
         try:
             saved = _post(base, headers, ctx, "/jobs", job)
@@ -207,8 +238,12 @@ def main(argv=None) -> int:
         verb = "updated" if existing else "created"
         print(f"  [ok] {name}: {verb} (id={saved.get('id') if isinstance(saved, dict) else '?'})")
     failures += _check_states(base, headers, ctx, wanted_enabled)
-    if wanted_enabled and not args.enable:
-        print("\nThe Jobs are disabled. Enable the ones you want in the console (Jobs page, the Job, Enable). The README says which; "
+    if wanted_enabled.get(HOUSEKEEPING):
+        print(f"\n{HOUSEKEEPING} is enabled: it is the only thing that expires pending approvals, rotates the audit list, reaps old memory rows "
+              "and watches for stalled runs. To keep it off, disable it on the Jobs page, or create it with --no-housekeeping.")
+    disabled = sorted(name for name, wanted in wanted_enabled.items() if not wanted)
+    if disabled:
+        print(f"\nDisabled: {', '.join(disabled)}. Enable the ones you want in the console (Jobs page, the Job, Enable). The README says which; "
               "GuardianIntakeSweep last, because it uses the model on every run.")
     return 1 if failures else 0
 

@@ -78,12 +78,12 @@ tasks:
       brand: ""
     nexttasks:
       '#default#':
-      - "3"
-      halted:
       - "90"
+      proceed:
+      - "3"
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -92,7 +92,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: "false"
+              simple: "true"
           ignorecase: true
     view: |-
       {
@@ -144,12 +144,12 @@ tasks:
       brand: ""
     nexttasks:
       '#default#':
-      - "5"
-      halted:
       - "91"
+      proceed:
+      - "5"
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -158,7 +158,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: "false"
+              simple: "true"
           ignorecase: true
     view: |-
       {
@@ -424,13 +424,15 @@ tasks:
     task:
       id: 12f5dbcf-be17-5c2c-9b0a-f13ebaaa4c38
       version: -1
-      name: "Halted - kill switch is on"
+      name: "Halted - kill switch is on or could not be checked"
       type: title
       iscommand: false
       brand: ""
       description: >-
-        The Guardian kill switch is on, so no model session was started. Turn it off with !guardian-killswitch state=off
-        (or Resume Agent) and start a new run.
+        The Guardian kill switch is on, or the check could not be completed, so no model session was started. Open
+        the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch
+        state=off (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task's error
+        says what) and start a new run.
     separatecontext: false
     view: |-
       {
@@ -446,13 +448,14 @@ tasks:
     task:
       id: 6071fc4c-b55b-51af-a83c-6a3df28e2f34
       version: -1
-      name: "Halted - Job is auto-disabled"
+      name: "Halted - Job is auto-disabled or could not be checked"
       type: title
       iscommand: false
       brand: ""
       description: >-
-        GuardianJobGuard auto-disabled the Job that started this run after repeated failures, so no model session was
-        started. Fix the cause and re-enable the Job.
+        GuardianJobGuard auto-disabled the Job that started this run after repeated failures, or the check could not
+        be completed, so no model session was started. Open the output of the Check job guard task: fix the cause
+        and re-enable the Job, or fix the failed check, and start a new run.
     separatecontext: false
     view: |-
       {

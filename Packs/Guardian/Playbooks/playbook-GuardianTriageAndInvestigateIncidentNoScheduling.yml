@@ -47,6 +47,8 @@ tasks:
       '#none#':
       - '2'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -68,12 +70,12 @@ tasks:
       brand: ''
     nexttasks:
       '#default#':
-      - '3'
-      halted:
       - '32'
+      proceed:
+      - '3'
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -82,7 +84,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: 'false'
+              simple: 'true'
           ignorecase: true
     view: |-
       {
@@ -108,6 +110,8 @@ tasks:
       '#none#':
       - '4'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -129,12 +133,12 @@ tasks:
       brand: ''
     nexttasks:
       '#default#':
-      - '5'
-      halted:
       - '33'
+      proceed:
+      - '5'
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -143,7 +147,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: 'false'
+              simple: 'true'
           ignorecase: true
     view: |-
       {
@@ -170,6 +174,8 @@ tasks:
       '#none#':
       - '6'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -236,6 +242,8 @@ tasks:
         simple: 'Guardian did not run a triage session: this is a ${Guardian.Route.family} incident, which the routing table
           handles without a model session.'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -408,6 +416,8 @@ tasks:
       model:
         simple: ${Guardian.ModelChoiceCurrent.model}
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -434,6 +444,8 @@ tasks:
       '#none#':
       - '10'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -517,6 +529,8 @@ tasks:
       summary_only:
         simple: 'true'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -546,6 +560,8 @@ tasks:
       subplaybook:
         simple: 'no'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -631,8 +647,10 @@ tasks:
       id: a4f1ce88-3a62-5a74-a81f-f057659900e2
       version: -1
       name: Clear the kill switch result
-      description: GuardianKillSwitchCheck adds to Guardian.Preflight.KillSwitch instead of replacing it, so the first result
-        is deleted before the second check.
+      description: Deletes the first kill switch result before the second check, so a second check that cannot run leaves
+        nothing for the condition to read and the run halts. A check that cannot run on a re-run of the same item leaves the
+        previous run's answer; that cannot make a halted session act, because the reasoning loop checks the kill switch at
+        the start of every turn and the tool bridge on every call.
       script: DeleteContext
       type: regular
       iscommand: false
@@ -646,6 +664,8 @@ tasks:
       subplaybook:
         simple: 'no'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -670,6 +690,8 @@ tasks:
       '#none#':
       - '18'
     separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
     view: |-
       {
         "position": {
@@ -691,12 +713,12 @@ tasks:
       brand: ''
     nexttasks:
       '#default#':
-      - '19'
-      halted:
       - '34'
+      proceed:
+      - '19'
     separatecontext: false
     conditions:
-    - label: halted
+    - label: proceed
       condition:
       - - operator: isEqualString
           left:
@@ -705,7 +727,7 @@ tasks:
             iscontext: true
           right:
             value:
-              simple: 'false'
+              simple: 'true'
           ignorecase: true
     view: |-
       {
@@ -1100,8 +1122,11 @@ tasks:
     task:
       id: 39d6464b-a754-532a-8590-d14c71335e39
       version: -1
-      name: Halted - kill switch is on
-      description: ''
+      name: Halted - kill switch is on or could not be checked
+      description: 'The Guardian kill switch is on, or the check could not be completed, so no model session was started.
+        Open the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch state=off
+        (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task''s error says what) and
+        start a new run.'
       type: title
       iscommand: false
       brand: ''
@@ -1120,8 +1145,10 @@ tasks:
     task:
       id: cfe9cb3b-7717-5fd7-992e-73c62edb4d97
       version: -1
-      name: Halted - Job is auto-disabled
-      description: ''
+      name: Halted - Job is auto-disabled or could not be checked
+      description: 'GuardianJobGuard auto-disabled the Job that started this run after repeated failures, or the check could
+        not be completed, so no model session was started. Open the output of the Check job guard task: fix the cause and
+        re-enable the Job, or fix the failed check, and start a new run.'
       type: title
       iscommand: false
       brand: ''
@@ -1140,8 +1167,9 @@ tasks:
     task:
       id: a900bbda-b46e-5d90-8169-3dc77017b419
       version: -1
-      name: Halted - kill switch was thrown during triage
-      description: ''
+      name: Halted - kill switch was thrown during triage or could not be checked
+      description: The kill switch was thrown while the triage session ran, or the check before applying could not be completed.
+        The triage answer was validated but not applied to the incident and no sub-playbook ran.
       type: title
       iscommand: false
       brand: ''

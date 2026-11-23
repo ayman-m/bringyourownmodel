@@ -6,7 +6,7 @@ Installation is in the install guide of the download (`README.md`); the commands
 ## 1. Install and first checks
 
 1. Install the pack (install script, console pack upload, `demisto-sdk upload -x -z` or item by item) and **adopt the playbooks**: a pack install leaves the playbooks "not adopted", and attaching one to an issue or running it from a Job then fails with *playbook is not adopted*. `tools/adopt_playbooks.py` does it.
-2. Create the Jobs (`tools/create_jobs.py`; they are created disabled, and the intake sweep stays off until you enable it).
+2. Create the Jobs (`tools/create_jobs.py`; `GuardianHousekeeping` is created enabled because nothing else keeps the audit list, approvals and memory in bounds, the other Jobs are created disabled, and the intake sweep stays off until you enable it).
 3. Run `!GuardianBootstrap` once (from an issue's War Room) to create the runtime lists, then `!GuardianHealthCheck`.
 4. Dashboards and widgets are not installed by Cortex XSIAM (use the `!GuardianWidget...` commands, or import the Guardian Performance dashboard); the layouts, the issue fields and the SOC Agent indicator type are.
 
@@ -19,7 +19,7 @@ A model in the catalogue gets its documented limits with no command at all: the 
 
 ## 3. Jobs
 
-Six Jobs are defined in `tools/jobs/job-*.json` and created by `tools/create_jobs.py`; the type is the platform default. A Job run is a `job-<id>` investigation with no issue attached, so it cannot write verdict fields back and builds no report.
+Six Jobs are defined in `tools/jobs/job-*.json` and created by `tools/create_jobs.py` (housekeeping enabled, the rest disabled; `--no-housekeeping` creates it disabled too); the type is the platform default. A Job run is a `job-<id>` investigation with no issue attached, so it cannot write verdict fields back and builds no report.
 
 | Job | Playbook | Every | What it does |
 |---|---|---|---|
@@ -57,7 +57,7 @@ Restrict the approval commands and the kill switch to your approver roles before
 
 ## 7. Housekeeping and health
 
-The hourly `GuardianHousekeeping` Job keeps `guardian_audit`, the approvals ledger and memory in bounds and re-arms or reaps stalled runs (it sees only runs that have an issue). `!GuardianHealthCheck` is read-only: it checks the package, the Lists, the integrations, the model, the core scripts, the Jobs, the SOC Agent indicator type and fields, and the tool chokepoint, and returns PASS, WARN or FAIL with the likely cause and the fix. A whole class of content that is not installed is reported as "not in this edition"; a class that is partly installed is a FAIL. It warns when `guardian_audit` passes 256 KB while no Job trims it.
+The hourly `GuardianHousekeeping` Job keeps `guardian_audit`, the approvals ledger and memory in bounds and re-arms or reaps stalled runs (it sees only runs that have an issue). `!GuardianHealthCheck` is read-only: it checks the package, the Lists, the integrations, the model, the core scripts, the Jobs, the SOC Agent indicator type and fields, and the tool chokepoint, and returns PASS, WARN or FAIL with the likely cause and the fix. A whole class of content that is not installed is reported as "not in this edition"; a class that is partly installed is a FAIL. It warns when `GuardianHousekeeping` is missing or disabled, and when `guardian_audit` passes 256 KB, whether or not the Job exists. A tenant on the Cortex platform has no Jobs: the check says so with one warning, and `!GuardianHousekeeping` is run by hand.
 
 ## 8. Known limits
 

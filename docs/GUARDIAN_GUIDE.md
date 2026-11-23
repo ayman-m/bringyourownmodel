@@ -263,7 +263,7 @@ The settings list is locked after install (change it by editing the pack and rei
 ## 8. Install and configure
 
 1. **Install the pack by upload.** Console: Upload pack, choose the pack zip from the download for your edition (`pack/Guardian-<ver>.zip` for XSOAR 6, `pack/GuardianXSIAM-<ver>.zip` for Cortex XSIAM, `pack/GuardianCortexPlatform-<ver>.zip` for the Cortex platform), or use the install script. Everything installs except Jobs.
-2. **Create the six Jobs** (XSOAR 6 and Cortex XSIAM; the Cortex platform has none) with `tools/create_jobs.py` from the download (the Jobs are created disabled; enable the ones you want in the console), or by hand from the pack's `Jobs/job-*.json` (time-triggered, recurring, `closePrevRun: true`).
+2. **Create the six Jobs** (XSOAR 6 and Cortex XSIAM; the Cortex platform has none) with `tools/create_jobs.py` from the download (`GuardianHousekeeping` is created enabled because nothing else keeps the audit list, approvals and memory in bounds; the other Jobs are created disabled, so enable the ones you want in the console), or by hand from the pack's `Jobs/job-*.json` (time-triggered, recurring, `closePrevRun: true`).
    On the Cortex editions, do not enable `GuardianIntakeSweep` on a tenant you do not want triaged by a model.
 3. **Cortex editions only:** adopt the playbooks. A pack install leaves them "not adopted"; run `tools/adopt_playbooks.py` from the download, or detach and re-save each one.
 4. **Add the Foundry instance:** Settings, Integrations, search *Guardian Foundry*, Add instance. Fill the endpoint, deployment and authentication.

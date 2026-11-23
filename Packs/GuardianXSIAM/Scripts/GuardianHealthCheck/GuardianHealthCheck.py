@@ -3064,6 +3064,9 @@ GUARDIAN_HC_JOBS = (
     "GuardianModelAdaptation"
 )
 
+GUARDIAN_HC_HOUSEKEEPING = "GuardianHousekeeping"
+GUARDIAN_HC_INTAKE_SWEEP = "GuardianIntakeSweep"
+
 GUARDIAN_HC_INDICATOR_TYPES = ("SOC Agent",)
 
 GUARDIAN_HC_INDICATOR_FIELDS = (
@@ -3094,7 +3097,7 @@ GUARDIAN_HC_LAYOUT_COMPANIONS = GUARDIAN_HC_OPTIONAL_SCRIPTS[0][1] + GUARDIAN_HC
 GUARDIAN_HC_JOB_COMPANIONS = GUARDIAN_HC_OPTIONAL_PLAYBOOKS[0][1]
 GUARDIAN_HC_INDICATOR_COMPANIONS = GUARDIAN_HC_OPTIONAL_SCRIPTS[2][1] + GUARDIAN_HC_OPTIONAL_SCRIPTS[0][1][5:]
 
-#: A shared audit List this big is worth a manual housekeeping run on a tenant that has no scheduled one.
+#: A shared audit List this big has not been trimmed by GuardianHousekeeping, whether or not that Job exists.
 GUARDIAN_HC_AUDIT_WARN_BYTES = 256 * 1024
 
 GUARDIAN_HC_INTEGRATIONS = (
@@ -3193,6 +3196,17 @@ GUARDIAN_HC_PROBLEMS = {
         "tool list.",
         "Set model_tier to auto in the pack's guardian_settings (and remove any size override in guardian_model_profile), "
         "make the provider's Model size setting match, and upload the List again."),
+    "model_default_size": (
+        "The size class of this model is the default, small: the catalogue gives it none, and neither overrides.model_tier "
+        "in guardian_model_profile nor model_tier in guardian_settings sets one.",
+        "The size class of a model that is not in the catalogue is set by the Catalogue model name of the provider instance "
+        "(when the model is in the catalogue under its public name) or by overrides.model_tier in guardian_model_profile (or "
+        "model_tier in guardian_settings). !guardian-probe-model followed by !GuardianModelProfileUpdate measures the input "
+        "budget but leaves the size class as it is."),
+    "model_profile_warning": (
+        "The model profile carries a warning, quoted in the detail line (for example about the catalogue, a routed model that "
+        "is not in it, a stale measurement or tool support).",
+        "Resolve what the warning names, then run !guardian-model again."),
     "unverified": (
         "The tenant did not answer the question in a shape this check understands, so the items could not be compared.",
         "Look at the item in the console. If everything else passes, this line can be ignored."),
@@ -3204,15 +3218,24 @@ GUARDIAN_HC_PROBLEMS = {
         "The one tiny XQL query failed (the dataset may not exist on this tenant, the API user may lack the right, or the "
         "daily compute quota is used).",
         "Read the error text. Check the Core REST API user's permissions and the quota."),
-    "job_enabled": (
-        "A Guardian Job is enabled and will run on its schedule. Guardian ships its Jobs disabled.",
-        "This is fine if you enabled it on purpose after the model worked. Otherwise disable it on the Jobs page."),
+    "housekeeping_off": (
+        "The GuardianHousekeeping Job is not enabled. It is the only thing that expires approvals, rotates the audit list, "
+        "reaps old memory rows and re-arms or stops a run whose loop stopped.",
+        "Enable the GuardianHousekeeping Job on the Jobs page. Until then, run !GuardianHousekeeping by hand (from the "
+        "Playground or an incident's War Room) on a regular schedule."),
+    "housekeeping_not_scheduled": (
+        "This edition has no Jobs, so nothing runs GuardianHousekeeping on a schedule: approvals are expired, the audit list "
+        "rotated, old memory rows reaped and stalled runs re-armed or stopped only when someone runs it.",
+        "Run !GuardianHousekeeping by hand (from the Playground or an issue's War Room): monthly, weekly on a busy tenant, and "
+        "whenever this check warns that guardian_audit is large."),
     "job_missing": (
         "A Guardian Job is not on the server (Jobs are not created by a pack upload alone).",
         "Create the Jobs as the install guide describes (scripts/deploy_jobs.py, or by hand from the Jobs folder)."),
     "audit_large": (
-        "The shared audit List has grown large, and nothing on this tenant trims it on a schedule.",
-        "Run !GuardianHousekeeping once (from the Playground or an issue's War Room); repeat monthly on a tenant without the scheduled sweep."),
+        "The shared audit List has grown large. Only GuardianHousekeeping trims it, and it has not (the Job is disabled, "
+        "failing or not scheduled on this tenant).",
+        "Run !GuardianHousekeeping once (from the Playground or an issue's War Room), then enable the GuardianHousekeeping Job "
+        "(or, on an edition without Jobs, repeat the manual run on a regular schedule) and check its last run on the Jobs page."),
     "kill_switch_on": (
         "The Guardian kill switch is ON, so no run proceeds and the bridge refuses every tool call.",
         "Turn it off with !guardian-killswitch state=off (or the Resume button where the layout has one) when it is safe to run again."),
@@ -3602,6 +3625,36 @@ def guardian_hc_job_enabled(row):
     return None
 
 
+#: What a tenant without a running housekeeping Job goes without: the consequence the "Jobs enabled" line states.
+GUARDIAN_HC_NO_HOUSEKEEPING = ("nothing expires pending approvals, rotates the audit list, reaps old memory rows or watches for "
+                               "stalled runs")
+
+
+def guardian_hc_housekeeping_result(section, found):
+    """The "Jobs enabled" line: PASS only when `GuardianHousekeeping` is enabled, because nothing else does its work. The other Jobs
+    that are enabled are listed in the detail, and the intake sweep is named for what it costs."""
+    row = found.get(GUARDIAN_HC_HOUSEKEEPING)
+    state = guardian_hc_job_enabled(row) if row else False
+    enabled = sorted(name for name, job in found.items() if name in GUARDIAN_HC_JOBS and guardian_hc_job_enabled(job))
+    notes = []
+    if GUARDIAN_HC_INTAKE_SWEEP in enabled:
+        notes.append("{} is enabled and uses the model on a schedule".format(GUARDIAN_HC_INTAKE_SWEEP))
+    rest = [name for name in enabled if name not in (GUARDIAN_HC_HOUSEKEEPING, GUARDIAN_HC_INTAKE_SWEEP)]
+    if rest:
+        notes.append("also enabled: {}".format(", ".join(rest)))
+    tail = "".join("; " + note for note in notes)
+    if state:
+        return guardian_hc_result(section, "Jobs enabled", "PASS", "{} is enabled{}".format(GUARDIAN_HC_HOUSEKEEPING, tail))
+    if row is None:
+        detail = "{} is not on the server, so {}".format(GUARDIAN_HC_HOUSEKEEPING, GUARDIAN_HC_NO_HOUSEKEEPING)
+    elif state is None:
+        return guardian_hc_result(section, "Jobs enabled", "WARN", "the server does not say whether {} is enabled{}".format(
+            GUARDIAN_HC_HOUSEKEEPING, tail), "unverified")
+    else:
+        detail = "{} is disabled, so {}".format(GUARDIAN_HC_HOUSEKEEPING, GUARDIAN_HC_NO_HOUSEKEEPING)
+    return guardian_hc_result(section, "Jobs enabled", "WARN", detail + tail, "housekeeping_off")
+
+
 def guardian_hc_jobs(section, state, has_companions=None, what=""):
     # No query on purpose: a wildcard name query matches nothing on some servers, so every Job is asked for and the Guardian ones kept.
     reply = guardian_hc_rest_post("/jobs/search", {"page": 0, "size": 200})
@@ -3621,16 +3674,12 @@ def guardian_hc_jobs(section, state, has_companions=None, what=""):
     present = bool(set(GUARDIAN_HC_JOBS) & set(found))
     skip, extra = guardian_hc_class_edition(section, "Jobs", present, has_companions, what)
     if skip:
-        return skip
+        return skip + [guardian_hc_result(section, "Jobs enabled", "WARN", "this edition has no scheduled housekeeping, so {} unless "
+                                          "someone runs !GuardianHousekeeping by hand".format(GUARDIAN_HC_NO_HOUSEKEEPING), "housekeeping_not_scheduled")]
     # the Jobs are created by hand: none yet is a WARN (create them), some but not all is a FAIL
     status = "FAIL" if present else "WARN"
     results = extra + guardian_hc_compare(section, "Jobs", GUARDIAN_HC_JOBS, found, "job_missing", status)
-    enabled = sorted(name for name, row in found.items() if name in GUARDIAN_HC_JOBS and guardian_hc_job_enabled(row))
-    if enabled:
-        results.append(guardian_hc_result(section, "Jobs enabled", "WARN", "{} Guardian Job(s) are enabled: {}".format(len(enabled), ", ".join(enabled)),
-                                          "job_enabled", ["A Job runs on its schedule without anyone watching: enable one only after this check passes."]))
-    else:
-        results.append(guardian_hc_result(section, "Jobs enabled", "PASS", "no Guardian Job is enabled (as shipped)"))
+    results.append(guardian_hc_housekeeping_result(section, found))
     return results
 
 
@@ -3681,8 +3730,8 @@ def guardian_hc_section_content(state):
 
 
 def guardian_hc_audit_size(state):
-    """A WARN when the shared audit List is large: only the scheduled housekeeping sweep trims it, and an edition without Jobs
-    does not have one, so the operator runs `!GuardianHousekeeping` by hand."""
+    """A WARN when the shared audit List is large, whether or not a housekeeping Job exists: only `GuardianHousekeeping` trims it, and a
+    Job that is disabled or failing trims nothing."""
     section = "Package content"
     entry = guardian_hc_get_list(state, "guardian_audit")
     if not entry["ok"]:
@@ -4141,6 +4190,14 @@ def guardian_hc_section_model(state):
         if result.get("mismatch"):
             return guardian_hc_result(section, "Model profile", "WARN", detail + "; " + guardian_scrub_secrets(str(result.get("warning") or ""))[:200],
                                       "model_size_mismatch", warnings)
+        if str(result.get("tier_source") or "").startswith("default"):
+            return guardian_hc_result(section, "Model profile", "WARN", detail + "; the size class is the default: the catalogue "
+                                      "gives none for this model and no override or model_tier setting sets one",
+                                      "model_default_size", warnings)
+        flagged = [w.replace("**", "") for w in warnings if w.startswith("**")]
+        if flagged:
+            return guardian_hc_result(section, "Model profile", "WARN", detail + "; " + guardian_scrub_secrets(flagged[0])[:300],
+                                      "model_profile_warning", warnings)
         return guardian_hc_result(section, "Model profile", "PASS", detail, extra=warnings)
     out += guardian_hc_guard(section, "Model profile", profile)
 

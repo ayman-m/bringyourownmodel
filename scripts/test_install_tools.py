@@ -3,7 +3,8 @@
 Both are run in-process against a mock server that speaks HTTPS with a self-signed certificate on 127.0.0.1. The tests check that
 a missing server or key is asked for (the key hidden), that the key is never an argument or in any output, that a certificate the machine
 does not trust stops with the hint for --skip-certificate-check, that the pack goes to the upload route with the unsigned-pack flags, and that
-the Jobs are created disabled (forceDisable), kept disabled when read back, and enabled only when asked for. The certificate is made with
+the housekeeping Job is created enabled and the others disabled (forceDisable), a disabled Job is kept disabled when read back, a Job that
+already exists keeps the state it has, and the others are enabled only when asked for. The certificate is made with
 the openssl command (the tests skip when it is missing).
 """
 
@@ -48,6 +49,8 @@ class Mock:
         self.jobs = {}                 # name -> the Job object as the server holds it
         self.honours_force_disable = True
         self.refuse = None             # a status to answer with on every request
+        self.search_status = None      # a status to answer the Job search with (the other routes still work)
+        self.search_body = None        # a body to answer the Job search with instead of the rows
         self.installed = []
         mock = self
 
@@ -95,6 +98,10 @@ class Mock:
         if path == "/jobs/search":
             body = json.loads(request["body"] or b"{}")
             query = body.get("query") or ""
+            if self.search_status:
+                return self.search_status, {"error": "search failed"}
+            if self.search_body is not None and query.startswith("name:"):     # only the look-up of one Job, not the read-back of all
+                return 200, self.search_body
             rows = [dict(j) for j in self.jobs.values()]
             if query.startswith("name:"):
                 wanted = query.split('"')[1]
@@ -281,14 +288,54 @@ def test_a_server_message_that_echoes_the_key_is_masked(mock, tmp_path, quick, c
 # --- create_jobs.py (scripts/deploy_jobs.py) -----------------------------------------------------------------------------------
 
 @needs_cert
-def test_the_jobs_are_created_disabled_by_default_and_read_back_disabled(mock, tmp_path, quick, capsys):
+def test_housekeeping_is_created_enabled_and_the_other_jobs_disabled_by_default(mock, tmp_path, quick, capsys):
     assert run_jobs(tmp_path, quick, mock) == 0
     posted = mock.posted_jobs()
     assert [j["name"] for j in posted] == ["GuardianHousekeeping", "GuardianIntakeSweep", "GuardianModelAdaptation"]
-    assert all(j["forceDisable"] is True and j["version"] == -1 and j["startDate"] for j in posted)
-    assert all(j["schedulingStatus"] == "disabled" for j in mock.jobs.values())
+    assert {j["name"]: j["forceDisable"] for j in posted} == {"GuardianHousekeeping": False, "GuardianIntakeSweep": True, "GuardianModelAdaptation": True}
+    assert all(j["version"] == -1 and j["startDate"] for j in posted)
+    assert {n: j["schedulingStatus"] for n, j in mock.jobs.items()} == {
+        "GuardianHousekeeping": "enabled", "GuardianIntakeSweep": "disabled", "GuardianModelAdaptation": "disabled"}
     out = capsys.readouterr().out
-    assert "The Jobs are disabled" in out and "GuardianIntakeSweep last" in out and KEY not in out
+    assert "GuardianHousekeeping is enabled" in out and "--no-housekeeping" in out
+    assert "Disabled: GuardianIntakeSweep, GuardianModelAdaptation" in out and "GuardianIntakeSweep last" in out and KEY not in out
+
+
+@needs_cert
+def test_no_housekeeping_creates_it_disabled_too(mock, tmp_path, quick, capsys):
+    assert run_jobs(tmp_path, quick, mock, "--no-housekeeping") == 0
+    assert {j["forceDisable"] for j in mock.posted_jobs()} == {True}
+    assert {j["schedulingStatus"] for j in mock.jobs.values()} == {"disabled"}
+    out = capsys.readouterr().out
+    assert "GuardianHousekeeping is enabled" not in out and "Disabled: GuardianHousekeeping, GuardianIntakeSweep, GuardianModelAdaptation" in out
+
+
+@needs_cert
+def test_enable_does_not_override_no_housekeeping(mock, tmp_path, quick):
+    assert run_jobs(tmp_path, quick, mock, "--enable", "--no-housekeeping") == 0
+    flags = {j["name"]: j["forceDisable"] for j in mock.posted_jobs()}
+    assert flags == {"GuardianHousekeeping": True, "GuardianIntakeSweep": True, "GuardianModelAdaptation": False}
+
+
+@needs_cert
+def test_a_housekeeping_job_the_operator_disabled_is_not_switched_back_on(mock, tmp_path, quick, capsys):
+    mock.jobs["GuardianHousekeeping"] = {"id": "job-7", "version": 4, "name": "GuardianHousekeeping", "forceDisable": True, "schedulingStatus": "disabled"}
+    assert run_jobs(tmp_path, quick, mock) == 0
+    posted = {j["name"]: j for j in mock.posted_jobs()}
+    assert posted["GuardianHousekeeping"]["id"] == "job-7" and posted["GuardianHousekeeping"]["forceDisable"] is True
+    assert mock.jobs["GuardianHousekeeping"]["schedulingStatus"] == "disabled"
+    assert "GuardianHousekeeping is enabled" not in capsys.readouterr().out
+    assert run_jobs(tmp_path, quick, mock, "--no-housekeeping") == 0
+    assert mock.jobs["GuardianHousekeeping"]["schedulingStatus"] == "disabled"
+    assert run_jobs(tmp_path, quick, mock, "--enable") == 0                    # only a flag that asks for it switches it on
+    assert mock.jobs["GuardianHousekeeping"]["schedulingStatus"] == "enabled"
+
+
+def test_the_help_says_that_housekeeping_is_enabled_unless_told_otherwise(capsys):
+    with pytest.raises(SystemExit):
+        create_jobs.main(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--no-housekeeping" in out and "GuardianHousekeeping is created enabled" in out and "other Jobs are created disabled" in out
 
 
 @needs_cert
@@ -316,6 +363,61 @@ def test_a_job_that_exists_is_updated_not_duplicated_and_keeps_its_state(mock, t
     assert len(mock.jobs) == 3                                                  # no duplicate
     assert run_jobs(tmp_path, quick, mock, "--enable") == 0
     assert {j["name"]: j["forceDisable"] for j in mock.posted_jobs()[-3:]}["GuardianHousekeeping"] is False
+
+
+@needs_cert
+def test_a_job_the_operator_enabled_stays_enabled_when_the_script_runs_without_flags(mock, tmp_path, quick):
+    for name in ("GuardianIntakeSweep", "GuardianModelAdaptation"):
+        mock.jobs[name] = {"id": "job-" + name, "version": 2, "name": name, "forceDisable": False, "schedulingStatus": "enabled"}
+    assert run_jobs(tmp_path, quick, mock) == 0
+    posted = {j["name"]: j for j in mock.posted_jobs()}
+    assert posted["GuardianIntakeSweep"]["forceDisable"] is False and posted["GuardianModelAdaptation"]["forceDisable"] is False
+    assert {n: j["schedulingStatus"] for n, j in mock.jobs.items()}["GuardianIntakeSweep"] == "enabled"
+    assert mock.jobs["GuardianModelAdaptation"]["schedulingStatus"] == "enabled" and mock.jobs["GuardianHousekeeping"]["schedulingStatus"] == "enabled"
+
+
+@pytest.mark.parametrize("status, body", [(500, None), (None, {"unexpected": "shape"}), (None, ["not", "an", "object"])])
+@needs_cert
+def test_a_search_that_fails_creates_nothing_and_is_reported_as_a_failure(status, body, mock, tmp_path, quick, capsys):
+    mock.search_status, mock.search_body = status, body
+    assert run_jobs(tmp_path, quick, mock) == 1
+    assert mock.posted_jobs() == [] and mock.jobs == {}
+    out = capsys.readouterr().out
+    for name in ("GuardianHousekeeping", "GuardianIntakeSweep", "GuardianModelAdaptation"):
+        assert "[failed] {}: could not look up whether it exists".format(name) in out
+    assert "nothing was created or changed" in out and KEY not in out
+
+
+@needs_cert
+def test_a_search_that_works_and_finds_nothing_creates_the_job_including_one_with_total_zero_and_no_rows(mock, tmp_path, quick):
+    mock.search_body = {"total": 0}
+    assert run_jobs(tmp_path, quick, mock) == 0
+    assert [j["name"] for j in mock.posted_jobs()] == ["GuardianHousekeeping", "GuardianIntakeSweep", "GuardianModelAdaptation"]
+
+
+@needs_cert
+def test_the_state_of_an_existing_job_without_forcedisable_comes_from_schedulingstatus(mock, tmp_path, quick, capsys):
+    mock.jobs["GuardianHousekeeping"] = {"id": "job-1", "version": 1, "name": "GuardianHousekeeping", "schedulingStatus": "disabled"}
+    mock.jobs["GuardianIntakeSweep"] = {"id": "job-2", "version": 1, "name": "GuardianIntakeSweep", "schedulingStatus": "enabled"}
+    assert run_jobs(tmp_path, quick, mock) == 0
+    posted = {j["name"]: j for j in mock.posted_jobs()}
+    assert posted["GuardianHousekeeping"]["forceDisable"] is True and posted["GuardianIntakeSweep"]["forceDisable"] is False
+    assert mock.jobs["GuardianHousekeeping"]["schedulingStatus"] == "disabled" and mock.jobs["GuardianIntakeSweep"]["schedulingStatus"] == "enabled"
+
+
+@needs_cert
+def test_a_job_whose_state_the_server_does_not_report_is_left_as_found(mock, tmp_path, quick, capsys):
+    mock.jobs["GuardianHousekeeping"] = {"id": "job-1", "version": 1, "name": "GuardianHousekeeping"}
+    assert run_jobs(tmp_path, quick, mock) == 0
+    assert "GuardianHousekeeping" not in [j["name"] for j in mock.posted_jobs()]
+    assert "left as found, nothing was sent" in capsys.readouterr().out
+    assert run_jobs(tmp_path, quick, mock, "--enable") == 0                    # a flag that asks for it still applies
+    assert {j["name"]: j["forceDisable"] for j in mock.posted_jobs()}["GuardianHousekeeping"] is False
+
+
+def test_a_development_deploy_uses_the_defaults_of_an_install():
+    lines = [l for l in (ROOT / "scripts" / "deploy.sh").read_text().splitlines() if "deploy_jobs.py" in l and not l.lstrip().startswith("#")]
+    assert lines == ["python3 scripts/deploy_jobs.py"]
 
 
 @needs_cert

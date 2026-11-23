@@ -3,7 +3,7 @@
 One of the visible setup steps in front of the model session (GuardianAgentLoop /
 GuardianEvalInvestigate). It only READS `guardian_kill_switch` and reports; the playbook
 branches on `Guardian.Preflight.KillSwitch.proceed` and ends at a visible "Halted" task when it
-is off. It never writes anything.
+is off. It writes no List; its result replaces the earlier one in `Guardian.Preflight.KillSwitch`.
 
 This is visibility plus an early exit, NOT the gate itself: GuardianReasoningTick still checks the
 kill switch on every tick (that check is what halts a loop already running) and
@@ -2951,21 +2951,22 @@ def guardian_killswitchcheck_run():
     return {"halted": False, "proceed": "true", "reason": "kill switch is off"}
 
 
+#: What the context holds from the moment the check starts until it has its answer: a check that dies half-way leaves this, so the
+#: playbook halts, and never an earlier run's "true".
+GUARDIAN_KILLSWITCHCHECK_UNFINISHED = {"proceed": "false", "halted": True, "reason": "the check did not finish"}
+
+
 def main():
     try:
+        # both writes replace: an outputs prefix without a key field would add to the key and make a list on a second run
+        guardian_ctx_write("Preflight.KillSwitch", dict(GUARDIAN_KILLSWITCHCHECK_UNFINISHED))
         result = guardian_killswitchcheck_run()
+        guardian_ctx_write("Preflight.KillSwitch", result)
     except Exception as ex:  # a preflight check must never surface a traceback
         return_error("GuardianKillSwitchCheck failed unexpectedly: {}".format(ex))
         return
     readable = "Kill switch check: {} -- {}.".format("HALTED" if result["halted"] else "proceeding", result["reason"])
-    return_results(
-        CommandResults(
-            readable_output=readable,
-            outputs_prefix="Guardian.Preflight.KillSwitch",
-            outputs=result,
-            raw_response=result,
-        )
-    )
+    return_results(CommandResults(readable_output=readable, raw_response=result, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

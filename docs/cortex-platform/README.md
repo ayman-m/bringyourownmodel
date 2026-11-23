@@ -118,7 +118,7 @@ allow-all. Approvals are resolved with `!guardian-approve` and `!guardian-deny`,
 
 **The report.** There is no report page. The report is posted as one markdown War Room note tagged `guardian-report`, and the conclusion also goes to the marked Guardian section of the issue's description.
 
-**The health check.** `!GuardianHealthCheck` reports a whole class of content that is not installed as "not in this edition" and keeps FAIL for a class that is only partly installed, so it does not fail because of what this package leaves out.
+**The health check.** `!GuardianHealthCheck` reports a whole class of content that is not installed as "not in this edition" and keeps FAIL for a class that is only partly installed, so it does not fail because of what this package leaves out. It does always carry one WARN, "this edition has no scheduled housekeeping": that is expected here, and it stays until the tenant has a scheduled run of `!GuardianHousekeeping` (see above); it is a reminder, not a fault.
 
 **Seeing a run.** The Guardian tab has no stand-in; read the War Room (each tick is narrated), the `guardian-report` note, the Guardian section of the description, `!GuardianLayoutRecommendedActions` for the actions waiting for approval, and the dashboards below.
 

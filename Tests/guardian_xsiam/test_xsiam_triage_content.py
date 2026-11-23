@@ -811,8 +811,8 @@ def test_the_parent_flow_runs_the_preparation_then_triage_then_apply_then_the_br
     assert _arg(first_delete, "key") == "Guardian.Loop,Guardian.Triage" and _arg(first_delete, "subplaybook") == "no"
     # the kill switch is checked again right before the apply task, and a halt there skips the apply and every sub-playbook
     second = [k for k, t in doc["tasks"].items() if t["task"]["name"] == "Kill switch on now?"][0]
-    assert doc["tasks"][second]["nexttasks"]["#default#"] == by_command["GuardianTriageApply"]
-    assert doc["tasks"][doc["tasks"][second]["nexttasks"]["halted"][0]]["type"] == "title"
+    assert doc["tasks"][second]["nexttasks"]["proceed"] == by_command["GuardianTriageApply"]
+    assert doc["tasks"][doc["tasks"][second]["nexttasks"]["#default#"][0]]["type"] == "title"
 
     tick = doc["tasks"][by_command["GuardianReasoningTick"][0]]
     assert _arg(tick, "assessment_mode") == "triage" and _arg(tick, "skill") == "cortex_triage"
@@ -823,6 +823,65 @@ def test_the_parent_flow_runs_the_preparation_then_triage_then_apply_then_the_br
     for sub in _tasks(doc, "playbook"):
         assert _arg(sub, "max_ticks") == "${Guardian.ModelChoiceCurrent.max_ticks}"
         assert sub["separatecontext"] is False  # the sub-playbook shares Guardian.Triage, Guardian.Evidence and the prompt
+
+#: The scripts that decide whether a run may start, and the context key each leaves its answer in.
+PREFLIGHT_CHECKS = {"GuardianKillSwitchCheck": "Guardian.Preflight.KillSwitch.proceed", "GuardianJobGuardCheck": "Guardian.Preflight.JobGuard.proceed"}
+#: Every playbook that runs one of them, and how many times.
+CHECKED_PLAYBOOKS = {"GuardianAgentLoop": 2, "GuardianEvalInvestigate": 2, "GuardianInvestigateIssue": 2, "GuardianModelAdaptation": 1,
+         "GuardianTriageAndInvestigateIssue": 3}
+
+
+def _mentions_preflight_with_a_transformer(node):
+    if isinstance(node, dict):
+        if "transformers" in node and "Guardian.Preflight" in json.dumps(node):
+            return True
+        return any(_mentions_preflight_with_a_transformer(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_mentions_preflight_with_a_transformer(v) for v in node)
+    return False
+
+
+def test_no_condition_of_a_playbook_applies_a_transformer_to_a_preflight_result():
+    """A transformer would make every playbook depend on a script of another content pack; the checks replace their own result instead."""
+    for path in sorted(PLAYBOOKS.glob("playbook-*.yml")):
+        for key, task in yaml.safe_load(path.read_text())["tasks"].items():
+            assert not _mentions_preflight_with_a_transformer(task.get("conditions")), (path.name, key)
+
+
+def test_every_safety_check_fails_closed_and_cannot_stop_the_playbook_in_an_error():
+    seen = {}
+    for path in sorted(PLAYBOOKS.glob("playbook-*.yml")):
+        doc = yaml.safe_load(path.read_text())
+        tasks = doc["tasks"]
+        for key, task in tasks.items():
+            script = task["task"].get("script")
+            if script not in PREFLIGHT_CHECKS:
+                continue
+            where = "{} task {}".format(doc["name"], key)
+            seen[doc["name"].replace(" (no scheduling)", "NoScheduling")] = seen.get(doc["name"].replace(" (no scheduling)", "NoScheduling"), 0) + 1
+            # a check that crashes ends in the Halted task, not in a failed playbook
+            assert task["continueonerror"] is True and task["continueonerrortype"] == "continue", where
+            (condition_key,) = task["nexttasks"]["#none#"]
+            condition = tasks[condition_key]
+            assert condition["type"] == "condition", where
+            (rule,) = condition["conditions"]
+            (clause,) = rule["condition"]
+            (test,) = clause
+            # the run goes on only when the check says `true`; no answer, `false` and anything else take the default branch
+            assert rule["label"] == "proceed", where
+            assert test["operator"] == "isEqualString" and test["ignorecase"] is True, where
+            # the check replaces its context key, so the plain path is the newest answer
+            assert test["left"] == {"value": {"simple": PREFLIGHT_CHECKS[script]}, "iscontext": True}, where
+            assert test["right"]["value"]["simple"] == "true", where
+            branches = condition["nexttasks"]
+            assert set(branches) == {"#default#", "proceed"}, where
+            (halted,) = branches["#default#"]
+            assert tasks[halted]["type"] == "title" and tasks[halted]["task"]["name"].startswith("Halted - "), where
+            assert tasks[halted]["task"]["name"].endswith("could not be checked"), where
+            assert "could not be completed" in tasks[halted]["task"]["description"], where
+            (onward,) = branches["proceed"]
+            assert tasks[onward]["type"] != "title", where
+    assert seen == CHECKED_PLAYBOOKS
 
 
 def test_the_parent_inputs_and_prompt():

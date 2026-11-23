@@ -56,7 +56,7 @@ Restrict the approval commands and the kill switch to your approver roles before
 
 ## 7. Health
 
-`!GuardianHealthCheck` is read-only: it checks the package, the Lists, the integrations, the model, the core scripts and the tool chokepoint, and returns PASS, WARN or FAIL with the likely cause and the fix. A whole class of content that is not installed (here: the layouts, the Jobs, the indicator type) is reported as "not in this edition"; a class that is only partly installed is a FAIL. It warns when `guardian_audit` passes 256 KB, because nothing trims it on a schedule here: run the housekeeping sweep.
+`!GuardianHealthCheck` is read-only: it checks the package, the Lists, the integrations, the model, the core scripts and the tool chokepoint, and returns PASS, WARN or FAIL with the likely cause and the fix. A whole class of content that is not installed (here: the layouts, the Jobs, the indicator type) is reported as "not in this edition"; a class that is only partly installed is a FAIL. It always carries one WARN, "this edition has no scheduled housekeeping" (expected here: run `!GuardianHousekeeping` by hand), and it warns when `guardian_audit` passes 256 KB: run the housekeeping sweep.
 
 ## 8. Known limits
 

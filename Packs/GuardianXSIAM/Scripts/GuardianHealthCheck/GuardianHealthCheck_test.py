@@ -73,7 +73,7 @@ class Tenant:
         self.profile = {"tier": "large", "tier_source": "catalogue (gpt-5-mini)", "max_input_tokens": 200000, "max_tool_def_tokens": 24000,
                         "model": "gpt-5-mini", "mismatch": False, "warning": None, "warnings": []}
         self.bridge_status = {}
-        self.jobs = {name: "disabled" for name in getattr(hc, "GUARDIAN_HC_JOBS", ())}
+        self.jobs = {name: "enabled" if name == "GuardianHousekeeping" else "disabled" for name in getattr(hc, "GUARDIAN_HC_JOBS", ())}
         self.job_rows = None
         self.xql_error = None
         self.supported = {"lab-model": [{"name": "guardian-llm-chat"}], "xql": [{"name": "xdr-xql-generic-query"}]}
@@ -591,13 +591,36 @@ def test_the_content_section_makes_one_call_per_kind(tenant):
                                    "/incidenttype", "/incidenttypes/export", "/layouts", "/jobs/search", "/reputation", "/indicatorfields"])
 
 
-def test_jobs_are_checked_and_shipped_disabled(tenant):
+def test_housekeeping_enabled_is_a_pass_and_the_other_enabled_jobs_are_listed(tenant):
     rows = by_name(run({})[0])
-    assert rows["Jobs"]["status"] == "PASS" and rows["Jobs enabled"]["status"] == "PASS"
-    tenant.jobs["GuardianHousekeeping"] = "enabled"
-    rows = by_name(run({})[0])
-    assert rows["Jobs enabled"]["status"] == "WARN" and rows["Jobs enabled"]["problem"] == "job_enabled"
+    assert rows["Jobs"]["status"] == "PASS"
+    assert rows["Jobs enabled"]["status"] == "PASS" and rows["Jobs enabled"]["detail"] == "GuardianHousekeeping is enabled"
+    tenant.jobs["GuardianCaseCapture"] = "enabled"
+    tenant.jobs["GuardianIntakeSweep"] = "enabled"
+    row = by_name(run({})[0])["Jobs enabled"]
+    assert row["status"] == "PASS"
+    assert "GuardianIntakeSweep is enabled and uses the model on a schedule" in row["detail"] and "also enabled: GuardianCaseCapture" in row["detail"]
 
+
+def test_housekeeping_disabled_or_missing_is_a_warn_that_names_the_consequence_and_the_fix(tenant):
+    tenant.jobs["GuardianHousekeeping"] = "disabled"
+    row = by_name(run({})[0])["Jobs enabled"]
+    assert row["status"] == "WARN" and row["problem"] == "housekeeping_off"
+    assert "GuardianHousekeeping is disabled" in row["detail"] and "audit list" in row["detail"] and "approvals" in row["detail"]
+    fix = hc.GUARDIAN_HC_PROBLEMS["housekeeping_off"][1]
+    assert "Enable the GuardianHousekeeping Job" in fix and "!GuardianHousekeeping by hand" in fix
+    tenant.jobs["GuardianIntakeSweep"] = "enabled"          # another Job running does not stand in for housekeeping
+    row = by_name(run({})[0])["Jobs enabled"]
+    assert row["status"] == "WARN" and "GuardianIntakeSweep is enabled and uses the model" in row["detail"]
+    del tenant.jobs["GuardianHousekeeping"]
+    rows = by_name(run({})[0])
+    assert rows["Jobs"]["status"] == "FAIL" and rows["Jobs enabled"]["status"] == "WARN" and "not on the server" in rows["Jobs enabled"]["detail"]
+
+
+def test_a_job_row_without_a_state_is_not_called_enabled(tenant):
+    tenant.job_rows = [{"name": n} for n in hc.GUARDIAN_HC_JOBS]
+    row = by_name(run({})[0])["Jobs enabled"]
+    assert row["status"] == "WARN" and row["problem"] == "unverified"
 
 
 # --- 2. lists valid --------------------------------------------------------------------------------------------------------------
@@ -754,6 +777,40 @@ def test_a_small_size_for_a_catalogue_large_model_is_a_warn(tenant):
     tenant.profile = dict(tenant.profile, tier="small", tier_source="guardian_settings", model="gpt-5")
     row = by_name(run({})[0])["Model profile"]
     assert row["status"] == "WARN" and "large" in row["detail"] and "small" in row["detail"]
+
+
+def test_a_size_that_is_only_a_default_is_a_warn_that_names_the_three_fixes(tenant):
+    tenant.profile = dict(tenant.profile, tier="small", tier_source="default (model not in the catalogue; set model_tier in guardian_settings)",
+                          max_input_tokens=28258, model="my-alias")
+    row = by_name(run({})[0])["Model profile"]
+    assert row["status"] == "WARN" and row["problem"] == "model_default_size" and "size small" in row["detail"]
+    fix = hc.GUARDIAN_HC_PROBLEMS["model_default_size"][1]
+    assert "Catalogue model name" in fix and "!guardian-probe-model" in fix and "!GuardianModelProfileUpdate" in fix and "guardian_model_profile" in fix
+    assert "overrides.model_tier" in fix and "model_tier in guardian_settings" in fix
+    assert "measures the input budget but leaves the size class as it is" in fix       # a probe does not change the size class
+    assert "default" in hc.GUARDIAN_HC_PROBLEMS["model_default_size"][0]
+
+
+def test_a_size_the_operator_or_the_catalogue_gave_is_not_called_a_default(tenant):
+    for source in ("override", "guardian_settings", "catalogue (qwen3-30b)"):
+        tenant.profile = dict(tenant.profile, tier="medium", tier_source=source, model="qwen3-30b")
+        assert by_name(run({})[0])["Model profile"]["status"] == "PASS", source
+
+
+def test_a_profile_that_carries_a_warning_is_a_warn_not_a_pass(tenant):
+    tools = "**Model profile WARNING**: the probe found that this model does not honor tool calls. The agent needs tool calling to investigate."
+    tenant.profile = dict(tenant.profile, warnings=[tools])
+    row = by_name(run({})[0])["Model profile"]
+    assert row["status"] == "WARN" and row["problem"] == "model_profile_warning" and "does not honor tool calls" in row["detail"]
+    assert "**" not in row["detail"] and row["extra"] == [tools]
+    cause, fix = hc.GUARDIAN_HC_PROBLEMS["model_profile_warning"]
+    assert "quoted in the detail line" in cause and fix == "Resolve what the warning names, then run !guardian-model again."
+    catalogue = "**Model catalogue WARNING**: the catalogue check for `m` failed (boom); the run continues without it."
+    tenant.profile = dict(tenant.profile, warnings=[catalogue])        # any warning of the profile, not only tools or staleness
+    row = by_name(run({})[0])["Model profile"]
+    assert row["status"] == "WARN" and row["problem"] == "model_profile_warning" and "catalogue check" in row["detail"]
+    tenant.profile = dict(tenant.profile, warnings=["Model profile List: the profile is read-only here."])   # a plain note is not a warning
+    assert by_name(run({})[0])["Model profile"]["status"] == "PASS"
 
 
 def test_a_profile_error_is_a_fail(tenant):
@@ -1185,7 +1242,7 @@ def test_every_known_problem_has_a_cause_and_a_fix_and_the_table_covers_the_brie
         assert isinstance(value, tuple) and len(value) == 2 and all(isinstance(part, str) and len(part) > 20 for part in value), key
     assert {"no_rest_api", "no_provider", "provider_auth", "model_not_available", "list_invalid_json", "list_wrapper", "script_missing",
             "kill_switch_on", "docker_pull", "timeout", "bridge_not_enforcing", "xql_unavailable", "xql_error"} <= set(hc.GUARDIAN_HC_PROBLEMS)
-    assert {'job_enabled', 'job_missing', 'audit_large'} <= set(hc.GUARDIAN_HC_PROBLEMS)
+    assert {'housekeeping_off', 'housekeeping_not_scheduled', 'job_missing', 'audit_large', 'model_default_size', 'model_profile_warning'} <= set(hc.GUARDIAN_HC_PROBLEMS)
 
 
 def test_every_problem_key_the_source_names_is_in_the_table():
@@ -1239,7 +1296,11 @@ def test_a_platform_tenant_passes_and_reports_what_is_not_in_its_edition(tenant)
     make_platform_tenant(tenant)
     results, state = run({})
     summary = hc.guardian_hc_summary(results, state)
-    assert summary["status"] == "PASS" and summary["fail"] == 0 and summary["warn"] == 0, [r for r in results if r["status"] in ("WARN", "FAIL")]
+    assert summary["fail"] == 0, [r for r in results if r["status"] == "FAIL"]
+    warned = [r for r in results if r["status"] == "WARN"]    # the one thing an edition without Jobs cannot do: housekeeping on a schedule
+    assert [(r["name"], r["problem"]) for r in warned] == [("Jobs enabled", "housekeeping_not_scheduled")]
+    assert "no scheduled housekeeping" in warned[0]["detail"] and "!GuardianHousekeeping by hand" in warned[0]["detail"]
+    assert "Jobs page" not in hc.GUARDIAN_HC_PROBLEMS["housekeeping_not_scheduled"][1]       # this edition has no Jobs to enable
     skipped = {r["name"]: r["detail"] for r in results if r["status"] == "SKIP" and "not in this edition" in r["detail"]}
     for name in ("Layouts", "Jobs", "Indicator type", "Indicator fields", "Automations (layout sections)", "Automations (layout buttons)",
                  "Automations (SOC Agent automations)", "Playbooks (Job playbooks)"):
@@ -1257,14 +1318,14 @@ def test_a_platform_tenant_is_asked_about_every_class_and_skips_only_what_neithe
 def test_a_class_installed_without_the_content_it_goes_with_is_a_fail_not_a_skip(tenant):
     make_platform_tenant(tenant)
     tenant.layouts = ["GuardianAgentRunLayout", "GuardianSocAgentLayout"]
-    tenant.jobs = {"GuardianHousekeeping": "enabled", "GuardianIntakeSweep": "disabled"}
+    tenant.jobs = {"GuardianHousekeeping": "disabled", "GuardianIntakeSweep": "enabled"}
     tenant.indicator_types = ["SOC Agent"]
     tenant.indicator_fields = list(hc.GUARDIAN_HC_INDICATOR_FIELDS)
     results, _state = run({})
     failed = {r["name"] for r in results if r["status"] == "FAIL"}
     assert {"Layouts", "Jobs", "Indicator type", "Indicator fields"} <= failed, failed
     rows = by_name(results)
-    assert rows["Jobs enabled"]["status"] == "WARN" and rows["Jobs enabled"]["problem"] == "job_enabled"  # the warning is not lost
+    assert rows["Jobs enabled"]["status"] == "WARN" and rows["Jobs enabled"]["problem"] == "housekeeping_off"  # the warning is not lost
     make_problem_keys_known(results)
 
 
@@ -1333,8 +1394,10 @@ def test_a_search_that_could_not_be_trusted_still_checks_the_classes(tenant):
 
 def test_a_large_audit_list_is_a_warn_that_names_the_manual_run(tenant):
     tenant.lists["guardian_audit"] = json.dumps([{"ts": "2026-10-01T00:00:00Z", "action": "x" * 200}] * 1500)
-    rows = by_name(run({})[0])
-    assert rows["Audit list size"]["status"] == "WARN" and rows["Audit list size"]["problem"] == "audit_large"
+    for state in ("enabled", "disabled"):                 # a Job that is disabled or failing trims nothing, so the size is what counts
+        tenant.jobs["GuardianHousekeeping"] = state
+        rows = by_name(run({})[0])
+        assert rows["Audit list size"]["status"] == "WARN" and rows["Audit list size"]["problem"] == "audit_large", state
     assert "GuardianHousekeeping" in hc.GUARDIAN_HC_PROBLEMS["audit_large"][1]
     tenant.lists["guardian_audit"] = "[]"
     assert by_name(run({})[0])["Audit list size"]["status"] == "PASS"

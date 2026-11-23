@@ -86,7 +86,7 @@ export DEMISTO_BASE_URL="https://<your server>"
 export DEMISTO_API_KEY="<api key>"
 unset XSIAM_AUTH_ID                      # if it is set, the SDK switches to Cortex platform mode
 .venv/bin/demisto-sdk upload -i Packs/Guardian -z --skip_validation --override-existing
-python3 scripts/deploy_jobs.py           # the SDK does not create Jobs (disabled by default; see "Create the Jobs")
+python3 scripts/deploy_jobs.py           # the SDK does not create Jobs (housekeeping is created enabled, the others disabled; see "Create the Jobs")
 ```
 
 `-z` zips the pack and uploads it as a pack (the same result as method B); `--override-existing` replaces an installed copy. `bash scripts/deploy.sh` does the same and also
@@ -111,10 +111,12 @@ py -3 tools\create_jobs.py             (Windows)
 It reads the Job definitions from `tools/jobs/`. Like the install script, it asks for the server and the key unless
 `DEMISTO_BASE_URL` and `DEMISTO_API_KEY` are set, never takes the key as an argument, and has `--skip-certificate-check`.
 
-**The Jobs are created disabled**, so nothing runs before you choose. Each one is disabled with its `forceDisable` setting, the one the console's own *Disable* action sets (the pack's job guard uses the same field);
-the script reads each Job back and tells you if one is still enabled. Enable the ones you want in the console afterwards ([which ones](#jobs-which-to-enable)), or run the script with `--enable` to create them enabled:
+**`GuardianHousekeeping` is created enabled.** It is the only thing that expires pending approvals, rotates the audit list, reaps old memory rows and watches for stalled runs, so an install without it
+runs none of that and the audit list grows without limit. Add `--no-housekeeping` to create it disabled (then run `!GuardianHousekeeping` by hand, and expect a WARN from the health check).
+**Every other Job is created disabled**, so nothing else runs before you choose. A Job is disabled with its `forceDisable` setting, the one the console's own *Disable* action sets (the pack's job guard uses the same field);
+the script reads each Job back and tells you if one is still enabled. Enable the others in the console afterwards ([which ones](#jobs-which-to-enable)), or run the script with `--enable` to create them enabled:
 `--enable` leaves **`GuardianIntakeSweep` disabled** (it reads the incident queue with a model on every run); add `--enable-intake-sweep` for that one too.
-It is safe to run again: it updates a Job it already created, never duplicates one, and keeps the on/off state of a Job that exists unless you give `--enable`.
+It is safe to run again: it updates a Job it already created, never duplicates one, and keeps the on/off state of a Job that exists (a housekeeping Job you disabled stays disabled) unless you give `--enable`.
 
 Or create them by hand (**Jobs** > **New Job** > Time triggered; recurring; **close previous run** on); the same settings are in `tools/jobs/job-*.json`:
 
@@ -185,11 +187,11 @@ types of its own, **Guardian Agent Run** and **Guardian Eval Case**, which never
 
 ### Jobs: which to enable
 
-All six are created disabled. Enable in the console (**Jobs**, select the Job, enable it) when you are ready:
+`create_jobs.py` creates `GuardianHousekeeping` enabled and the other five disabled. If you created the Jobs by hand, or with `--no-housekeeping`, enable `GuardianHousekeeping` in the console (**Jobs**, select the Job, enable it); enable the others when you are ready:
 
 | Job | What it does | Enable? |
 |---|---|---|
-| `GuardianHousekeeping` (hourly) | Consolidates audit rows, rotates `guardian_audit`, expires old approvals and memory, re-arms or stops a stalled run. No model call | **Yes**, once the model works |
+| `GuardianHousekeeping` (hourly) | Consolidates audit rows, rotates `guardian_audit`, expires old approvals and memory, re-arms or stops a stalled run. No model call | **Yes**: created enabled by `create_jobs.py`; the health check warns while it is off |
 | `GuardianModelAdaptation` (daily) | Measures the model (`!guardian-probe-model`) and saves its profile. A few small model calls a day | **Yes** for a self-hosted or private model; optional for a catalogued cloud model |
 | `GuardianCaseCapture` (every 4 hours) | Stores one memory row for each closed incident that has a verdict. No model call | Optional |
 | `GuardianEvalHarvest` (daily), `GuardianEvalScore` (hourly) | Build and score an evaluation set from closed incidents | Only if you run evaluations |
@@ -234,7 +236,7 @@ Work through these in order. Each line says what a good result looks like.
 
 1. **`!GuardianHealthCheck`** in the Playground. It checks that the package is complete, the Lists agree, the model provider is set up and answers, the core scripts run, the Core REST API instance works and the tool chokepoint enforces the lists. It writes nothing
    and makes at most a few tiny model calls. **A good result:** the last line reads `Overall: PASS -- N PASS, 0 WARN, 0 FAIL` (SKIP lines are fine). Before the model instance exists (step 1 above) you will see FAIL lines for the provider and the model:
-   that is expected. A WARN such as *a Job is enabled* is information. Every WARN and FAIL has a likely cause and a fix in the report.
+   that is expected. A WARN that `GuardianHousekeeping` is disabled or missing is not information: enable the Job (see [which to enable](#jobs-which-to-enable)). Every WARN and FAIL has a likely cause and a fix in the report.
 2. **`!guardian-model`**: the live provider, deployment (model), size class and budgets. **Good:** the provider and model you configured, and exactly one provider enabled.
 3. **A test incident, start to finish.** Create an incident of type **Guardian Agent Run** (**Incidents > New Incident**) and click **Investigate** if it sits in *Pending* (it never starts by itself); or create an incident of your own type
    with the playbook attached (step 3 above). **Good:**
@@ -281,7 +283,7 @@ unchanged and nothing uses the new mode until you attach it. How it works, its l
 
 ## Upgrading
 
-Install the new pack (method A, B or C, or repeat D), run `tools/create_jobs.py` again (a Job that exists keeps its on/off state) and `!GuardianBootstrap`, and keep your runtime lists (memory, audit, model profile): a pack install does not delete them.
+Install the new pack (method A, B or C, or repeat D), run `tools/create_jobs.py` again (a Job that exists keeps its on/off state, so enable `GuardianHousekeeping` yourself if an earlier version created it disabled; the health check warns until you do) and `!GuardianBootstrap`, and keep your runtime lists (memory, audit, model profile): a pack install does not delete them.
 Then run `!GuardianHealthCheck`.
 
 ## If something goes wrong

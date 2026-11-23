@@ -26,13 +26,17 @@ autonomous intake, approving actions, toggling autonomy, and the emergency kill-
   ```bash
   bash scripts/deploy.sh          # pack-zip upload + scripts/deploy_jobs.py (REST job create)
   ```
+  `deploy_jobs.py` creates `GuardianHousekeeping` **enabled** (it is the only thing that expires approvals, rotates the audit list,
+  reaps memory and watches for stalled runs; `--no-housekeeping` creates it disabled) and the other Jobs disabled; a Job that already
+  exists keeps its on/off state.
   Re-run `deploy.sh` for any content change — pack-installed items are `system:true` and can't be
   edited item-by-item.
 - **Manual install (no `demisto-sdk`):** Settings → Integrations → **Upload pack** → select
   `Guardian.zip` from the release bundle. Every integration and script in it is a unified YAML, so
   nothing needs building. The upload installs everything **except the Jobs** — XSOAR 6 does not
   create Jobs from a pack upload — so create these six by hand on the Jobs page (time-triggered,
-  recurring; the settings for each are in the pack's `Jobs/job-*.json`, including `closePrevRun: true`):
+  recurring; the settings for each are in the pack's `Jobs/job-*.json`, including `closePrevRun: true`). **Enable
+  `GuardianHousekeeping`** (the script does it for you; by hand you do it on the Jobs page), and leave the others off until the model works:
 
   | Job | Incident type | Playbook | Every |
   |---|---|---|---|
@@ -385,8 +389,9 @@ blocked (including pre-approved/autonomous ones).
   in the UI — one-time.)
 - **Audit:** every tool call is an immutable row in `guardian_audit` + a War Room entry (redacted at
   capture). The audit and approvals Lists are protected — the agent cannot rewrite them.
-- **Housekeeping** (hourly `GuardianHousekeeping` Job): reaps stale approvals + expired memory, rotates
-  audit, and **re-arms or reaps stalled agent runs** (a run stuck with no tick progress).
+- **Housekeeping** (hourly `GuardianHousekeeping` Job, **created enabled** by `deploy_jobs.py`): reaps stale approvals + expired memory, rotates
+  audit, and **re-arms or reaps stalled agent runs** (a run stuck with no tick progress). Nothing else does this, so
+  `!GuardianHealthCheck` warns when the Job is disabled or missing; until it is enabled, run `!GuardianHousekeeping` by hand.
 - **Job safety:** `GuardianJobGuard` auto-disables a Job after repeated failures and won't start a run
   while the kill-switch is on.
 

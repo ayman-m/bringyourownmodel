@@ -29,11 +29,11 @@ allowlist.
 ## What it checks
 ---
 
-1. **Package content.** The automations, playbooks, Lists, issue fields, issue types and layouts the pack ships, compared with the tenant by name: one search per kind, no loop. A missing item is a FAIL, an extra `Guardian*` item is a WARN (an older version, a copy or your own). A search the tenant answers in a shape this check does not know is a WARN ("unverified"), never a false FAIL.
+1. **Package content.** The automations, playbooks, Lists, issue fields, issue types and layouts the pack ships, compared with the tenant by name: one search per kind, no loop. A missing item is a FAIL, an extra `Guardian*` item is a WARN (an older version, a copy or your own). A search the tenant answers in a shape this check does not know is a WARN ("unverified"), never a false FAIL. Jobs are checked too: a Guardian Job that is missing is a FAIL, and `GuardianHousekeeping` that is missing or disabled is a WARN, because nothing else expires approvals, rotates the audit list, reaps memory or watches for stalled runs (the other Jobs that are enabled are only listed; `GuardianIntakeSweep` is named because it uses the model on a schedule). The Cortex platform package has no Jobs: it is reported as "not in this edition", with one WARN that `!GuardianHousekeeping` must be run by hand. A `guardian_audit` List over 256 KB is a WARN whether or not the Job exists.
 2. **Lists valid.** Every JSON control List parses and is the List's own content (not a pasted pack file with an `id`/`name`/`version`/`data` wrapper). They agree with one another: the settings, policy, preapproved, allowlist and denylist have their required keys; no command is both allowed and denied; every route names an enabled skill; every skill in the index has its List; the models in `guardian_model_routing` are in `guardian_model_catalog` (a WARN when not).
    The XQL templates are checked for well-formedness (name, parameters, query; every `{placeholder}` is a declared parameter).
 3. **Integrations.** Exactly one Guardian model provider instance is enabled (none is a FAIL, more than one a WARN), its `lastError` is empty, the pack's provider integrations are uploaded, and the Core REST API integration instance with "Use tenant" is present and enabled (a FAIL when not: verdict fields and notes cannot be written). The `xdr-xql-generic-query` command must exist (a WARN when absent: `GuardianXQL` is unavailable).
-4. **Model.** `GuardianModelProfileCheck` runs with `read_only=true` (size, input and tool budgets, turn limit; a WARN when the run uses a smaller size than the catalogue gives the model). Then one `guardian-llm-chat` call with a tiny prompt asking for the word OK (latency, tokens, cost from `guardian_pricing`), and, with `test_routing`, one call per distinct routed model. `MODEL_NOT_AVAILABLE:` is a FAIL, `MODEL_SELECTION_UNSUPPORTED:` a WARN. The total cost of the check is shown. The `guardian-llm-chat` contract has no max-tokens argument, so the prompt is what keeps the answers short; the calls are not added to the cost ledger.
+4. **Model.** `GuardianModelProfileCheck` runs with `read_only=true` (size, input and tool budgets, turn limit; a WARN when the run uses a smaller size than the catalogue gives the model, when the size class is only the default (the catalogue gives none and no override or `model_tier` setting sets one), and when the profile carries a warning such as a stale measurement or no tool support). Then one `guardian-llm-chat` call with a tiny prompt asking for the word OK (latency, tokens, cost from `guardian_pricing`), and, with `test_routing`, one call per distinct routed model. `MODEL_NOT_AVAILABLE:` is a FAIL, `MODEL_SELECTION_UNSUPPORTED:` a WARN. The total cost of the check is shown. The `guardian-llm-chat` contract has no max-tokens argument, so the prompt is what keeps the answers short; the calls are not added to the cost ledger.
 5. **Core scripts.** Run through `executeCommand`: `GuardianKillSwitchCheck` (the kill switch on is a WARN), `GuardianJobGuardCheck`, `GuardianIssueRoute` (only inside an issue), `GuardianSkillRead name=cortex_triage summary_only=true`, `GuardianPromptBuilder summary_only=true`, `GuardianModelChoice stage=triage`, and `GuardianIssueDuplicateCheck` (only inside an issue). The memory List is checked by reading it with `getList` (the `GuardianMemory` search would update hit counts, remove expired rows and could create the List).  `GuardianXQL template=list` runs (read-only); the one query runs only with `include_xql=true`.
 6. **Security gate.** Through `GuardianToolBridge`, exactly the way the reasoning loop calls it: `GuardianSkillRead` must come back with `status=ok`, and the denylisted `GuardianModelChoice` must come back with `status=denied`. The verdict is the bridge's own `status`, never a keyword in its text. If either is wrong, the check says the tool chokepoint is not enforcing the lists. With the kill switch on the bridge answers `halted` before it reads the lists: that is a WARN and the lists are not tested. The probe is `GuardianModelChoice` because it is on the plain denylist and harmless if the gate ever failed (it reads one List, writes its own context key and one audit row).
 7. **Summary.** The overall status, the counts, every WARN and FAIL with its fix in the order to do them, the model cost and the time taken. If the run reaches 200 seconds it stops starting new work, marks the rest SKIP ("time budget") and still returns the report.
@@ -79,7 +79,7 @@ A tenant that works, with an extra automation, a routed model that is not in the
 ```
 # Guardian health check (Cortex platform)
 
-**Overall: WARN** -- 29 PASS, 3 WARN, 0 FAIL, 3 SKIP
+**Overall: WARN** -- 30 PASS, 4 WARN, 0 FAIL, 4 SKIP
 
 ## 1. Package content
 - PASS Automations: all 81 present
@@ -91,6 +91,11 @@ A tenant that works, with an extra automation, a routed model that is not in the
 - PASS Issue fields: all 15 present
 - PASS Issue types: all 2 present
 - PASS Layouts: all 2 present
+- SKIP Jobs: not in this edition: neither it nor the playbooks that only a Job runs installed with it is on this tenant
+- WARN Jobs enabled: this edition has no scheduled housekeeping, so nothing expires pending approvals, rotates the audit list, reaps old memory rows or watches for stalled runs unless someone runs !GuardianHousekeeping by hand
+    - Likely cause: This edition has no Jobs, so nothing runs GuardianHousekeeping on a schedule: approvals are expired, the audit list rotated, old memory rows reaped and stalled runs re-armed or stopped only when someone runs it.
+    - Fix: Run !GuardianHousekeeping by hand (from the Playground or an issue's War Room): monthly, weekly on a busy tenant, and whenever this check warns that guardian_audit is large.
+- PASS Audit list size: guardian_audit holds 12 KB
 
 ## 2. Lists valid
 - PASS JSON control lists: 16 of 16 parse and are the lists' own content
@@ -135,9 +140,10 @@ A tenant that works, with an extra automation, a routed model that is not in the
 - PASS Denylisted script is denied: GuardianModelChoice came back status=denied and was not run
 
 ## 7. Summary
-- Overall: **WARN**. 29 PASS, 3 WARN, 0 FAIL, 3 SKIP.
+- Overall: **WARN**. 30 PASS, 4 WARN, 0 FAIL, 4 SKIP.
 - To fix, in this order:
     - WARN Automations (extra): If it is a leftover of an older version, delete it; if it is yours, ignore this line.
+    - WARN Jobs enabled: Run !GuardianHousekeeping by hand (from the Playground or an issue's War Room): monthly, weekly on a busy tenant, and whenever this check warns that guardian_audit is large.
     - WARN Routing models in the catalogue: Add the model to the catalogue (edit the pack's guardian_model_catalog file and upload it again) or probe it with !guardian-probe-model.
     - WARN XQL query command: Add and enable the Cortex Core - XQL Query Engine (or Cortex XDR) integration instance if you want telemetry lookups; otherwise ignore this line.
 - Model calls: 3, total model cost >= $0.00001 (a model is not in guardian_pricing). Time taken: 4.2 s.

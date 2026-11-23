@@ -230,7 +230,7 @@ def test_the_adaptation_playbook_probes_then_saves_then_closes_and_halts_on_the_
     order, cur = [], pb["starttaskid"]
     while True:  # the default path from start to the end
         nxt = tasks[cur].get("nexttasks") or {}
-        ids = nxt.get("#none#") or nxt.get("#default#") or []
+        ids = nxt.get("#none#") or nxt.get("proceed") or nxt.get("#default#") or []
         if not ids:
             break
         cur = ids[0]
@@ -243,9 +243,9 @@ def test_the_adaptation_playbook_probes_then_saves_then_closes_and_halts_on_the_
             assert task.get("continueonerror") is True, tid
     cond = tasks["2"]
     op = cond["conditions"][0]["condition"][0][0]
-    assert op["left"]["value"]["simple"] == "Guardian.Preflight.KillSwitch.proceed"
-    assert op["right"]["value"]["simple"] == "false"  # halts only on an explicit "false"
-    assert tasks[cond["nexttasks"]["halted"][0]]["type"] == "title"
+    assert op["left"]["value"] == {"simple": "Guardian.Preflight.KillSwitch.proceed"} and op["left"]["iscontext"] is True
+    assert op["right"]["value"]["simple"] == "true"  # proceeds only on an explicit "true"; a failed check halts too
+    assert tasks[cond["nexttasks"]["#default#"][0]]["type"] == "title"
     # no agent loop and no model session in this playbook
     assert not any("ReasoningTick" in str(t["task"].get("script")) for t in tasks.values())
 

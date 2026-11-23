@@ -55,5 +55,6 @@ esac
 
 # Jobs are NOT created by the pack-zip upload above on XSOAR 6.14.0 (skill
 # gotcha #23) — deliver them via the REST API (idempotent upsert-by-name).
-# (deploy_jobs.py creates Jobs disabled unless told otherwise; a development deploy keeps them scheduled)
-python3 scripts/deploy_jobs.py --enable --enable-intake-sweep
+# (deploy_jobs.py creates GuardianHousekeeping enabled and the other Jobs disabled, and keeps the state of a Job that exists: a deploy
+# never switches a Job back on that was switched off; add --enable, or enable it in the console, when you want one on)
+python3 scripts/deploy_jobs.py
