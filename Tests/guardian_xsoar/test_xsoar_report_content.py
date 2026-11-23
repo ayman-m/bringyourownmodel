@@ -84,7 +84,8 @@ def test_no_other_playbook_builds_a_report():
     for path in PLAYBOOKS.glob("playbook-*.yml"):
         doc = yaml.safe_load(path.read_text())
         count = sum(1 for t in doc["tasks"].values() if t["task"].get("script") == "GuardianReportBuild")
-        assert count == (1 if doc["name"] in (LOOP, PARENT) else 0), doc["name"]
+        # the no-scheduling copy of the parent playbook is the parent with a different session task: it builds the report too
+        assert count == (1 if doc["name"] in (LOOP, PARENT, PARENT + " (no scheduling)") else 0), doc["name"]
 
 
 # --- the script, its Lists and the settings --------------------------------------------------------------------------
@@ -104,10 +105,16 @@ def test_the_script_is_well_formed():
     assert doc["marketplaces"] == ["xsoar"] and doc["subtype"] == "python3" and doc["system"] is False and doc["tags"] == []
     assert doc["dockerimage"].startswith("demisto/python3:") and doc["fromversion"] == "6.10.0"
     assert {o["contextPath"] for o in doc["outputs"]} == {"Guardian.Report." + k for k in (
-        "v", "run_id", "tick", "fingerprint", "generated_at", "model", "calls", "tokens", "cost_usd", "seconds", "report", "refs", "errors")}
+        "v", "run_id", "tick", "fingerprint", "generated_at", "model", "calls", "tokens", "cost_usd", "seconds", "report", "refs", "errors",
+        "attack_corrections", "timeline_from_alert", "verdict_techniques")}
     assert (folder / "README.md").exists() and (folder / "GuardianReportBuild_test.py").exists()
     source = (folder / "GuardianReportBuild.py").read_text()
     assert source.count("# <GUARDIAN_COMMON_INJECT>") == 1 and source.count("# </GUARDIAN_COMMON>") == 1
+    assert source.count("# <ATTACK_TABLE>") == 1 and source.count("# </ATTACK_TABLE>") == 1  # the block scripts/build_attack_table.py rewrites
+    block = source.split("# </ATTACK_TABLE>")[0]
+    readme = (folder / "README.md").read_text()
+    for needed in ("The MITRE Corporation", "hereby grants you a non-exclusive, royalty-free license"):  # MITRE's licence travels with every copy
+        assert needed in block and needed in readme
 
 
 def test_the_prompt_list_and_the_settings_ship_in_the_pack_style():
@@ -131,6 +138,8 @@ def test_the_script_and_the_page_use_the_same_enums_caps_and_tactics():
     assert set(build.GUARDIAN_REPORT_VERDICTS) == set(page.VERDICT_COLOR)
     assert build.GUARDIAN_REPORT_TACTICS == page.TACTIC_FULL and build.GUARDIAN_REPORT_TACTIC_ALIAS == page._TACTIC_ALIAS
     assert build.GUARDIAN_REPORT_ID_PATTERN.pattern == page._ID.pattern
+    assert build.GUARDIAN_REPORT_ALERT_SOURCE == page.ALERT_SOURCE
+    assert len(page.TACTICS) == len(page.TACTIC_FULL) == 15 and "Stealth" in build.GUARDIAN_REPORT_TACTICS
     assert build.GUARDIAN_REPORT_ETYPES == tuple(page.ETAG) and set(page.TYPE_COL) == set(build.GUARDIAN_REPORT_ETYPES)
     assert set(page.REL_LABEL) == set(page.REL_PASSIVE) == set(build.GUARDIAN_REPORT_RELS)
     assert build.GUARDIAN_REPORT_MAX_EVIDENCE <= page.MAX_REFS
@@ -204,13 +213,9 @@ def test_no_two_sections_of_the_guardian_tab_overlap_and_the_rest_is_unchanged_i
     assert len(ids) == len(set(ids))
 
 
-def test_the_two_wrapper_scripts_are_listed_in_the_health_check_and_xsoar_only():
-    import re
-
+def test_the_two_wrapper_scripts_are_listed_in_the_health_check_and_ship_in_both_editions():
     source = (SCRIPTS / "GuardianHealthCheck" / "GuardianHealthCheck.py").read_text()
     for name in ("GuardianLayoutAssessmentStory", "GuardianLayoutAssessmentFindings"):
         assert '"{}"'.format(name) in source
         assert yaml.safe_load((SCRIPTS / name / (name + ".yml")).read_text())["tags"] == ["dynamic-section"]
-        assert not (ROOT / "Packs" / "GuardianXSIAM" / "Scripts" / name).exists()
-    contract = (ROOT / "scripts" / "test_layout_contract.py").read_text()
-    assert re.search(r"XSOAR_ONLY = \{[^}]*GuardianLayoutAssessmentStory[^}]*GuardianLayoutAssessmentFindings", contract)
+        assert (ROOT / "Packs" / "GuardianXSIAM" / "Scripts" / name).is_dir()

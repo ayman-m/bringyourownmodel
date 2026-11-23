@@ -1491,6 +1491,29 @@ def test_run_execute_failure_scrubs_secret_from_error(monkeypatch):
     assert len(audit["calls"]) == 1
 
 
+# a token-shaped fake, split so that secret scanners do not flag it
+FAKE_SK = "sk-SECRET123" "ABCDEFGHIJK"
+
+
+def test_run_error_audit_row_carries_the_scrubbed_capped_error(monkeypatch):
+    secret_error = "invalid api_key '" + FAKE_SK + "'; password=hunter2 rejected\n" + "x" * 900
+    audit = _install_gates(monkeypatch, policy={"ip": "allow"}, command_handlers={"ip": _error_handler(secret_error)})
+
+    gtb.guardian_tool_bridge_run("ip", {"ip": "9.9.9.9"})
+
+    error = audit["calls"][0]["detail"]["error"]
+    assert error.startswith("invalid api_key") and len(error) <= gtb.GUARDIAN_BRIDGE_AUDIT_ERROR_MAX_CHARS == 300
+    assert FAKE_SK not in error and "hunter2" not in error and "\n" not in error
+
+
+def test_run_audit_row_of_a_successful_or_denied_call_has_no_error(monkeypatch):
+    audit = _install_gates(monkeypatch, policy={"ip": "allow"}, command_handlers={"ip": _ok_handler({"a": 1})})
+    gtb.guardian_tool_bridge_run("ip", {"ip": "9.9.9.9"})
+    gtb.guardian_tool_bridge_run("notOnTheAllowlistAnywhere", {"x": "1"})  # denied
+    assert [c["status"] for c in audit["calls"]] == ["ok", "denied"]
+    assert all(c["detail"].get("error") is None for c in audit["calls"])
+
+
 def test_main_secret_in_error_absent_from_readable_output(monkeypatch):
     """Same scenario as above, but exercised through `main()` end-to-end --
     confirms the scrub also reaches the War Room `readable_output` and
@@ -2174,6 +2197,7 @@ def test_require_approval_creates_ledger_row_and_does_not_execute(monkeypatch):
     assert len(audit["notes"]) == 1
     assert approval_id in audit["notes"][0]["entries"][0]["Contents"]
     assert "guardian-approval" in audit["notes"][0]["entries"][0]["Tags"]
+    assert audit["notes"][0]["entries"][0]["IgnoreAutoExtract"] is True
 
     # exactly one audit row for the pending_approval decision itself
     assert len(audit["calls"]) == 1
@@ -3866,6 +3890,104 @@ def test_run_dispatches_a_list_argument_of_a_guardian_script_unchanged(monkeypat
     gtb.guardian_tool_bridge_run("GuardianSkillRead", {"names": ["a", "b"]})
 
     assert seen == [{"names": ["a", "b"]}]
+
+
+# --- a read by id drops the field list ----------------------------------------
+
+
+def test_id_read_drops_populate_fields_from_get_incidents():
+    original = {"id": "123", "populateFields": "id,name,type,severity,status,owner,created,dueDate"}
+    args, dropped = gtb.guardian_bridge_normalize_id_read_args("getIncidents", original)
+    assert (args, dropped) == ({"id": "123"}, ["populateFields"])
+    assert "populateFields" in original  # the caller's arguments are not changed
+
+
+def test_id_read_keeps_populate_fields_when_listing():
+    for original in ({"populateFields": "id,name"}, {"id": "", "populateFields": "id,name"}, {"id": "  ", "populateFields": "x"},
+                     {"status": "1", "level": "4", "populateFields": "id,name"}, {"id": "1,2", "populateFields": "id,name"}):
+        args, dropped = gtb.guardian_bridge_normalize_id_read_args("getIncidents", original)
+        assert args is original and dropped == []
+
+
+def test_id_read_leaves_other_arguments_and_other_tools_alone():
+    original = {"id": "123", "size": "5", "populateFields": "id"}
+    args, dropped = gtb.guardian_bridge_normalize_id_read_args("getIncidents", original)
+    assert args == {"id": "123", "size": "5"} and dropped == ["populateFields"]
+    same = {"id": "123", "populateFields": "id"}
+    for tool in ("SearchIncidentsV2", "getEntries", "setIncident", "GuardianSkillRead"):
+        assert gtb.guardian_bridge_normalize_id_read_args(tool, same) == (same, [])
+    only_id = {"id": "123"}
+    assert gtb.guardian_bridge_normalize_id_read_args("getIncidents", only_id) == (only_id, [])
+
+
+def test_id_read_tolerates_arguments_that_are_not_a_dict():
+    assert gtb.guardian_bridge_normalize_id_read_args("getIncidents", None) == (None, [])
+    assert gtb.guardian_bridge_normalize_id_read_args("getIncidents", "text") == ("text", [])
+
+
+def test_run_dispatches_get_incidents_by_id_without_the_field_list_and_audits_it(monkeypatch):
+    seen = []
+
+    def handler(args):
+        seen.append(args)
+        return [{"Type": 1, "Contents": [{"id": "123"}]}]
+
+    audit = _install_gates(
+        monkeypatch,
+        allowlist={"commands": ["getIncidents"]},
+        command_handlers={"getIncidents": handler},
+    )
+
+    result = gtb.guardian_tool_bridge_run("getIncidents", {"id": "123", "populateFields": ["id", "name", "dueDate"]})
+
+    assert result["data"]["tool_result"]["status"] == "ok"
+    assert seen == [{"id": "123"}]
+    assert len(audit["calls"]) == 1
+    assert audit["calls"][0]["detail"]["args_dropped"] == ["populateFields"]
+    assert "populateFields" not in audit["calls"][0]["target"]
+
+
+def test_run_keeps_the_field_list_when_the_id_is_a_list_of_several(monkeypatch):
+    seen = []
+    audit = _install_gates(
+        monkeypatch,
+        allowlist={"commands": ["getIncidents"]},
+        command_handlers={"getIncidents": lambda args: seen.append(args) or [{"Type": 1, "Contents": []}]},
+    )
+
+    gtb.guardian_tool_bridge_run("getIncidents", {"id": ["1", "2"], "populateFields": ["id", "name"]})
+
+    assert seen == [{"id": "1,2", "populateFields": "id,name"}]
+    assert "args_dropped" not in audit["calls"][0]["detail"]
+
+
+def test_run_keeps_the_field_list_of_a_listing_and_adds_no_audit_note(monkeypatch):
+    seen = []
+
+    def handler(args):
+        seen.append(args)
+        return [{"Type": 1, "Contents": []}]
+
+    audit = _install_gates(
+        monkeypatch,
+        allowlist={"commands": ["getIncidents"]},
+        command_handlers={"getIncidents": handler},
+    )
+
+    gtb.guardian_tool_bridge_run("getIncidents", {"status": "1", "level": "4", "populateFields": "id,name"})
+
+    assert seen == [{"status": "1", "level": "4", "populateFields": "id,name"}]
+    assert "args_dropped" not in audit["calls"][0]["detail"]
+
+
+def test_run_does_not_let_the_id_read_rule_reach_a_denied_or_unlisted_tool(monkeypatch):
+    executed = []
+    audit = _install_gates(monkeypatch, allowlist={"commands": ["domain"]}, command_handlers={"getIncidents": lambda a: executed.append(a)})
+
+    result = gtb.guardian_tool_bridge_run("getIncidents", {"id": "123", "populateFields": "id"})
+
+    assert result["data"]["tool_result"]["status"] == "denied" and executed == []
+    assert audit["calls"][0]["detail"]["args_dropped"] == ["populateFields"]  # the note is on the row, the call still did not run
 
 
 def test_run_denylist_sees_a_flattened_listname(monkeypatch):

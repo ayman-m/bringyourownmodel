@@ -1,0 +1,255 @@
+id: Guardian Session (no scheduling)
+version: -1
+name: Guardian Session (no scheduling)
+description: 'A Guardian model session without command polling, as a sub-playbook. It takes the arguments of GuardianReasoningTick
+  and is meant to replace a GuardianReasoningTick task: it resets the stored copy of the session state, repeats ''Guardian
+  Session Turn (no scheduling)'' with a 15 s pause (each pass is one model turn, at most 100 passes) until the session is
+  done, stopped or in error, then publishes the final state into Guardian.Loop in the incident context and verifies it landed,
+  so the tasks after it read Guardian.Loop as they do after the tick. It does not clear the old Guardian.Loop; the calling
+  playbook does that before it.'
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: bda62950-9c6d-40e6-9a9a-22d807861067
+    type: start
+    task:
+      id: bda62950-9c6d-40e6-9a9a-22d807861067
+      version: -1
+      name: ''
+      iscommand: false
+      brand: ''
+      description: ''
+    nexttasks:
+      '#none#':
+      - '20'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+  '20':
+    id: '20'
+    taskid: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+    type: regular
+    task:
+      id: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+      version: -1
+      name: Reset the stored session state
+      description: Empties the List copy of the session state of this incident (guardian_loopstate_<incident id>), so that
+        a new session does not resume an earlier one. The context copy is cleared before this task.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: reset
+    nexttasks:
+      '#none#':
+      - '1'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '1':
+    id: '1'
+    taskid: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+    type: playbook
+    task:
+      id: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+      version: -1
+      name: Run the session in a loop
+      description: Repeats 'Guardian Session Turn (no scheduling)' until the session has ended. The exit condition reads the
+        incident's own context.
+      playbookName: Guardian Session Turn (no scheduling)
+      type: playbook
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '21'
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${inputs.skill}
+      scope_to_incident:
+        simple: ${inputs.scope_to_incident}
+      use_prebuilt:
+        simple: ${inputs.use_prebuilt}
+      assessment_mode:
+        simple: ${inputs.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: ${inputs.continue_run_totals}
+    separatecontext: false
+    continueonerror: false
+    loop:
+      iscommand: false
+      exitCondition: ''
+      wait: 15
+      max: 100
+      builtincondition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: stopped
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: error
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.step.continue
+            iscontext: true
+          right:
+            value:
+              simple: 'false'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 400
+        }
+      }
+  '21':
+    id: '21'
+    taskid: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+    type: regular
+    task:
+      id: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+      version: -1
+      name: Publish the final session state
+      description: Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server
+        (up to three attempts, 5 s apart), so that layouts and later tasks see the finished session even if the last turn's
+        context write was lost.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: publish
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '2':
+    id: '2'
+    taskid: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+    type: title
+    task:
+      id: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+      version: -1
+      name: Done
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 385,
+        "width": 380,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: prompt
+  value: {}
+  required: false
+  description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
+    stored session.
+  playbookInputQuery: null
+- key: skill
+  value: {}
+  required: false
+  description: Optional skill name for the session (see guardian_skills_index).
+  playbookInputQuery: null
+- key: scope_to_incident
+  value: {}
+  required: false
+  description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
+    refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
+  playbookInputQuery: null
+- key: assessment_mode
+  value: {}
+  required: false
+  description: 'Optional: triage or verdict. Passed to the reasoning script as it is.'
+  playbookInputQuery: null
+- key: max_ticks
+  value: {}
+  required: false
+  description: 'Optional: the turn limit of the session. Empty uses the model size''s default.'
+  playbookInputQuery: null
+- key: continue_run_totals
+  value: {}
+  required: false
+  description: 'true: the session continues the incident''s run totals (ticks, cost, tool activity) instead of starting them
+    at zero. Used for an investigation session that follows a triage session on the same incident.'
+  playbookInputQuery: null
+- key: use_prebuilt
+  value: {}
+  required: false
+  description: GuardianAgentLoop sets this to true because its earlier tasks build the system prompt and the tool list. These
+    playbooks have no such tasks, so the first turn builds them itself (false). Leave it false.
+  playbookInputQuery: null
+outputs:
+- contextPath: Guardian.Step
+  description: 'The last pass''s result: run_id, status, turns_run, continue, reason and elapsed_seconds.'
+  type: unknown
+fromversion: 6.10.0
+marketplaces:
+- xsoar

@@ -290,6 +290,28 @@ script:
     - contextPath: Guardian.LLM.Completion.usage.cached_tokens
       description: Cached prompt-token count, when the provider reports one (e.g. OpenAI prompt_tokens_details.cached_tokens); null otherwise.
       type: Number
+  - name: guardian-foundry-list-models
+    description: >-
+      Lists the deployments of this Foundry resource (GET <resource>/openai/deployments). Their names are what the Model
+      field and the guardian_model_routing list need. Read-only. A resource without that route is reported as such; it is
+      not an error.
+    arguments: []
+    outputs:
+    - contextPath: GuardianFoundry.Deployment.name
+      description: Deployment name (the value to enter in the Model field and in guardian_model_routing).
+      type: String
+    - contextPath: GuardianFoundry.Deployment.model
+      description: The model the deployment serves.
+      type: String
+    - contextPath: GuardianFoundry.Deployment.status
+      description: Provisioning status of the deployment, for example succeeded.
+      type: String
+    - contextPath: GuardianFoundry.Deployment.scale_type
+      description: Scale type of the deployment, for example standard.
+      type: String
+    - contextPath: GuardianFoundry.Deployment.configured
+      description: True for the deployment named in this instance's Model field.
+      type: Boolean
 fromversion: 6.10.0
 marketplaces:
 - xsoar

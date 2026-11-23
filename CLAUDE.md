@@ -5,12 +5,13 @@ Bring-Your-Own-Model LLM that selects native platform commands as tools, investi
 Every action passes one security chokepoint (`GuardianToolBridge`): kill-switch, denylist, allowlist (default-deny),
 policy tier, human approval (or a narrow pre-approved class), run, audit.
 
-Two editions, kept apart:
+Three editions from two source folders, kept apart:
 
 | Edition | Content | Docs |
 |---|---|---|
 | Cortex XSOAR 6 | `Packs/Guardian` | `docs/xsoar/` |
-| Cortex platform | `Packs/GuardianXSIAM` | `docs/cortex-platform/` |
+| Cortex XSIAM | `Packs/GuardianXSIAM` (everything) | `docs/xsiam/` |
+| Cortex platform | a subset of `Packs/GuardianXSIAM`, cut by `scripts/build_release.py` | `docs/cortex-platform/` |
 
 Start with `README.md`, `docs/INSTALL.md` and `docs/OPERATOR_RUNBOOK.md`.
 

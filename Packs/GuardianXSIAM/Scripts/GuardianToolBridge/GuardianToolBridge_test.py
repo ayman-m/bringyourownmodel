@@ -1491,6 +1491,29 @@ def test_run_execute_failure_scrubs_secret_from_error(monkeypatch):
     assert len(audit["calls"]) == 1
 
 
+# a token-shaped fake, split so that secret scanners do not flag it
+FAKE_SK = "sk-SECRET123" "ABCDEFGHIJK"
+
+
+def test_run_error_audit_row_carries_the_scrubbed_capped_error(monkeypatch):
+    secret_error = "invalid api_key '" + FAKE_SK + "'; password=hunter2 rejected\n" + "x" * 900
+    audit = _install_gates(monkeypatch, policy={"ip": "allow"}, command_handlers={"ip": _error_handler(secret_error)})
+
+    gtb.guardian_tool_bridge_run("ip", {"ip": "9.9.9.9"})
+
+    error = audit["calls"][0]["detail"]["error"]
+    assert error.startswith("invalid api_key") and len(error) <= gtb.GUARDIAN_BRIDGE_AUDIT_ERROR_MAX_CHARS == 300
+    assert FAKE_SK not in error and "hunter2" not in error and "\n" not in error
+
+
+def test_run_audit_row_of_a_successful_or_denied_call_has_no_error(monkeypatch):
+    audit = _install_gates(monkeypatch, policy={"ip": "allow"}, command_handlers={"ip": _ok_handler({"a": 1})})
+    gtb.guardian_tool_bridge_run("ip", {"ip": "9.9.9.9"})
+    gtb.guardian_tool_bridge_run("notOnTheAllowlistAnywhere", {"x": "1"})  # denied
+    assert [c["status"] for c in audit["calls"]] == ["ok", "denied"]
+    assert all(c["detail"].get("error") is None for c in audit["calls"])
+
+
 def test_main_secret_in_error_absent_from_readable_output(monkeypatch):
     """Same scenario as above, but exercised through `main()` end-to-end --
     confirms the scrub also reaches the War Room `readable_output` and
@@ -2164,6 +2187,7 @@ def test_require_approval_creates_ledger_row_and_does_not_execute(monkeypatch):
     assert len(audit["notes"]) == 1
     assert approval_id in audit["notes"][0]["entries"][0]["Contents"]
     assert "guardian-approval" in audit["notes"][0]["entries"][0]["Tags"]
+    assert audit["notes"][0]["entries"][0]["IgnoreAutoExtract"] is True
 
     # exactly one audit row for the pending_approval decision itself
     assert len(audit["calls"]) == 1
@@ -3962,3 +3986,82 @@ def test_run_read_only_spl_in_a_list_query_is_dispatched_as_text(monkeypatch):
 
     assert result["data"]["tool_result"]["status"] == "ok"
     assert executed == [{"query": "index=notable | head 5"}]
+
+
+# --- a tenant with no runtime allowlist (the Cortex platform has no SOC Agent layout to create one) ----------------------
+
+NO_RUNTIME_LIST = {"guardian_tool_allowlist_runtime": "Item not found (8) on list [guardian_tool_allowlist_runtime]"}
+
+
+def test_without_a_runtime_allowlist_the_static_allowlist_decides(monkeypatch):
+    ran = []
+    audit = _install_gates(
+        monkeypatch,
+        allowlist={"commands": ["ip", "getList"]},
+        list_errors=dict(NO_RUNTIME_LIST),
+        policy={"ip": "allow", "getList": "allow"},
+        command_handlers={"ip": lambda args: ran.append(args) or [{"Type": 1, "Contents": {"ok": 1}}]},
+    )
+    assert gtb.guardian_bridge_check_allowlist("ip")["data"] == {"on_allowlist": True, "source": "baseline_fallback"}
+
+    result = gtb.guardian_tool_bridge_run("ip", {"ip": "9.9.9.9"})
+
+    assert result["data"]["tool_result"]["status"] == "ok" and ran == [{"ip": "9.9.9.9"}]
+    assert audit["calls"][0]["detail"]["allowlist_source"] == "baseline_fallback"
+
+
+def test_without_a_runtime_allowlist_a_command_that_is_not_on_the_static_one_is_denied(monkeypatch):
+    ran = []
+    audit = _install_gates(
+        monkeypatch,
+        allowlist={"commands": ["ip"]},
+        list_errors=dict(NO_RUNTIME_LIST),
+        policy={},
+        command_handlers={"whois": lambda args: ran.append(args) or [{"Type": 1, "Contents": "x"}]},
+    )
+    assert gtb.guardian_bridge_check_allowlist("whois")["data"] == {"on_allowlist": False, "source": "baseline_fallback"}
+
+    result = gtb.guardian_tool_bridge_run("whois", {"query": "example.org"})
+
+    assert result["data"]["tool_result"]["status"] == "denied" and ran == []
+    assert len(audit["calls"]) == 1
+
+
+def test_a_missing_runtime_allowlist_is_never_allow_all(monkeypatch):
+    for static in ({"commands": []}, []):
+        ran = []
+        _install_gates(monkeypatch, allowlist=static, list_errors=dict(NO_RUNTIME_LIST), policy={},
+                       command_handlers={"ip": lambda args: ran.append(args) or [{"Type": 1, "Contents": "x"}]})
+        assert gtb.guardian_bridge_check_allowlist("ip")["data"]["on_allowlist"] is False
+        assert gtb.guardian_tool_bridge_run("ip", {"ip": "9.9.9.9"})["data"]["tool_result"]["status"] == "denied"
+        assert ran == []
+
+
+def test_a_missing_runtime_allowlist_with_an_unreadable_static_one_denies_everything(monkeypatch):
+    ran = []
+    errors = dict(NO_RUNTIME_LIST, guardian_tool_allowlist="Item not found (8) on list [guardian_tool_allowlist]")
+    _install_gates(monkeypatch, list_errors=errors, policy={"ip": "allow"},
+                   command_handlers={"ip": lambda args: ran.append(args) or [{"Type": 1, "Contents": "x"}]})
+    check = gtb.guardian_bridge_check_allowlist("ip")
+    assert check["ok"] is False and "fail-closed" in check["error"]
+    assert gtb.guardian_tool_bridge_run("ip", {"ip": "9.9.9.9"})["data"]["tool_result"]["status"] == "denied" and ran == []
+
+
+def test_a_runtime_allowlist_that_cannot_be_read_is_not_a_missing_one(monkeypatch):
+    """Only a conclusive "item not found" falls back to the static list; any other read error denies the call."""
+    _install_gates(monkeypatch, allowlist={"commands": ["ip"]},
+                   list_errors={"guardian_tool_allowlist_runtime": "500 internal server error"})
+    check = gtb.guardian_bridge_check_allowlist("ip")
+    assert check["ok"] is False and "fail-closed" in check["error"]
+
+
+def test_the_shipped_static_allowlist_is_a_usable_fallback():
+    import json as _json
+    from pathlib import Path as _Path
+
+    lists = _Path(__file__).resolve().parents[2] / "Lists"
+    allowlist = _json.loads(_json.loads((lists / "list-guardian_tool_allowlist.json").read_text())["data"])
+    commands = allowlist["commands"]
+    assert commands and len(commands) == len(set(commands))
+    assert not {"setIncident", "demisto-api-post", "core-api-post", "setList", "closeInvestigation"} & set(commands)
+

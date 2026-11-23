@@ -1,0 +1,293 @@
+id: Guardian Investigate This Incident (no scheduling)
+version: -1
+name: Guardian Investigate This Incident (no scheduling)
+description: 'Investigates THIS incident with a Guardian model session, without command polling: clears the old session state,
+  then repeats ''Guardian Session Turn (no scheduling)'' with a 15 s pause until the session is done, stopped or in error
+  (at most 100 passes). The prompt, the skill and the verdict block are those of the pack''s per-incident investigation playbook
+  (GuardianEvalInvestigate); scope_to_incident is true, so the session reads only this incident. Start it with !setPlaybook
+  name="Guardian Investigate This Incident (no scheduling)". Do not start it while another Guardian session runs on the incident.'
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: bda62950-9c6d-40e6-9a9a-22d807861067
+    type: start
+    task:
+      id: bda62950-9c6d-40e6-9a9a-22d807861067
+      version: -1
+      name: ''
+      iscommand: false
+      brand: ''
+      description: ''
+    nexttasks:
+      '#none#':
+      - '3'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+  '20':
+    id: '20'
+    taskid: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+    type: regular
+    task:
+      id: 5d0f6c2a-61a1-4d57-8a43-0c2f4f3a9b10
+      version: -1
+      name: Reset the stored session state
+      description: Empties the List copy of the session state of this incident (guardian_loopstate_<incident id>), so that
+        a new session does not resume an earlier one. The context copy is cleared before this task.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: reset
+    nexttasks:
+      '#none#':
+      - '1'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 400
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '1':
+    id: '1'
+    taskid: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+    type: playbook
+    task:
+      id: 32da44c0-f1ff-419f-8c4f-39e039fc98db
+      version: -1
+      name: Run the session in a loop
+      description: Repeats 'Guardian Session Turn (no scheduling)' until the session has ended. The exit condition reads the
+        incident's own context.
+      playbookName: Guardian Session Turn (no scheduling)
+      type: playbook
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '21'
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${inputs.skill}
+      scope_to_incident:
+        simple: ${inputs.scope_to_incident}
+      use_prebuilt:
+        simple: ${inputs.use_prebuilt}
+      assessment_mode:
+        simple: ${inputs.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: ${inputs.continue_run_totals}
+    separatecontext: false
+    continueonerror: false
+    loop:
+      iscommand: false
+      exitCondition: ''
+      wait: 15
+      max: 100
+      builtincondition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: done
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: stopped
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.status
+            iscontext: true
+          right:
+            value:
+              simple: error
+          ignorecase: true
+        - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Loop.step.continue
+            iscontext: true
+          right:
+            value:
+              simple: 'false'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+  '21':
+    id: '21'
+    taskid: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+    type: regular
+    task:
+      id: 9a3b7c14-2e5d-4f08-b6a1-7d1c3e8f2a21
+      version: -1
+      name: Publish the final session state
+      description: Writes the stored session state into Guardian.Loop in the incident context and reads it back from the server
+        (up to three attempts, 5 s apart), so that layouts and later tasks see the finished session even if the last turn's
+        context write was lost.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: publish
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '2':
+    id: '2'
+    taskid: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+    type: title
+    task:
+      id: 83b3639b-bccd-4ae0-a5fc-ac1b272fd2a7
+      version: -1
+      name: Done
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 925
+        }
+      }
+  '3':
+    id: '3'
+    taskid: 0b7d8f2e-5f0c-4c52-9d6a-3f2a8d0e7a11
+    type: regular
+    task:
+      id: 0b7d8f2e-5f0c-4c52-9d6a-3f2a8d0e7a11
+      version: -1
+      name: Clear the previous session state
+      description: Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without this
+        the reasoning script refuses to start on an incident whose earlier session has a final status.
+      script: DeleteContext
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '20'
+    scriptarguments:
+      key:
+        simple: Guardian.Loop,Guardian.Step
+      subplaybook:
+        simple: 'no'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 385,
+        "width": 380,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: prompt
+  value:
+    simple: |-
+      You are a SOC analyst investigating THIS incident (you are already assigned to it -- do NOT search for or switch to another incident). Read this incident's `details` field, which contains the full case narrative including any threat-intel/enrichment outcomes already stated. Enrich the indicators you find (ip/domain/url/file/whois) to confirm, reason step by step, then DECIDE. Verdict rubric: `Malicious` = confirmed hostile activity; `Suspicious` = likely hostile but not confirmed; `Benign` = confirmed non-threat / expected activity, which needs evidence that the activity was authorised or routine, not only that it happened; `Inconclusive` = genuinely insufficient signal to decide. This run is READ-ONLY: do NOT call setIncident, closeInvestigation, or any state-changing tool. `techniques` lists the parent-level ATT&CK ids that match THIS incident's activity (the `T####` in the template is a format placeholder, never copy it), or [] if none apply; name a technique only when the incident details or a tool result shows that specific behavior, never one inferred from the incident type. `confidence` is how sure the evidence makes you: 90 or more only when the key indicators were confirmed by a tool result or stated outright in the case, roughly 40-70 when the evidence is partial or mixed. Your FINAL message MUST end with EXACTLY this fenced block and nothing after it: ```json {"verdict": "Malicious|Suspicious|Benign|Inconclusive", "confidence": 0-100,
+       "techniques": ["T####"], "summary": "one-line blast-radius / rationale"}
+      ```
+  required: false
+  description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
+    stored session.
+  playbookInputQuery: null
+- key: skill
+  value:
+    simple: xsoar_case_investigation
+  required: false
+  description: Optional skill name for the session (see guardian_skills_index).
+  playbookInputQuery: null
+- key: scope_to_incident
+  value:
+    simple: 'true'
+  required: false
+  description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
+    refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
+  playbookInputQuery: null
+- key: assessment_mode
+  value: {}
+  required: false
+  description: 'Optional: triage or verdict. Passed to the reasoning script as it is.'
+  playbookInputQuery: null
+- key: max_ticks
+  value: {}
+  required: false
+  description: 'Optional: the turn limit of the session. Empty uses the model size''s default.'
+  playbookInputQuery: null
+- key: continue_run_totals
+  value: {}
+  required: false
+  description: 'true: the session continues the incident''s run totals (ticks, cost, tool activity) instead of starting them
+    at zero. Used for an investigation session that follows a triage session on the same incident.'
+  playbookInputQuery: null
+- key: use_prebuilt
+  value:
+    simple: 'false'
+  required: false
+  description: GuardianAgentLoop sets this to true because its earlier tasks build the system prompt and the tool list. These
+    playbooks have no such tasks, so the first turn builds them itself (false). Leave it false.
+  playbookInputQuery: null
+outputs:
+- contextPath: Guardian.Step
+  description: 'The last pass''s result: run_id, status, turns_run, continue, reason and elapsed_seconds.'
+  type: unknown
+fromversion: 6.10.0
+marketplaces:
+- xsoar

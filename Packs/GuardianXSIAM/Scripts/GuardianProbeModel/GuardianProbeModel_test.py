@@ -851,6 +851,8 @@ def test_platform_maps_only_the_two_cloud_integrations():
     assert P.guardian_catalog_platform("Guardian Foundry") == "azure-foundry"
     assert P.guardian_catalog_platform("GuardianVertex") == "vertex"
     assert P.guardian_catalog_platform("GuardianCohere") is None  # Cohere North is self-hosted
+    # a gateway or inference server in front of an open-weight model has no cloud provider cap
+    assert P.guardian_catalog_platform("GuardianOpenAI") is None and P.guardian_catalog_platform("Guardian OpenAI-Compatible") is None
     assert P.guardian_catalog_platform(None) is None and P.guardian_catalog_platform("Other") is None
 
 

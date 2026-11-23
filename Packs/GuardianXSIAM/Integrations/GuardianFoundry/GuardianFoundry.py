@@ -22,6 +22,9 @@ Per-model parameter handling (what differs between deployments, and what Foundry
   * ``tool_choice`` / ``parallel_tool_calls`` are rejected when no ``tools`` are sent;
   * any other parameter a given deployment refuses can be listed in the instance's "Parameters to omit".
 
+Besides ``guardian-llm-chat`` there is one read-only command, ``guardian-foundry-list-models``: it lists the resource's
+deployments (``GET {resource}/openai/deployments``) so the Model field and the routing list can use real names.
+
 All HTTP goes through ``BaseClient._http_request`` (proxy / verify / retry / backoff handled uniformly).
 """
 
@@ -33,6 +36,7 @@ import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import demistomock as demisto
 import urllib3
@@ -74,6 +78,14 @@ CLIENT_ASSERTION_LIFETIME_SECONDS = 600
 # reasoning (finish_reason "length", empty content) -- that is still a successful round trip.
 TEST_MODULE_MAX_TOKENS = 16
 
+# guardian-foundry-list-models lists the deployments with this data-plane API version, the one that still serves
+# ``GET /openai/deployments`` (2023-05-15 answers 404 for the route). It is pinned here and never taken from the
+# instance's "API version" field, which exists for chat. ``/openai/v1/models`` is deliberately not used: it lists the
+# resource's model catalogue (every base model that could be deployed), not the deployments that can be called.
+DEPLOYMENTS_API_VERSION = "2022-12-01"
+# The deployments route is missing (not a Foundry / Azure OpenAI resource, or the version was retired): reported, not raised.
+DEPLOYMENTS_ROUTE_MISSING_STATUSES = (400, 404, 405, 501)
+
 """ ENDPOINT / ERROR HELPERS """
 
 
@@ -100,6 +112,21 @@ def normalize_endpoint(raw: str) -> str:
     if url.lower().endswith("/openai"):
         return f"{url}/v1/chat/completions"
     return f"{url}/openai/v1/chat/completions"
+
+
+def resource_root_of(chat_url: str) -> str:
+    """The part of the normalised chat URL that sits before ``/openai/``: scheme, host and any gateway path prefix
+    (``https://apim.example.com/aoai``). A full chat URL with another path (the escape hatch) has none, so it gives
+    scheme://host only."""
+    parts = urlsplit((chat_url or "").strip())
+    at = parts.path.lower().find("/openai/")
+    prefix = parts.path[:at] if at != -1 else ""
+    return f"{parts.scheme}://{parts.netloc}{prefix}"
+
+
+def deployments_url_of(chat_url: str) -> str:
+    """``GET`` URL that lists the deployments of the resource that serves ``chat_url``."""
+    return f"{resource_root_of(chat_url)}/openai/deployments"
 
 
 def _status_code_of(exc: "DemistoException") -> Optional[int]:
@@ -785,6 +812,20 @@ class Client(BaseClient):
 
         return adapter.normalize_response(raw_response)
 
+    def list_deployments(self) -> Any:
+        """``GET <resource>/openai/deployments`` (the raw JSON), with the same credentials as the chat call."""
+        adapter = self.adapter
+        token = self._entra_token() if adapter.auth_type in ENTRA_AUTH_TYPES else None
+        return self._http_request(
+            method="GET",
+            full_url=deployments_url_of(adapter.url),
+            params={"api-version": DEPLOYMENTS_API_VERSION},
+            headers=adapter.build_headers(token),
+            timeout=min(self.timeout, 60),
+            ok_codes=(200,),
+            retries=0,
+        )
+
 
 #: The "Model" dropdown's first option: use the free-text deployment name instead of a named model.
 MODEL_CHOICE_CUSTOM = "Custom (use the deployment name below)"
@@ -944,6 +985,84 @@ def guardian_llm_chat_command(client: Client, args: Dict[str, Any]) -> CommandRe
     )
 
 
+def _deployment_rows(payload: Any, configured_model: str) -> List[Dict[str, Any]]:
+    """One row per deployment in the ``data`` list; entries that are not objects, or have no ``id``, are skipped."""
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    rows: List[Dict[str, Any]] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        scale = entry.get("scale_settings")
+        name = str(entry["id"])
+        rows.append(
+            {
+                "name": name,
+                "model": str(entry.get("model") or ""),
+                "status": str(entry.get("status") or ""),
+                "scale_type": str((scale.get("scale_type") if isinstance(scale, dict) else "") or ""),
+                "configured": name == configured_model,
+            }
+        )
+    return rows
+
+
+def guardian_foundry_list_models_command(client: Client, args: Dict[str, Any]) -> CommandResults:
+    """List the deployments of this Foundry resource, so the Model field and ``guardian_model_routing`` can be checked
+    against real deployment names. Read-only."""
+    adapter = client.adapter
+    url = deployments_url_of(adapter.url)
+    try:
+        payload = client.list_deployments()
+    except DemistoException as exc:
+        status = _status_code_of(exc)
+        if status in DEPLOYMENTS_ROUTE_MISSING_STATUSES:
+            return CommandResults(
+                readable_output=(
+                    f"This endpoint has no deployments route (GET {url} answered HTTP {status}). It may not be a "
+                    "Foundry / Azure OpenAI resource, or the API version may have been retired. The deployment names "
+                    "are under Models + endpoints in the Foundry portal."
+                )
+            )
+        hint = _error_hint(status)
+        if hint:
+            raise DemistoException(f"{hint} Original error: {exc.message}", exception=exc)
+        raise
+    rows = _deployment_rows(payload, adapter.model)
+    if not rows:
+        return CommandResults(
+            readable_output=(
+                f"GET {url} answered, but it lists no deployments. Deploy a model in the Foundry portal "
+                "(Models + endpoints), then run this command again."
+            )
+        )
+    table = tableToMarkdown(
+        f"Deployments in this Foundry resource ({resource_root_of(adapter.url)})",
+        [
+            {
+                "Deployment": r["name"],
+                "Model": r["model"],
+                "Status": r["status"],
+                "Scale": r["scale_type"],
+                "In use": "yes" if r["configured"] else "",
+            }
+            for r in rows
+        ],
+        headers=["Deployment", "Model", "Status", "Scale", "In use"],
+    )
+    lines = ["Use the Deployment name in the instance's Model field and in `guardian_model_routing`."]
+    if adapter.model and not any(r["configured"] for r in rows):
+        lines.append(
+            f"Warning: the instance's configured model `{adapter.model}` is not among these deployments. "
+            "Chat calls to it will fail with DeploymentNotFound."
+        )
+    return CommandResults(
+        outputs_prefix="GuardianFoundry.Deployment",
+        outputs_key_field="name",
+        outputs=rows,
+        readable_output=table + "\n" + "\n\n".join(lines),
+    )
+
+
 def main() -> None:
     """main function, parses params and runs command functions"""
     params = demisto.params()
@@ -964,6 +1083,8 @@ def main() -> None:
             return_results(test_module(client))
         elif command == "guardian-llm-chat":
             return_results(guardian_llm_chat_command(client, args))
+        elif command == "guardian-foundry-list-models":
+            return_results(guardian_foundry_list_models_command(client, args))
         else:
             raise NotImplementedError(f"Command {command} is not implemented.")
     except Exception as e:

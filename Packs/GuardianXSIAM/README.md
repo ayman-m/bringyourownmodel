@@ -1,12 +1,17 @@
-# Guardian for the Cortex platform
+# Guardian for Cortex (the GuardianXSIAM pack)
 
-Guardian is an AI SOC-analyst agent that runs natively inside the Cortex platform — no external
-orchestration service. This is the Cortex platform edition of the Guardian pack, maintained separately from the
+Guardian is an AI SOC-analyst agent that runs natively inside Cortex — no external
+orchestration service. This is the Cortex edition of the Guardian pack, maintained separately from the
 Cortex XSOAR 6 edition (`Packs/Guardian`); [`DIVERGENCE.md`](DIVERGENCE.md) lists every difference. It works issues end-to-end through a re-entrant, self-scheduling tick
-loop (`GuardianReasoningTick`, driven via `ScheduledCommand`): it fetches an incident's record and
-War Room, calls native Cortex platform commands as tools (`getEntries`, `ip`, `splunk-search`, `findIndicators`,
+loop (`GuardianReasoningTick`, driven via `ScheduledCommand`): it fetches an issue's record and
+War Room, calls native Cortex commands as tools (`core-get-issues`, `xdr-xql-generic-query`, `getEntries`, `findIndicators`,
 `setIncident`, ...) through an LLM, documents its findings back onto the issue, and can pause for
 analyst approval before any state-changing action.
+
+**Editions.** The same pack content is released in more than one edition. One has everything: the layouts, the Jobs and the
+indicator type with its fields. Another is for a tenant that has none of those and leaves them out, together with the items that exist
+only to serve them; both behave the same at run time (no List or setting differs). Each download's install guide says what its edition
+contains and what to do by hand where it has no Jobs or layouts.
 
 The LLM itself is never called directly by the tick — every Guardian script reaches it through a
 provider-agnostic `guardian-llm-chat` command, so swapping the underlying model only ever means
@@ -14,24 +19,24 @@ swapping which integration instance is enabled.
 
 ## Prerequisites
 
-- A Cortex platform tenant (tested on Cortex platform 8.15; marketplace `marketplacev2`). Install with `demisto-sdk upload -x -z` or the console, then follow
-  [`docs/CORTEX_PLATFORM_RUNBOOK.md`](../../docs/CORTEX_PLATFORM_RUNBOOK.md): **the pack's playbooks must be adopted after install**, and an LLM
+- A Cortex tenant (marketplace `marketplacev2`). Install with the install script, the console or `demisto-sdk upload -x -z`, then follow
+  the install guide and the operator runbook of the download: **the pack's playbooks must be adopted after install**, and an LLM
   provider instance on an engine host that can reach your model endpoint is required.
 - One enabled LLM provider integration: **Guardian Foundry** (Microsoft Foundry), **Guardian Vertex**
-  (Google Vertex AI) or **Guardian Cohere** (a Cohere "North" endpoint). All three expose the same `guardian-llm-chat` command, so the
+  (Google Vertex AI), **Guardian OpenAI-Compatible** (any OpenAI-style server or gateway) or **Guardian Cohere** (a Cohere "North" endpoint). All four expose the same `guardian-llm-chat` command, so the
   rest of the pack works identically regardless of which one you configure.
 - An LLM endpoint Guardian can reach from the server or engine (see `docs/MODEL_SETUP.md` in the download).
 
 ## Setup
 
 1. **Install this pack**, then configure and enable a Guardian LLM provider integration instance
-   (**Guardian Foundry**, **Guardian Vertex** or **Guardian Cohere**) with your endpoint's URL and credentials.
+   (**Guardian Foundry**, **Guardian Vertex**, **Guardian OpenAI-Compatible** or **Guardian Cohere**) with your endpoint's URL and credentials.
 2. **Set the instance's "Model size" dropdown** (`small` / `medium` / `large`) to roughly match the
    model actually serving your endpoint. This is a *display* value for cost/telemetry attribution —
    it does not by itself change agent behavior (see "Model-size tiers" below).
-3. **Run the `GuardianModelAdaptation` job** once (a recurring Job; create it by hand on a manual
-   install, then start one run by creating an incident with its playbook), and leave it on its daily
-   schedule. It runs `!guardian-probe-model`, which makes a handful of real (billable) calls to measure
+3. **Measure the model once.** Where the edition has Jobs, create the `GuardianModelAdaptation` Job and leave it on its daily
+   schedule; where it has none, run the playbook `GuardianModelAdaptation` by hand, after the first install, after changing the model or the provider
+   instance, and monthly. It runs `!guardian-probe-model`, which makes a handful of real (billable) calls to measure
    the model's real tokens-per-char ratio, its latency-bounded effective context window, and whether it
    honors `tools` / `response_format`, then saves a trustworthy result to the runtime
    `guardian_model_profile` List that every investigation reads. By hand: `!guardian-probe-model` then
@@ -50,17 +55,23 @@ swapping which integration instance is enabled.
 5. **Run `!GuardianBootstrap`** once (also from the Playground) to seed the pack's runtime-mutable
    Lists (audit log, cost ledger, memory store, approvals ledger, calibration history, ...) if they
    don't already exist.
-6. **Investigate an incident**: bind an incident's playbook to `GuardianAgentLoop` (or
-   `GuardianEvalInvestigate` for a scripted/eval-style run) and activate it. The first tick starts the
+6. **Investigate an issue**: attach `GuardianInvestigateIssue`, `GuardianTriageAndInvestigateIssue` or
+   `GuardianAgentLoop` (or `GuardianEvalInvestigate` for a scripted/eval-style run) to it. The first tick starts the
    loop; it reschedules itself every `guardian_settings.tick_cadence_seconds` until it concludes or
    pauses for approval.
 
 ## What's in the pack
 
-- **Playbooks**: `GuardianAgentLoop` (the main entry point — preflight checks, then builds the prompt and tool list as separate tasks, then runs the model session as one task),
+The folder holds 3 integrations, 86 automations, 21 playbooks, 28 lists, 15 issue fields and 2 issue types. It also holds the content that only some
+editions install: 2 layouts, 6 Jobs, 1 indicator type with 10 indicator fields (and the automations and playbooks that serve them), 5 widgets and 1 dashboard in
+the XSOAR format (a Cortex tenant does not install these two), and 1 native dashboard (`XSIAMDashboards`). There is no pre-process rule. An edition without layouts and Jobs
+carries fewer automations and playbooks than the counts above.
+
+- **Playbooks**: `GuardianAgentLoop` (the main entry point — preflight checks, then builds the prompt and tool list as separate tasks, runs the model session as one task, and ends with the report step),
+  `GuardianInvestigateIssue` and `GuardianTriageAndInvestigateIssue` (one issue; the second rates it first and investigates by type),
   `GuardianApprovalGate` (pauses for analyst sign-off on a state-changing action),
-  `GuardianEvalInvestigate` / `GuardianEvalScore` (scripted evaluation runs), `GuardianHousekeeping`
-  (periodic audit/approval-ledger maintenance and stalled-run recovery).
+  `GuardianEvalInvestigate` (scripted evaluation runs), `GuardianHousekeeping`
+  (audit/approval-ledger maintenance and stalled-run recovery), `GuardianModelAdaptation` (measures the model).
 - **Core scripts**: `GuardianReasoningTick` (the loop itself), `GuardianToolBridge` (policy-gated tool
   dispatch), `GuardianToolCatalogBuilder` / `GuardianPromptBuilder` (assemble what the model sees each
   tick), `GuardianCompact` (transcript summarization when a run runs long), `GuardianMemory` /
@@ -73,8 +84,20 @@ swapping which integration instance is enabled.
 - **Self-test**: after an install or an upgrade run `!GuardianHealthCheck` in the Playground or in any issue. It checks the package content, the Lists, the
   integrations, the model, the core scripts and the tool chokepoint, and returns one PASS/WARN/FAIL report with the likely cause and the fix for each problem. It is read-only and
   never writes a List, toggles the kill switch or runs a Job or playbook (see its README).
-- **Dashboard**: *Guardian Observability* — cost, tool-call activity, loop health, the approvals
-  queue, and a live event feed.
+- **Report**: the last step of `GuardianAgentLoop` and `GuardianTriageAndInvestigateIssue` is `GuardianReportBuild`: it asks the run's model for
+  the structured report of the run (headline, entities and relationships, attack chain, timeline, findings with the tool calls that support them, recommended actions, gaps),
+  checks every ATT&CK technique id against MITRE's table, saves it as `Guardian.Report` and posts it as one markdown War Room note tagged `guardian-report`.
+  The conclusion is also in the marked Guardian section of the issue's description. Where the edition has layouts, the Guardian tab draws the same report as a page.
+  Settings `report_enabled` and `report_max_calls`; prompt in `guardian_prompt_report`.
+- **Lookups**: the optional lookups of the nine typed triage playbooks run through `GuardianLookup`, which keeps a failing or unavailable command
+  from stopping the playbook (the failure becomes a line in the evidence). Its fixed set is 11 read commands (`core-search-assets`, `core-get-issues`,
+  `asm-list-asset-internet-exposure`, the two prevalence commands, `core-get-appsec-issues`, `core-get-endpoints`, `core-get-contributing-event`,
+  `core-get-vulnerabilities`, `core-list-risky-hosts` and `core-list-risky-users`).
+- **Maintenance where the edition has no Jobs**: nothing runs on a schedule, so run the same work by hand: `!GuardianHousekeeping` (monthly, weekly on a busy tenant;
+  it rotates `guardian_audit`, expires old approvals and memory and runs the stalled-run watchdog), `!guardian-probe-model` then `!GuardianModelProfileUpdate`
+  for the model profile, and `!GuardianCaseCapture`, `!GuardianEvalHarvest` and `!GuardianEval action=score` if wanted. Policy is changed by editing the Lists in this pack and
+  installing it again; there is no runtime allowlist, and the tool bridge uses the static `guardian_tool_allowlist`.
+- **Dashboards**: *Guardian Performance* (a native dashboard of XQL widgets over the issues: verdicts, confidence, cost, ticks, models, tool use, approvals).
 
 ## Duplicate check and data-collection health
 
@@ -136,7 +159,7 @@ the system prompt, skills, and memory mechanism are identical across all three t
 
 - The `large` tier (100B+/large-MoE class models, e.g. Command R+/Command A+) has been validated for
   its configuration and token-budget arithmetic, but not against a real model of that size — testing
-  so far has used 7B and ~32B local models. Run the `GuardianModelAdaptation` job against your real endpoint
+  so far has used 7B and ~32B local models. Run the model adaptation (the `GuardianModelAdaptation` Job or playbook) against your real endpoint
   before trusting its measured `max_input_tokens`.
 - Guardian requires roughly 20K+ tokens of usable context at minimum (the system prompt + tool
   catalogue alone run ~13.5K on a full command allowlist) — a model with a smaller effective window

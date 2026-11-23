@@ -457,19 +457,23 @@ REL_PASSIVE = {"logged_on": "logon from", "ran": "run by", "spawned": "spawned b
                "sent": "sent by", "received": "received by", "authenticated": "authenticated by",
                "accessed": "accessed by", "other": "linked from"}
 SEVERITIES = ("informational", "low", "medium", "high", "critical")
+#: The `src` of a timeline event that GuardianReportBuild took from the alert's own times: the time is in the alert, so the
+#: event is verified without a tool call. The report step never lets the model use this value.
+ALERT_SOURCE = "alert"
 
-TACTICS = ("Recon", "Resource Dev", "Initial Access", "Execution", "Persistence", "Priv Esc", "Defense Evasion",
+TACTICS = ("Recon", "Resource Dev", "Initial Access", "Execution", "Persistence", "Priv Esc", "Stealth", "Def Impair",
            "Cred Access", "Discovery", "Lateral Mvmt", "Collection", "C2", "Exfil", "Impact")
 TACTIC_FULL = ("Reconnaissance", "Resource Development", "Initial Access", "Execution", "Persistence",
-               "Privilege Escalation", "Defense Evasion", "Credential Access", "Discovery", "Lateral Movement",
+               "Privilege Escalation", "Stealth", "Defense Impairment", "Credential Access", "Discovery", "Lateral Movement",
                "Collection", "Command and Control", "Exfiltration", "Impact")
 _TACTIC_ALIAS = {
     "reconnaissance": 0, "recon": 0, "ta0043": 0, "resourcedevelopment": 1, "resourcedev": 1, "ta0042": 1,
     "initialaccess": 2, "ta0001": 2, "execution": 3, "ta0002": 3, "persistence": 4, "ta0003": 4,
-    "privilegeescalation": 5, "privesc": 5, "ta0004": 5, "defenseevasion": 6, "defenceevasion": 6, "ta0005": 6,
-    "credentialaccess": 7, "credaccess": 7, "ta0006": 7, "discovery": 8, "ta0007": 8, "lateralmovement": 9,
-    "lateralmvmt": 9, "ta0008": 9, "collection": 10, "ta0009": 10, "commandandcontrol": 11, "commandcontrol": 11,
-    "c2": 11, "ta0011": 11, "exfiltration": 12, "exfil": 12, "ta0010": 12, "impact": 13, "ta0040": 13,
+    "privilegeescalation": 5, "privesc": 5, "ta0004": 5, "stealth": 6, "ta0005": 6, "defenseevasion": 6, "defenceevasion": 6,
+    "defenseimpairment": 7, "defenceimpairment": 7, "impairdefenses": 7, "ta0112": 7,
+    "credentialaccess": 8, "credaccess": 8, "ta0006": 8, "discovery": 9, "ta0007": 9, "lateralmovement": 10,
+    "lateralmvmt": 10, "ta0008": 10, "collection": 11, "ta0009": 11, "commandandcontrol": 12, "commandcontrol": 12,
+    "c2": 12, "ta0011": 12, "exfiltration": 13, "exfil": 13, "ta0010": 13, "impact": 14, "ta0040": 14,
 }
 
 CAPS = {"entities": 20, "edges": 30, "attack": 15, "timeline": 25, "tree": 30, "findings": 10, "actions": 8, "gaps": 5}
@@ -600,14 +604,16 @@ def _circle(text, color, size=22):
                 s=size, r=size // 2, c=_col(color), x=_hx(text))
 
 
-def _refmark(ref_ids):
+def _refmark(ref_ids, alert=False):
     """The verified mark of an item: a green tint pill with the number of references, or an amber one saying none. It
-    repeats on every row, so it has no border: its text colour keeps it readable without the fill."""
-    ok = bool(ref_ids)
+    repeats on every row, so it has no border: its text colour keeps it readable without the fill. An event taken from
+    the alert's own times is verified by the alert."""
+    ok = bool(ref_ids) or alert
     return ('<span style="display:inline-block;background:{t};color:{c};border-radius:10px;padding:0 9px;font-size:11px;'
             'font-weight:700">{x}</span>').format(
                 t=_tint("green" if ok else "amber"), c=_col("green" if ok else "amber"),
-                x=("✓ {} ref{}".format(len(ref_ids), "" if len(ref_ids) == 1 else "s")) if ok else "⚠ unverified")
+                x=("✓ {} ref{}".format(len(ref_ids), "" if len(ref_ids) == 1 else "s") if ref_ids else "✓ from the alert")
+                if ok else "⚠ unverified")
 
 
 def _counter(text):
@@ -746,8 +752,10 @@ class _Ctx(object):
         for it in _items(self.r.get("timeline"), 60):
             event = _clip(it.get("event"), 160)
             if event:
-                out.append({"t": _clip(it.get("t"), 30), "event": event, "src": _clip(it.get("src"), 24),
-                            "ents": self._ents_of(it), "tech": _clip(it.get("tech"), 16), "ref": self._refs(it)})
+                src = _clip(it.get("src"), 24)
+                out.append({"t": _clip(it.get("t"), 30), "event": event, "src": src,
+                            "ents": self._ents_of(it), "tech": _clip(it.get("tech"), 16), "ref": self._refs(it),
+                            "alert": src == ALERT_SOURCE})
         out = out[:CAPS["timeline"]]
         if out and all(_tkey(x["t"]) for x in out):
             out.sort(key=lambda x: _tkey(x["t"]))
@@ -803,14 +811,14 @@ class _Ctx(object):
             except Exception:
                 continue
             total += len(items)
-            with_ref += sum(1 for item in items if item["ref"])
+            with_ref += sum(1 for item in items if item["ref"] or item.get("alert"))
         return with_ref, total
 
     def unverified(self):
         total = 0
         for name in ("entities", "edges", "attack", "timeline", "tree", "findings"):
             try:
-                total += sum(1 for item in self.all(name) if not item["ref"])
+                total += sum(1 for item in self.all(name) if not (item["ref"] or item.get("alert")))
             except Exception:
                 pass
         return total
@@ -925,7 +933,7 @@ def _sec_killchain(c):
     attack = c.all("attack")
     if not attack:
         return ""
-    counts = [0] * 14
+    counts = [0] * len(TACTICS)
     for a in attack:
         if a["slot"] is not None:
             counts[a["slot"]] += 1
@@ -940,9 +948,9 @@ def _sec_killchain(c):
             body = ('<span style="display:inline-block;width:90%;background:{t};color:{g};border-radius:7px;'
                     'padding:6px 0 5px 0;font-size:11px;line-height:1.3;text-align:center">{lab}<br>&nbsp;</span>').format(
                         t=_tint("grey"), g=GREY, lab=_hx(label))
-        cells.append('<td style="width:7.14%;text-align:center;padding:0">{}</td>'.format(body))
+        cells.append('<td style="width:6.66%;text-align:center;padding:0">{}</td>'.format(body))
     seen = sum(1 for n in counts if n)
-    return _box("Kill chain", _table(['<tr>' + "".join(cells) + '</tr>']), count="{} of 14 tactics".format(seen))
+    return _box("Kill chain", _table(['<tr>' + "".join(cells) + '</tr>']), count="{} of {} tactics".format(seen, len(TACTICS)))
 
 
 # -- C. attack chain ------------------------------------------------------------------------------------------------
@@ -1262,7 +1270,7 @@ def _sec_timeline(c):
             day = key[0]
             out.append('<tr><td colspan="5" style="padding:8px 0 4px 0;font-size:12px;font-weight:700">{}</td></tr>'.format(
                 _mono(day + " UTC", 12, None, True)))
-        verified = bool(x["ref"])
+        verified = bool(x["ref"]) or x["alert"]
         dot = '<span style="color:{}">{}</span>'.format(_col("orange" if x["tech"] else "blue") if verified else _col("amber"),
                                                        "\u25cf" if verified else "\u25cb")
         shown = key[1] if key else _clip(x["t"], 20)
@@ -1273,7 +1281,7 @@ def _sec_timeline(c):
             'padding:3px 0 4px 0;font-size:14px;line-height:1.5">{dot}</td><td valign="top" style="width:78%;padding:3px 10px;font-size:12px;line-height:1.9">'
             '{ev}&nbsp;&nbsp;{tags}</td>'
             '<td valign="top" style="width:10%;padding:3px 0;text-align:right;line-height:1.9">{ref}</td></tr>'.format(
-                t=_mono(shown, 12, GREY), l=LINE, dot=dot, ev=_hx(x["event"]), tags=tags, ref=_refmark(x["ref"])))
+                t=_mono(shown, 12, GREY), l=LINE, dot=dot, ev=_hx(x["event"]), tags=tags, ref=_refmark(x["ref"], x["alert"])))
     total = len(c.all("timeline"))
     return _box("Timeline", _table(out) + c.more("timeline"), details=True, count="{} event{}".format(total, "" if total == 1 else "s"))
 

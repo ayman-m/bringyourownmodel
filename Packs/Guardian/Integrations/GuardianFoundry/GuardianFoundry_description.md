@@ -33,7 +33,7 @@ change when you switch to it. Enable **exactly one** Guardian provider integrati
 - **Parameters to omit**: if a deployment answers HTTP 400 naming a parameter it does not support (for example
   `response_format` or `parallel_tool_calls` on some open models), list it here.
 
-Click **Test** to run a 1-token completion. A 401 means the key or Entra credentials are wrong, a 403 means no
+Click **Test** to run a 1-token completion, and run `!guardian-foundry-list-models` to list the deployment names to use. A 401 means the key or Entra credentials are wrong, a 403 means no
 access to the resource, a 404 means the endpoint or deployment name is wrong.
 
 The same endpoint serves OpenAI models and the other chat models deployed in the resource (DeepSeek, Grok, Llama,

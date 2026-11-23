@@ -5410,6 +5410,32 @@
       "status": "DISCONTINUED on Kimi API 2026-05-25",
       "params_b": 1000,
       "size_class": "large"
+    },
+    {
+      "id": "glm-5.3",
+      "aliases": [
+        "hf:zai-org/GLM-5.3"
+      ],
+      "vendor": "Z.ai",
+      "open_weight": true,
+      "context_window": 1000000,
+      "max_input_tokens": null,
+      "max_output_tokens": 131072,
+      "supports_tools": true,
+      "supports_structured_output": true,
+      "reasoning": true,
+      "snapshot_or_version": "glm-5.3 (checked 2026-11-12)",
+      "sources": [
+        "https://docs.z.ai/guides/llm/glm-5.3",
+        "https://docs.z.ai/api-reference/llm/chat-completion",
+        "https://docs.bigmodel.cn/cn/guide/models/text/glm-5.3",
+        "https://huggingface.co/zai-org/GLM-5.3"
+      ],
+      "notes": "Z.ai model page: '1M' context and '128K' maximum output, text input only (the mainland BigModel page states the same); stored as 1000000 (rounded vendor figure) and 131072 (the chat-completion API reference prints the max_tokens range as 1 to 131072). Always thinks: thinking.type 'disabled' is refused, and reasoning_effort takes only low, high or max (default max); 'medium' is refused with code 1210 (checked live 2026-11-12). Tools: function calling with tool_choice 'auto' only, at most 128 tools; several tool calls in one reply were returned live. Structured output: response_format json_object only (no json_schema mode documented; json_object verified live). The HF card lists '753B params' and licence 'glm-5.3'. Open weights: the context actually served depends on the runtime (e.g. vLLM --max-model-len, Ollama num_ctx), not on the model alone. NULLS: max_input_tokens null: no separate input limit is stated by the vendor (the context window is shared with output). Active parameters are not stated on the HF card.",
+      "provider_limits": [],
+      "status": "active",
+      "params_b": 753,
+      "size_class": "large"
     }
   ]
 }

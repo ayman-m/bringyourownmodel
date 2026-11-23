@@ -113,11 +113,17 @@ principal. Leave `model_family` on `auto`; use `omit_params` if a deployment ans
 `response_format`. After pointing it at a different model, run `!guardian-probe-model` and set the model size in
 `guardian_settings`.
 
+For **any server or gateway that serves the OpenAI Chat Completions API** (LiteLLM, vLLM, SGLang, Ollama, OpenAI), use the separate
+**Guardian OpenAI-Compatible** integration: `url` (the base URL, with `/v1` if the server needs it), `api_key` (sent as a bearer token by
+default), `model` (the name the server expects, usually a gateway alias) and, when the alias is not a name the model catalogue knows,
+`model_label` ("Catalogue model name": the public model it serves). `!guardian-openai-list-models` lists the names the server offers.
+See `docs/MODEL_SETUP.md`.
+
 *Switching models:* the instance's `model` is authoritative. `!guardian-model` in a War Room shows the
 current model.
 
 *Switching providers:* each model provider ships as its **own** Guardian integration (`Guardian Vertex`
-today; `Guardian Claude`, `Guardian Cohere`, … later). They all implement the same `guardian-llm-chat`
+today; `Guardian Foundry`, `Guardian OpenAI-Compatible` and `Guardian Cohere` too; `Guardian Claude`, … later). They all implement the same `guardian-llm-chat`
 command, so the rest of the pack is provider-agnostic. **Enable exactly one** provider integration at a
 time (disable the others); XSOAR routes `guardian-llm-chat` to the enabled one and `!guardian-model`
 reports which is live. See [docs/GUARDIAN_LLM_CHAT_CONTRACT.md](GUARDIAN_LLM_CHAT_CONTRACT.md).
@@ -218,7 +224,7 @@ recommended actions and gaps) over a numbered list of the run's tool calls and t
 them and saves the result as `Guardian.Report`. Verdict, confidence and severity are not the model's: they are the run's
 own, so the tab always agrees with the incident fields. The Guardian tab then shows the report page, as three sections (Guardian Assessment, Guardian Attack Story and Guardian Findings), because the incident page limits how much one section may show; a very large report is shortened from the end of its biggest section, with a note, and `!GuardianLayoutAssessment part=all` in the War Room shows all of it. Every item says
 whether it rests on tool results (`✓ 2 refs`) or is **unverified**, an entity found in neither the results nor the
-conclusion is dropped, and a suggested command must be one of the run's tools. The step costs up to three model calls,
+conclusion is dropped, and a suggested command must be one of the run's tools. Technique ids are checked against MITRE's ATT&CK table before the report is stored: a retired id such as T1086 becomes its replacement (T1059.001), a technique name that contradicts its id wins, and an id MITRE does not know is dropped, with every change listed in the step's War Room note and in `Guardian.Report.attack_corrections`; the technique chips of the verdict (and the ATT&CK techniques field) are corrected the same way. When the model returns no timeline, the page shows the alert's own times instead, each marked as taken from the alert and counted as verified. The step costs up to three model calls,
 and at worst six (one repair request for each part whose reply has no usable JSON), charged to the cost ledger under the trigger `report_build`,
 with one `report_build` audit row and a short War Room note (calls, seconds, entities, techniques, unverified items,
 errors). It never fails the run: when it cannot build a report the tab shows the assessment card as before, and a report
@@ -242,7 +248,7 @@ instance's configured model) can name the model of the triage session and a mode
 investigation complexity level. The level starts at the triage block's `complexity` (medium without one), is raised to
 at least medium by an escalate or a high or critical severity, and by one more level for a confidence under 60. The input
 `investigate_max_ticks`, when set, wins over the level's `max_ticks`. A model the provider cannot serve is dropped once,
-with a line in the narration, and the run carries on with the configured model; a Cohere North provider cannot route.
+with a line in the narration, and the run carries on with the configured model; a Cohere North provider cannot route (Foundry, Vertex and OpenAI-Compatible can).
 Only this playbook routes: `GuardianAgentLoop` (Guardian Agent Run incidents and the intake Job) always runs on the
 configured model. If `Choose the investigation model` fails, its result is empty, so the investigation runs on the
 configured model with the model size's own turn limit (`investigate_max_ticks` is not applied either), and the triage
@@ -251,6 +257,47 @@ repair call of `GuardianTriageResult` always uses the configured model.
 `GetUserData` and `GetEndpointData` come from the Aggregated Scripts pack; their tasks are skipped when it is not
 installed. The reputation commands need at least one enabled integration that implements them. Containment and every
 other change still go through the approval gate.
+
+### Running a session without scheduled commands (the `(no scheduling)` playbooks)
+
+`GuardianReasoningTick` runs one model turn and asks the server to schedule the next one. On a server where that scheduling does not
+work (a session stops after its first turn, or the follow-up run never starts), use the `(no scheduling)` playbooks instead. They run
+the same turns, but a playbook loop starts each one: the automation `GuardianReasoningTurn` (generated from the tick by
+`scripts/generate_turn.py`) makes one model turn, a 15 second pause follows, and the loop repeats until the session is done, stopped or
+in error (at most 100 passes). Nothing existing is replaced: the original playbooks and the tick are unchanged, and the new items have
+new names.
+
+| Item | What it is |
+|---|---|
+| `GuardianReasoningTurn` | The automation: one model turn. Also `session_action=reset`, `publish` and `ping`. |
+| `Guardian Session Turn (no scheduling)` | One pass: a check that the script loads, then one model turn. |
+| `Guardian Session (no scheduling)` | Resets the stored state, repeats the pass, publishes the finished state into `Guardian.Loop` and checks that it landed. It takes the arguments of the tick. |
+| `GuardianTriageAndInvestigateIncident (no scheduling)` and the seven `GuardianTriage<Type> (no scheduling)` | Copies of the triage-and-investigate playbooks. Each differs from its original only in the session task, which calls `Guardian Session (no scheduling)`; the main copy calls the type copies. |
+| `Guardian Investigate This Incident (no scheduling)` | Investigates one incident, started by hand. |
+
+**To switch an incident type**, set its default playbook (Settings > Objects Setup > Incidents > Types) to
+`GuardianTriageAndInvestigateIncident (no scheduling)` instead of `GuardianTriageAndInvestigateIncident`. For one incident run
+`!setPlaybook name="GuardianTriageAndInvestigateIncident (no scheduling)"` in its War Room, or
+`!setPlaybook name="Guardian Investigate This Incident (no scheduling)"` for the per-incident investigation. Do not start two Guardian
+playbooks on one incident at the same time. The intake Job's `GuardianAgentLoop` and `GuardianEvalInvestigate` still use the tick.
+
+**Where the state is kept.** While a session runs, its state is in a List of its own per incident, `guardian_loopstate_<incident id>`,
+because the incident context can lose a write when a War Room note holding an indicator is posted during the same run. Guardian flags
+its own notes so that no indicator is extracted from them; the List protects the state against a note anyone else posts and against a
+tool that does. The context copy `Guardian.Loop` is written last in every pass and published again at the end of the session, so the
+tasks after the session read it as they always did. The List is reduced to a few bytes when a session ends and can be deleted.
+
+**What you see.** One War Room line per pass ("Guardian step: 1 turn(s) run in N s ... List copy saved: True"); at the end "Published
+Guardian.Loop from guardian_loopstate_<id> ... verified in the context". A pass that was stopped at the script's time limit is run once
+more; if the same turn is stopped twice the session ends with status `error` and one line names the turn. The turns before it are kept.
+
+**Limits.**
+- One model turn (the model call and every tool call of that turn) must finish inside the script's 600 second limit.
+- Approvals, questions to the analyst and chat during a run are not validated in this mode.
+- One small List per incident is left behind.
+
+**To go back**, attach the original playbooks again; the new items can stay unused or be deleted in the reverse order of their import
+(see the upload order in `docs/xsoar/MANUAL_UPLOAD.md`, step 6). The pack itself needs no undoing.
 
 ---
 

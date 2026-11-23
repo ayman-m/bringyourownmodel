@@ -1085,6 +1085,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1167,10 +1171,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1184,6 +1189,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1592,7 +1609,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1621,7 +1639,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -3234,6 +3253,70 @@ def guardian_recommended_build_pending_html(pending_rows, sla_minutes=None, now=
     return guardian_html_join(parts)
 
 
+#: The verdicts of a verdict block, and the badge kind of each.
+GUARDIAN_RECOMMENDED_VERDICT_KINDS = {"malicious": "danger", "suspicious": "warn", "benign": "ok", "inconclusive": "muted"}
+GUARDIAN_RECOMMENDED_MAX_SUMMARY_CHARS = 1500
+GUARDIAN_RECOMMENDED_MAX_TECHNIQUES = 12
+
+
+def guardian_recommended_verdict_block(text):
+    """The verdict block a conclusion consists of, or ``None``. Only a conclusion that is the block itself counts: one JSON
+    object (bare, or inside one fence) with a `verdict` of Malicious, Suspicious, Benign or Inconclusive. Prose around the
+    block, a different object or a bad verdict is not a block, and the text is shown as it is.
+
+    :return: ``{"verdict", "confidence", "techniques", "summary"}`` (confidence is ``None`` and techniques empty when the
+        block has none), or ``None``.
+    """
+    import re as _re
+
+    if not isinstance(text, str):
+        return None
+    body = text.strip()
+    fenced = _re.match(r"^```[ \t]*[\w+-]*[ \t]*\n(.*)\n?```$", body, _re.S)
+    body = fenced.group(1).strip() if fenced else body
+    if not body.startswith("{"):
+        return None
+    try:
+        raw = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("verdict"), str):
+        return None
+    verdict = raw["verdict"].strip().title()
+    if verdict.lower() not in GUARDIAN_RECOMMENDED_VERDICT_KINDS:
+        return None
+    confidence = raw.get("confidence")
+    confidence = None if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or confidence != confidence \
+        else int(min(100, max(0, confidence)))
+    techniques = []
+    for item in raw.get("techniques") if isinstance(raw.get("techniques"), list) else []:
+        candidate = str(item).strip().upper()
+        if _re.match(GUARDIAN_TECHNIQUE_PATTERN_STR, candidate) and candidate not in techniques:
+            techniques.append(candidate)
+    summary = raw.get("summary")
+    return {"verdict": verdict, "confidence": confidence, "techniques": techniques[:GUARDIAN_RECOMMENDED_MAX_TECHNIQUES],
+            "summary": summary.strip() if isinstance(summary, str) else ""}
+
+
+def guardian_recommended_verdict_html(block):
+    """The card of a verdict block: the verdict as a badge, the confidence, the technique ids as small tags and the summary."""
+    kind = GUARDIAN_RECOMMENDED_VERDICT_KINDS[block["verdict"].lower()]
+    top = [guardian_html_badge(block["verdict"].upper(), kind)]
+    if block["confidence"] is not None:
+        top.append(guardian_html_trusted("&nbsp;&nbsp;Confidence&nbsp;"))
+        top.append(guardian_html_bold("{}%".format(block["confidence"])))
+    parts = [guardian_html_join(top)]
+    if block["techniques"]:
+        chip_open = guardian_html_trusted('<span style="display:inline-block;border:1px solid rgba(128,128,128,.5);'
+                                          'border-radius:4px;padding:0 6px;line-height:20px">')
+        chips = [guardian_html_join([chip_open, guardian_html_code(tech), guardian_html_trusted("</span>")])
+                 for tech in block["techniques"]]
+        parts.append(guardian_html_join(chips, " "))
+    if block["summary"]:
+        parts.append(guardian_html_text_block(block["summary"], GUARDIAN_RECOMMENDED_MAX_SUMMARY_CHARS))
+    return guardian_html_card("Agent's verdict", guardian_html_join(parts, '<div style="padding-top:8px"></div>'), kind=kind)
+
+
 def guardian_recommended_render_html(incident, loop, load_result, sla_minutes=None, now=None):
     """Build the full HTML for the recommended-actions dynamic section.
 
@@ -3283,7 +3366,10 @@ def guardian_recommended_render_html(incident, loop, load_result, sla_minutes=No
 
     conclusion = guardian_recommended_final_conclusion(loop)
     messages = loop.get("messages")
-    if conclusion:
+    block = guardian_recommended_verdict_block(conclusion)
+    if block:
+        conclusion_part = guardian_recommended_verdict_html(block)
+    elif conclusion:
         conclusion_part = guardian_html_card(
             "Agent's conclusion", guardian_html_text_block(conclusion, GUARDIAN_RECOMMENDED_MAX_CONCLUSION_CHARS), kind="info"
         )

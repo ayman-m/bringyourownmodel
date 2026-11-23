@@ -6,7 +6,9 @@ subagents) is **provider- and integration-agnostic**: it only ever calls the **`
 command and reads its normalized output. It never references a provider integration by name.
 
 Each model provider ships as its **own Guardian integration** — today `Guardian Vertex` (Gemini via
-Vertex) `Guardian Cohere` (a private Cohere North deployment) and `Guardian Foundry` (Microsoft Foundry, OpenAI-compatible v1 API), with `Guardian Claude` etc. to
+Vertex), `Guardian Cohere` (a private Cohere North deployment), `Guardian Foundry` (Microsoft Foundry, OpenAI-compatible v1 API) and
+`Guardian OpenAI-Compatible` (any server or gateway that serves `POST <base>/chat/completions`: LiteLLM, vLLM, SGLang, Ollama, OpenAI) and
+`Guardian GLM` (the GLM API of Z.ai and BigModel), with `Guardian Claude` etc. to
 follow. Their internal code and instance parameters are completely different (Vertex mints an OAuth2
 token per call and hits `generateContent`; Cohere North uses a Bearer token, a two-hop
 `POST /api/v1/chat` + poll `GET /api/v1/conversations/{id}` protocol, and a configured agent id +
@@ -63,8 +65,13 @@ that served it. Only the caller that routes models passes it (today `GuardianRea
 | Provider | `model` means | Unknown model |
 |---|---|---|
 | Foundry | the deployment name, sent as the request's `model`; the model family ("auto") is decided from this name | error text starting `MODEL_NOT_AVAILABLE:` (HTTP 404 `DeploymentNotFound`, or an HTTP 400 that names the model or deployment) |
+| OpenAI-Compatible | the model name the server expects (on a gateway, its alias), sent as the request's `model`; the model family ("auto") is decided from this name | error text starting `MODEL_NOT_AVAILABLE:` (HTTP 404 or 400 whose error names the model: vLLM "does not exist", LiteLLM "Invalid model name", Ollama "not found") |
+| GLM | the GLM model id (for example `glm-5.3-flash`), sent as the request's `model` | error text starting `MODEL_NOT_AVAILABLE:` (HTTP 400 with code 1211, "Unknown Model") |
 | Vertex | the Gemini model id, built into the request URL (an Azure instance: the deployment name; an OpenAI-compatible server: the model name) | error text starting `MODEL_NOT_AVAILABLE:` |
 | Cohere North | cannot be chosen per call: the agent is fixed. Empty, or equal to the instance's Model label, is accepted | error text starting `MODEL_SELECTION_UNSUPPORTED:` for any other value, with no call made |
+
+`Guardian.LLM.Completion.model` is the model that served the call. A provider reached through an alias may report the public name of the model instead
+(`Guardian OpenAI-Compatible` does when its "Catalogue model name" is set), because the cost ledger and the model catalogue look the model up by name.
 
 A caller that routes models treats both prefixes as "use the instance default instead" and carries on; they are
 ordinary error entries, so they are matched on the start of their text.

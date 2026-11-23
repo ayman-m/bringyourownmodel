@@ -1071,6 +1071,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1153,10 +1157,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1170,6 +1175,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1578,7 +1595,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1607,7 +1625,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -2818,10 +2837,11 @@ GUARDIAN_HC_COMMANDS = frozenset((
 )) | frozenset(_GUARDIAN_REST_POST_COMMANDS) | frozenset(command[:-len("post")] + "get" for command in _GUARDIAN_REST_POST_COMMANDS)
 #: The only URIs it posts to: search endpoints, which read.
 GUARDIAN_HC_REST_POST_URIS = frozenset((
-    "/settings/integration/search", "/automation/search", "/playbook/search",
+    "/settings/integration/search", "/automation/search", "/playbook/search", "/jobs/search",
 ))
 #: The only URIs it gets.
-GUARDIAN_HC_REST_GET_URIS = frozenset(("/lists/names", "/incidentfields", "/incidenttype", "/incidenttypes/export", "/layouts"))
+GUARDIAN_HC_REST_GET_URIS = frozenset(("/lists/names", "/incidentfields", "/incidenttype", "/incidenttypes/export", "/layouts",
+                                       "/reputation", "/indicatorfields"))
 
 #: Lists the platform and the scripts create while Guardian runs (not shipped in the pack, so not "unknown").
 GUARDIAN_HC_RUNTIME_LISTS = frozenset((
@@ -2843,11 +2863,13 @@ GUARDIAN_HC_SCRIPTS = (
     "GuardianDiagnostics", "GuardianEval", "GuardianEvalHarvest", "GuardianHealthCheck", "GuardianHousekeeping",
     "GuardianIntakeHygiene", "GuardianIssueDuplicateCheck", "GuardianIssueEvidence", "GuardianIssueRoute",
     "GuardianIssueSummary", "GuardianJobGuard", "GuardianJobGuardCheck", "GuardianKBSearch", "GuardianKillSwitchCheck",
-    "GuardianLayoutAssessment", "GuardianLayoutRecommendedActions", "GuardianLayoutSocAgentMemory", "GuardianLayoutSocAgentPersona",
-    "GuardianLayoutSocAgentTools", "GuardianLayoutToolLedger", "GuardianLayoutTrace", "GuardianMemory",
+    "GuardianLayoutAssessment", "GuardianLayoutAssessmentFindings", "GuardianLayoutAssessmentStory",
+    "GuardianLayoutRecommendedActions", "GuardianLayoutSocAgentMemory", "GuardianLayoutSocAgentPersona",
+    "GuardianLayoutSocAgentTools", "GuardianLayoutToolLedger", "GuardianLayoutTrace", "GuardianLookup", "GuardianMemory",
     "GuardianModelChoice", "GuardianModelProfileCheck", "GuardianModelProfileUpdate", "GuardianPing",
     "GuardianPlanApprove", "GuardianPlaybookMonitor", "GuardianPromptBuilder", "GuardianReasoningTick",
-    "GuardianRunCapture", "GuardianSeedContent", "GuardianSimulateIncidents", "GuardianSkillRead", "GuardianSkillsCRUD",
+    "GuardianReportBuild", "GuardianRunCapture", "GuardianSeedContent", "GuardianSimulateIncidents", "GuardianSkillRead",
+    "GuardianSkillsCRUD",
     "GuardianSocAgentApplyToolPolicy", "GuardianSocAgentCreateInvestigation", "GuardianSocAgentExportConfiguration",
     "GuardianSocAgentReadiness", "GuardianSocAgentReadinessCheck", "GuardianSocAgentSetState",
     "GuardianSocAgentValidateToolPolicy", "GuardianSubagentDispatch", "GuardianToolBridge", "GuardianToolCatalogBuilder",
@@ -2869,8 +2891,8 @@ GUARDIAN_HC_PLAYBOOKS = (
 GUARDIAN_HC_JSON_LISTS = (
     "guardian_issue_routes", "guardian_kb_soc_investigation", "guardian_model_catalog", "guardian_model_routing",
     "guardian_persona", "guardian_policy", "guardian_preapproved", "guardian_pricing", "guardian_prompt_head",
-    "guardian_prompt_tail", "guardian_settings", "guardian_skills_index", "guardian_tool_allowlist",
-    "guardian_tool_denylist", "guardian_triage_types", "guardian_xql_templates"
+    "guardian_prompt_report", "guardian_prompt_tail", "guardian_settings", "guardian_skills_index",
+    "guardian_tool_allowlist", "guardian_tool_denylist", "guardian_triage_types", "guardian_xql_templates"
 )
 
 GUARDIAN_HC_MARKDOWN_LISTS = (
@@ -2896,9 +2918,49 @@ GUARDIAN_HC_LAYOUTS = (
     "GuardianAgentRunLayout", "GuardianSocAgentLayout"
 )
 
+GUARDIAN_HC_JOBS = (
+    "GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalScore", "GuardianHousekeeping", "GuardianIntakeSweep",
+    "GuardianModelAdaptation"
+)
+
+GUARDIAN_HC_INDICATOR_TYPES = ("SOC Agent",)
+
+GUARDIAN_HC_INDICATOR_FIELDS = (
+    "indicator_socagentlasthealthcheck", "indicator_socagentmemorypolicy", "indicator_socagentmodelintegration",
+    "indicator_socagentoperatorguide", "indicator_socagentowner", "indicator_socagentpersona", "indicator_socagentpolicyrevision",
+    "indicator_socagentstate", "indicator_socagenttoolapprovals", "indicator_socagenttoolpolicy"
+)
+
+#: Content an edition may leave out as a whole class, with the label it is reported under. The same package can be installed
+#: without layouts, Jobs and the SOC Agent indicator flow: a class of which NOTHING is installed is reported as "not in this
+#: edition" (SKIP); a class of which SOME is installed and the rest is missing is a FAIL. Nothing here is patched at build time:
+#: it is read off what is installed.
+GUARDIAN_HC_OPTIONAL_SCRIPTS = (
+    ("layout sections", ("GuardianLayoutAssessment", "GuardianLayoutAssessmentFindings", "GuardianLayoutAssessmentStory",
+                         "GuardianLayoutToolLedger", "GuardianLayoutTrace", "GuardianLayoutSocAgentMemory",
+                         "GuardianLayoutSocAgentPersona", "GuardianLayoutSocAgentTools")),
+    ("layout buttons", ("GuardianButtonApprove", "GuardianButtonApproveCredential", "GuardianButtonCompact", "GuardianButtonDeny",
+                        "GuardianButtonPause", "GuardianButtonReply", "GuardianButtonResume")),
+    ("SOC Agent automations", ("GuardianSocAgentApplyToolPolicy", "GuardianSocAgentCreateInvestigation",
+                               "GuardianSocAgentExportConfiguration", "GuardianSocAgentReadiness", "GuardianSocAgentReadinessCheck",
+                               "GuardianSocAgentSetState", "GuardianSocAgentValidateToolPolicy", "GuardianToolRegistryRefresh")),
+)
+GUARDIAN_HC_OPTIONAL_PLAYBOOKS = (
+    ("Job playbooks", ("GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalScore", "GuardianHousekeeping")),
+)
+#: The content each optional class is installed with: a tenant that has any of it was given the class and is checked for it.
+GUARDIAN_HC_LAYOUT_COMPANIONS = GUARDIAN_HC_OPTIONAL_SCRIPTS[0][1] + GUARDIAN_HC_OPTIONAL_SCRIPTS[1][1]
+GUARDIAN_HC_JOB_COMPANIONS = GUARDIAN_HC_OPTIONAL_PLAYBOOKS[0][1]
+GUARDIAN_HC_INDICATOR_COMPANIONS = GUARDIAN_HC_OPTIONAL_SCRIPTS[2][1] + GUARDIAN_HC_OPTIONAL_SCRIPTS[0][1][5:]
+
+#: A shared audit List this big is worth a manual housekeeping run on a tenant that has no scheduled one.
+GUARDIAN_HC_AUDIT_WARN_BYTES = 256 * 1024
+
 GUARDIAN_HC_INTEGRATIONS = (
     ("GuardianCohere", "Guardian Cohere"),
     ("GuardianFoundry", "Guardian Foundry"),
+    ("GuardianGLM", "Guardian GLM"),
+    ("GuardianOpenAI", "Guardian OpenAI-Compatible"),
     ("GuardianVertex", "Guardian Vertex"),
 )
 
@@ -2916,8 +2978,8 @@ GUARDIAN_HC_PROBLEMS = {
         "Add and enable the Core REST API integration instance (Settings > Integrations) with an API key of a role that may read and write content, tick 'Use tenant' so it calls this tenant, press Test, and run this check again."),
     "no_provider": (
         "No Guardian model provider integration instance is enabled, so there is no model to call.",
-        "Add and enable exactly one of Guardian Vertex, Guardian Foundry or Guardian Cohere (Settings > Integrations > "
-        "Instances), press Test, then run this check again. See docs/MODEL_SETUP.md."),
+        "Add and enable exactly one of Guardian Vertex, Guardian Foundry, Guardian OpenAI-Compatible, Guardian GLM or Guardian Cohere "
+        "(Settings > Integrations > Instances), press Test, then run this check again. See docs/MODEL_SETUP.md."),
     "many_providers": (
         "More than one Guardian model provider instance is enabled; they all answer the same command, so the platform picks "
         "one of them.",
@@ -2935,7 +2997,7 @@ GUARDIAN_HC_PROBLEMS = {
     "model_selection_unsupported": (
         "This provider cannot choose a model per call (Cohere North has one fixed agent), so routing to another model is "
         "ignored.",
-        "Leave guardian_model_routing empty for this provider, or use Foundry or Vertex if you need routing."),
+        "Leave guardian_model_routing empty for this provider, or use Foundry, Vertex, OpenAI-Compatible or GLM if you need routing."),
     "model_no_answer": (
         "The model answered, but not with OK. It may be a reasoning model that spent its budget, or the prompt was filtered.",
         "Read the reply shown. If it is empty, raise the provider's output limit or check the content filter; if the model "
@@ -3001,9 +3063,18 @@ GUARDIAN_HC_PROBLEMS = {
         "The one tiny XQL query failed (the dataset may not exist on this tenant, the API user may lack the right, or the "
         "daily compute quota is used).",
         "Read the error text. Check the Core REST API user's permissions and the quota."),
+    "job_enabled": (
+        "A Guardian Job is enabled and will run on its schedule. Guardian ships its Jobs disabled.",
+        "This is fine if you enabled it on purpose after the model worked. Otherwise disable it on the Jobs page."),
+    "job_missing": (
+        "A Guardian Job is not on the server (Jobs are not created by a pack upload alone).",
+        "Create the Jobs as the install guide describes (scripts/deploy_jobs.py, or by hand from the Jobs folder)."),
+    "audit_large": (
+        "The shared audit List has grown large, and nothing on this tenant trims it on a schedule.",
+        "Run !GuardianHousekeeping once (from the Playground or an issue's War Room); repeat monthly on a tenant without the scheduled sweep."),
     "kill_switch_on": (
         "The Guardian kill switch is ON, so no run proceeds and the bridge refuses every tool call.",
-        "Press Resume Agent in the SOC Agent layout when it is safe to run again."),
+        "Turn it off with !guardian-killswitch state=off (or the Resume button where the layout has one) when it is safe to run again."),
     "job_guard": (
         "A Guardian Job was auto-disabled after repeated failures.",
         "Fix the cause (usually the model provider), then re-enable the Job on the Jobs page."),
@@ -3235,14 +3306,23 @@ def guardian_hc_current_incident():
 # --- 1. package content ------------------------------------------------------------------------------------------------------
 
 def guardian_hc_compare(section, label, expected, found, problem_missing="item_missing", missing_status="FAIL", extra_known=(),
-                        extra_prefixes=(), report_extra=True):
+                        extra_prefixes=(), report_extra=True, classes=()):
     """Compare the names a pack ships with the names on the tenant, ignoring case (a slash-command automation is named
-    `guardian-approve`). One PASS line, or a FAIL/WARN per kind of difference."""
+    `guardian-approve`). One PASS line, or a FAIL/WARN per kind of difference.
+
+    `classes` are ``(label, names)`` groups an edition may leave out whole: a group of which nothing is on the tenant is one SKIP
+    line ("not in this edition") and is not expected; a group of which some is there keeps its missing names as missing."""
     expected, found = set(expected), set(found)
     lowered_found = {n.lower() for n in found}
+    results = []
+    for class_label, names in classes:
+        names = set(names) & expected
+        if names and not any(n.lower() in lowered_found for n in names):
+            expected -= names
+            results.append(guardian_hc_result(section, "{} ({})".format(label, class_label), "SKIP",
+                                              "not in this edition: none of its {} items is installed".format(len(names))))
     lowered_expected = {n.lower() for n in expected}
     missing = sorted(n for n in expected if n.lower() not in lowered_found)
-    results = []
     if missing:
         results.append(guardian_hc_result(section, label, missing_status, "{} of {} missing: {}".format(
             len(missing), len(expected), guardian_hc_names(missing)), problem_missing))
@@ -3280,7 +3360,8 @@ def guardian_hc_names_from(data, keys, name_keys=("name", "id")):
     return names
 
 
-def guardian_hc_check_search(section, label, uri, body, keys, expected, problem_missing="script_missing", state=None, prove=None):
+def guardian_hc_check_search(section, label, uri, body, keys, expected, problem_missing="script_missing", state=None, prove=None,
+                             classes=(), store=None):
     """One search. ``prove`` names an item that must be in the answer if the search works (this very script, for the automation
     search): when it is not, the query itself is suspect and the answer is a WARN, not a list of missing items."""
     reply = guardian_hc_rest_post(uri, body)
@@ -3298,18 +3379,52 @@ def guardian_hc_check_search(section, label, uri, body, keys, expected, problem_
                                        "({} found)".format(prove, len(names)), "unverified")]
     elif state is not None and not names and not state.get("search_proven", False):
         return [guardian_hc_result(section, label, "WARN", "nothing was found, and the automation search could not be trusted either", "unverified")]
-    return guardian_hc_compare(section, label, expected, names, problem_missing)
+    if store is not None and state is not None:
+        state[store] = {n.lower() for n in names}
+    return guardian_hc_compare(section, label, expected, names, problem_missing, classes=classes)
+
+
+def guardian_hc_companions(state, key, companions):
+    """Whether the content an optional class is installed with is on the tenant: ``True``, ``False``, or ``None`` when the search
+    that would show it could not be trusted."""
+    found = state.get(key)
+    if found is None:
+        return None
+    return any(c.lower() in found for c in companions)
+
+
+def guardian_hc_class_edition(section, label, present, has_companions, what):
+    """The decision for a class an edition may leave out, made from BOTH the class and the content it is installed with. Returns
+    ``(skip, extra)``: ``skip`` is a SKIP result when neither is on the tenant ("not in this edition"), and ``extra`` is a FAIL
+    result when the class is there without that content. Everything else (the class missing while its content is there, a class
+    that is only partly there) is left to the comparison of the manifest."""
+    if has_companions is False and not present:
+        return [guardian_hc_result(section, label, "SKIP", "not in this edition: neither it nor the {} installed with it is on this tenant".format(what))], []
+    if has_companions is False and present:
+        return [], [guardian_hc_result(section, label, "FAIL", "installed, but none of the {} that go with it is: the edition is incomplete".format(what),
+                                       "item_missing")]
+    return [], []
 
 
 def guardian_hc_check_get(section, label, uri, expected, name_keys, keys=(), problem_missing="item_missing", missing_status="FAIL",
-                          report_extra=True):
+                          report_extra=True, absent_status=None, has_companions=None, what=""):
+    """Compare a GET answer with a manifest. With `absent_status`, a class of which NOTHING is there gets that status and a class
+    of which some is there gets `missing_status` (a partial class is a FAIL, an absent one only a WARN). `has_companions` (see
+    `guardian_hc_companions`) makes the class an optional one: it is always asked for, and it is SKIPped only when neither it nor
+    its companions are there, and a FAIL when one is there without the other."""
     reply = guardian_hc_rest_get(uri)
     if not reply["ok"]:
         return [guardian_hc_result(section, label, "WARN", "could not ask the tenant: {}".format(reply["error"]), "unverified")]
     names = guardian_hc_names_from(reply["data"], keys, name_keys)
     if names is None:
         return [guardian_hc_result(section, label, "WARN", "the tenant answered in a shape this check does not know", "unverified")]
-    return guardian_hc_compare(section, label, expected, names, problem_missing, missing_status, report_extra=report_extra)
+    present = bool({n.lower() for n in expected} & {n.lower() for n in names})
+    skip, extra = guardian_hc_class_edition(section, label, present, has_companions, what)
+    if skip:
+        return skip
+    if absent_status and not present:
+        missing_status = absent_status
+    return extra + guardian_hc_compare(section, label, expected, names, problem_missing, missing_status, report_extra=report_extra)
 
 
 #: Two ways to list the types. Which one includes the types a pack installed differs between server versions, so both are asked
@@ -3336,15 +3451,57 @@ def guardian_hc_check_types(section, label, expected):
     return guardian_hc_compare(section, label, expected, names, "item_missing")
 
 
+def guardian_hc_job_enabled(row):
+    """Whether a Job object is enabled: its derived `schedulingStatus`, else `forceDisable`; ``None`` when neither is there."""
+    status = str(row.get("schedulingStatus") or "").strip().lower()
+    if status:
+        return status == "enabled"
+    if "forceDisable" in row:
+        return not row.get("forceDisable")
+    return None
+
+
+def guardian_hc_jobs(section, state, has_companions=None, what=""):
+    # No query on purpose: a wildcard name query matches nothing on some servers, so every Job is asked for and the Guardian ones kept.
+    reply = guardian_hc_rest_post("/jobs/search", {"page": 0, "size": 200})
+    if not reply["ok"]:
+        return [guardian_hc_result(section, "Jobs", "WARN", "could not ask the tenant: {}".format(reply["error"]), "unverified")]
+    rows = reply["data"].get("data") if isinstance(reply["data"], dict) else None
+    if rows is None and isinstance(reply["data"], dict) and reply["data"].get("total") in (0, "0"):
+        rows = []
+    if not isinstance(rows, list):
+        return [guardian_hc_result(section, "Jobs", "WARN", "the tenant answered in a shape this check does not know", "unverified")]
+    found = {row["name"]: row for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)
+             and row["name"].lower().startswith("guardian")}
+    total = reply["data"].get("total")
+    if isinstance(total, int) and total > len(rows) and not set(GUARDIAN_HC_JOBS) <= set(found):
+        return [guardian_hc_result(section, "Jobs", "WARN", "the tenant has {} Jobs and the search returned {}, so a missing Job "
+                                   "cannot be told from one on a later page".format(total, len(rows)), "unverified")]
+    present = bool(set(GUARDIAN_HC_JOBS) & set(found))
+    skip, extra = guardian_hc_class_edition(section, "Jobs", present, has_companions, what)
+    if skip:
+        return skip
+    # the Jobs are created by hand: none yet is a WARN (create them), some but not all is a FAIL
+    status = "FAIL" if present else "WARN"
+    results = extra + guardian_hc_compare(section, "Jobs", GUARDIAN_HC_JOBS, found, "job_missing", status)
+    enabled = sorted(name for name, row in found.items() if name in GUARDIAN_HC_JOBS and guardian_hc_job_enabled(row))
+    if enabled:
+        results.append(guardian_hc_result(section, "Jobs enabled", "WARN", "{} Guardian Job(s) are enabled: {}".format(len(enabled), ", ".join(enabled)),
+                                          "job_enabled", ["A Job runs on its schedule without anyone watching: enable one only after this check passes."]))
+    else:
+        results.append(guardian_hc_result(section, "Jobs enabled", "PASS", "no Guardian Job is enabled (as shipped)"))
+    return results
+
+
 def guardian_hc_section_content(state):
     section = "Package content"
     out = []
     out += guardian_hc_guard(section, "Automations", lambda: guardian_hc_check_search(
         section, "Automations", "/automation/search", {"query": "name:Guardian*", "page": 0, "size": 500}, ("scripts", "data"),
-        GUARDIAN_HC_SCRIPTS, state=state, prove="GuardianHealthCheck"))
+        GUARDIAN_HC_SCRIPTS, state=state, prove="GuardianHealthCheck", classes=GUARDIAN_HC_OPTIONAL_SCRIPTS, store="script_names"))
     out += guardian_hc_guard(section, "Playbooks", lambda: guardian_hc_check_search(
         section, "Playbooks", "/playbook/search", {"query": "name:Guardian*", "page": 0, "size": 200}, ("playbooks", "data"),
-        GUARDIAN_HC_PLAYBOOKS, "item_missing", state=state))
+        GUARDIAN_HC_PLAYBOOKS, "item_missing", state=state, classes=GUARDIAN_HC_OPTIONAL_PLAYBOOKS, store="playbook_names"))
 
     def lists():
         reply = guardian_hc_rest_get("/lists/names")
@@ -3364,10 +3521,37 @@ def guardian_hc_section_content(state):
     out += guardian_hc_guard(section, "Fields", lambda: guardian_hc_check_get(
         section, "Issue fields", "/incidentfields", GUARDIAN_HC_FIELDS, ("cliName", "name"), ("incidentFields", "IncidentFields", "data")))
     out += guardian_hc_guard(section, "Types", lambda: guardian_hc_check_types(section, "Issue types", GUARDIAN_HC_TYPES))
+    layouts = guardian_hc_companions(state, "script_names", GUARDIAN_HC_LAYOUT_COMPANIONS)
+    jobs = guardian_hc_companions(state, "playbook_names", GUARDIAN_HC_JOB_COMPANIONS)
+    soc_agent = guardian_hc_companions(state, "script_names", GUARDIAN_HC_INDICATOR_COMPANIONS)
     out += guardian_hc_guard(section, "Layouts", lambda: guardian_hc_check_get(
         section, "Layouts", "/layouts", GUARDIAN_HC_LAYOUTS, ("id", "name"), ("layouts", "layoutsContainers", "Layouts", "data"),
-        missing_status="WARN"))
+        missing_status="FAIL", absent_status="WARN", has_companions=layouts, what="layout sections and buttons"))
+    out += guardian_hc_guard(section, "Jobs", lambda: guardian_hc_jobs(section, state, jobs, "playbooks that only a Job runs"))
+    out += guardian_hc_guard(section, "Indicator type", lambda: guardian_hc_check_get(
+        section, "Indicator type", "/reputation", GUARDIAN_HC_INDICATOR_TYPES, ("id", "name"), ("reputations", "indicatorTypes", "data"),
+        "item_missing", absent_status="WARN", has_companions=soc_agent, what="SOC Agent automations"))
+    out += guardian_hc_guard(section, "Indicator fields", lambda: guardian_hc_check_get(
+        section, "Indicator fields", "/indicatorfields", GUARDIAN_HC_INDICATOR_FIELDS, ("id", "cliName", "name"),
+        ("indicatorFields", "IndicatorFields", "fields", "data"), "item_missing", report_extra=False, absent_status="WARN",
+        has_companions=soc_agent, what="SOC Agent automations"))
+    out += guardian_hc_guard(section, "Audit list size", lambda: guardian_hc_audit_size(state))
     return out
+
+
+def guardian_hc_audit_size(state):
+    """A WARN when the shared audit List is large: only the scheduled housekeeping sweep trims it, and an edition without Jobs
+    does not have one, so the operator runs `!GuardianHousekeeping` by hand."""
+    section = "Package content"
+    entry = guardian_hc_get_list(state, "guardian_audit")
+    if not entry["ok"]:
+        return [guardian_hc_result(section, "Audit list size", "PASS", "guardian_audit does not exist yet; it is created on first use")] \
+            if not entry["exists"] else [guardian_hc_result(section, "Audit list size", "WARN", "it could not be read: {}".format(entry["error"]), "unverified")]
+    size = len((entry["text"] or "").encode("utf-8"))
+    if size > GUARDIAN_HC_AUDIT_WARN_BYTES:
+        return [guardian_hc_result(section, "Audit list size", "WARN", "guardian_audit holds {:,} KB (over {:,} KB)".format(
+            size // 1024, GUARDIAN_HC_AUDIT_WARN_BYTES // 1024), "audit_large")]
+    return [guardian_hc_result(section, "Audit list size", "PASS", "guardian_audit holds {:,} KB".format(size // 1024))]
 
 
 # --- 2. lists valid ----------------------------------------------------------------------------------------------------------
@@ -3815,9 +3999,10 @@ def guardian_hc_section_model(state):
 
     args = state["args"]
     enabled = [p for p in state["providers"] if p["enabled"]]
-    configured = None
+    configured = []
     if state["search"] is not None:
-        configured = (guardian_enabled_llm_provider(state["search"]) or {}).get("configured_model")
+        found = guardian_enabled_llm_provider(state["search"]) or {}
+        configured = [str(found[k]).lower() for k in ("called_model", "configured_model") if found.get(k)]
 
     def answer():
         if not args["test_model"]:
@@ -3845,7 +4030,7 @@ def guardian_hc_section_model(state):
             models = guardian_hc_routing_models(entry["data"]) if entry["parsed"] else []
         if not args["test_routing"]:
             return guardian_hc_result(section, "Routed models", "SKIP", "test_routing is false")
-        models = [m for m in models if not configured or m.lower() != str(configured).lower()]
+        models = [m for m in models if m.lower() not in configured]
         if not models:
             return guardian_hc_result(section, "Routed models", "PASS", "no model other than the configured one is routed")
         if not enabled:

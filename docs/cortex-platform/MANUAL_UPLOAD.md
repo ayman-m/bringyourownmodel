@@ -1,6 +1,6 @@
 # Guardian for the Cortex platform: manual upload, file by file
 
-Use this package only when you cannot install the pack (the **Guardian-...-v<version>.zip** download does that in one step, with the install script, the console pack upload or `demisto-sdk`).
+Use this package only when you cannot install the pack (the **Guardian-Cortex-Platform-v<version>.zip** download does that in one step, with the install script, the console pack upload or `demisto-sdk`).
 Here every file is imported **one at a time**, in order. The files are prepared for that: they are not the same as the files inside the pack.
 
 **Why a separate package.** A pack install reads each item in the pack's own format. The console's one-by-one upload does not: it takes the **file name** as the item's name and the **file text** as its content.
@@ -10,6 +10,7 @@ That is harmless for scripts, integrations and playbooks (the name is inside the
 **Limits.**
 - Items imported one by one are ordinary content, not an installed pack. The lists that hold the security policy are **editable** by operators; with a pack install they are locked. The agent itself is still blocked from writing them, because `GuardianToolBridge` and its denylist refuse those writes either way.
 - You repeat the import for every upgrade.
+- This edition has no layouts, Jobs or indicator types, so there is nothing to import for them; see the install guide, "What replaces the Jobs and the layouts".
 - The console documents an import button for few content types (marked below). For the rest, use the API call, or the pack install.
 
 ## Lists: do this exactly
@@ -29,6 +30,7 @@ Settings > Configurations > Object Setup > **Lists** > **Add a List**. For each 
 | `guardian_persona` | JSON | `Lists/guardian_persona.json` | Who the agent is and how it behaves |
 | `guardian_prompt_head` | JSON | `Lists/guardian_prompt_head.json` | The start of the system prompt |
 | `guardian_prompt_tail` | JSON | `Lists/guardian_prompt_tail.json` | The end of the system prompt |
+| `guardian_prompt_report` | JSON | `Lists/guardian_prompt_report.json` | The prompt of the report step (the step has a built-in copy, so an older install still works) |
 | `guardian_pricing` | JSON | `Lists/guardian_pricing.json` | Per-model prices, so cost can be calculated |
 | `guardian_model_catalog` | JSON | `Lists/guardian_model_catalog.json` | Documented context limits of commonly used models, so a known model needs no probe |
 | `guardian_skills_index` | JSON | `Lists/guardian_skills_index.json` | The menu of skills the agent can load |
@@ -57,25 +59,27 @@ A list that shows a wrapper like that was loaded from a pack file: delete it and
 | Step | Content type | Folder | Needs | Console (as documented) | API |
 |---|---|---|---|---|---|
 | 1 | Issue fields | `IncidentFields/` | nothing | Settings > Configurations > Object Setup > Issues > **Fields** > New Field. The guide describes **export** of fields; no import is documented | `POST /incidentfields/import` |
-| 2 | Indicator fields | `IndicatorFields/` | nothing | Settings > Configurations > Object Setup > Indicators > **Fields** > New Field. No import documented | `POST /incidentfields/import` |
-| 3 | Lists (what each one does: [`../CONTENT_REFERENCE.md`](../CONTENT_REFERENCE.md#1-lists)) | `Lists/` | nothing | Settings > Configurations > Object Setup > **Lists** > **Add a List**. No import documented | `POST /lists/save` |
-| 4 | Integrations | `Integrations/` | nothing | No console import is documented | `POST /settings/integration-conf/upload` |
-| 5 | Automations | `Scripts/` | nothing (no order among the 82) | No console import is documented (an object created "by importing a file" counts as a custom object) | `POST /automation/import` |
-| 6 | Playbooks | `Playbooks/` | the automations (the playbooks run 24 of the pack's automations, plus commands of the Core, XQL and Attack Surface Management integrations). **Upload the ten `GuardianTriage<Type>` sub-playbooks before `GuardianTriageAndInvestigateIssue`**, which calls them | No console import is documented. Their YAML carries `adopted: true`, so a playbook saved through the API is already adopted | `POST /playbook/save/yaml` |
-| 7 | Layouts | `Layouts/` | the fields | Settings > Configurations > Object Setup > Issues > **Layouts** > **Import** (JSON): documented | `POST /layouts/import` |
-| 8 | Issue types | `IncidentTypes/` | the layout and the playbooks | No page for importing issue types is documented | `POST /incidenttypes/import` |
-| 9 | Indicator type | `IndicatorTypes/` | the indicator layout (step 7) | Settings > Configurations > Object Setup > Indicators > **Types** > New. No import documented | `POST /reputation/import` |
-| 10 | Jobs | `Jobs/` | the playbooks | **Investigation & Response > Automation > Jobs** > **New Job** > Time triggered > **Create new job** (no import documented) | `POST /jobs`, or `tools/create_jobs.py` |
-| 11 | Model instance | | the integrations | Settings > Configurations > Integrations, add an instance | see MODEL_SETUP |
+| 2 | Lists (what each one does: `docs/CONTENT_REFERENCE.md` in the repository) | `Lists/` | nothing | Settings > Configurations > Object Setup > **Lists** > **Add a List**. No import documented | `POST /lists/save` |
+| 3 | Integrations | `Integrations/` | nothing | No console import is documented | `POST /settings/integration-conf/upload` |
+| 4 | Automations | `Scripts/` | nothing (no order among the 63) | No console import is documented (an object created "by importing a file" counts as a custom object) | `POST /automation/import` |
+| 5 | Playbooks | `Playbooks/` | the automations (the playbooks run the pack's automations, among them `GuardianReportBuild` and `GuardianLookup`, plus commands of the Core, XQL and Attack Surface Management integrations). **Upload the ten `GuardianTriage<Type>` sub-playbooks before `GuardianTriageAndInvestigateIssue`**, which calls them | No console import is documented. Their YAML carries `adopted: true`, so a playbook saved through the API is already adopted | `POST /playbook/save/yaml` |
+| 6 | Issue types | `IncidentTypes/` | the playbooks | No page for importing issue types is documented | `POST /incidenttypes/import` |
+| 7 | Model instance | | the integrations | Settings > Configurations > Integrations, add an instance | see MODEL_SETUP |
 
-Skip the widgets and the `Dashboards/` folder: Cortex platform does not install them, and that dashboard is in the XSOAR format. There is no pre-process rule.
+This edition has no layouts, no Jobs and no indicator types (the tenant has none), so there is nothing to import for them, and no pre-process rule. The issue types carry no layout. Skip the widgets and the `Dashboards/` folder: the Cortex platform does not install them, and that dashboard is in the XSOAR format.
 
-**Dashboard (optional, after the first runs).** `XSIAMDashboards/dashboard-GuardianPerformance.json` is a native Cortex dashboard of 17 XQL widgets over the `issues` dataset: verdicts, confidence, cost, ticks, model, tool calls, tool failures, approvals, calibration-gate actions and the latest runs. Import it from **Dashboards & Reports > Dashboard Manager > Import** (JSON); you become its owner and its access is Restricted until you share it. It reads the fields Guardian writes on each issue (`guardianverdict`, `guardianconfidence`, `guardiancostusd`, `guardiantickcount`, `guardianmodel`, `guardiantoolcalls`, `guardiantoolfailures`, `guardianapprovalsrequested`, `guardiantoolsused`, `guardiangateaction`), so import the issue fields first. Runs made before the activity fields existed show verdict, confidence, cost and ticks only. Every widget runs an XQL query, so each refresh uses compute units from the tenant's daily XQL quota.
+**What replaces the Jobs.** Nothing runs on a schedule. Run `!GuardianHousekeeping` monthly (weekly on a busy tenant), and after the first install, after a change of model and monthly run `!guardian-probe-model` then `!GuardianModelProfileUpdate` (a model in the model catalogue needs neither). The install guide has the whole list, under "What replaces the Jobs and the layouts".
+
+**What is new in the automations and playbooks.** `GuardianReportBuild` builds the structured report of a run (the last task of `GuardianAgentLoop` and `GuardianTriageAndInvestigateIssue`); with no layouts, the report is posted as one War Room note tagged `guardian-report`. `GuardianLookup` runs the optional lookups of the nine typed triage playbooks without stopping them when a command is missing. Both are used by playbooks, so import them first.
+
+**Dashboard (optional, after the first runs).** `XSIAMDashboards/dashboard-GuardianPerformance.json` is a native dashboard of 17 XQL widgets over the `issues` dataset: verdicts, confidence, cost, ticks, model, tool calls, tool failures, approvals, calibration-gate actions and the latest runs. Import it from **Dashboards & Reports > Dashboard Manager > Import** (JSON); you become its owner and its access is Restricted until you share it. It reads the fields Guardian writes on each issue (`guardianverdict`, `guardianconfidence`, `guardiancostusd`, `guardiantickcount`, `guardianmodel`, `guardiantoolcalls`, `guardiantoolfailures`, `guardianapprovalsrequested`, `guardiantoolsused`, `guardiangateaction`), so import the issue fields first. Runs made before the activity fields existed show verdict, confidence, cost and ticks only. Every widget runs an XQL query, so each refresh uses compute units from the tenant's daily XQL quota.
 
 **API payloads** (when you use the API column). Send each file on its own, one call at a time, with a pause between calls:
-- Fields and indicator fields: a JSON file `{"incidentFields": [ <the file's content> ]}`, as multipart form field `file`.
-- Incident types and the indicator type: a JSON file holding an **array** with the file's content as its one element, as multipart form field `file`.
-- Layouts, integrations, automations (scripts) and playbooks: the file as it is, as multipart form field `file`.
+- Fields: a JSON file `{"incidentFields": [ <the file's content> ]}`, as multipart form field `file`.
+- Issue types: a JSON file holding an **array** with the file's content as its one element, as multipart form field `file`.
+- Integrations, automations (scripts) and playbooks: the file as it is, as multipart form field `file`.
 - Lists: a JSON body `{"id": "<name>", "name": "<name>", "data": "<the file's whole text>", "type": "json" or "markdown", "version": -1}`.
 
-**After the last step**, add a model provider (step 11), then run `!GuardianHealthCheck` in the Playground or in any issue: it reports what is missing or wrong, with the fix. When you upgrade, upload the new automation `GuardianHealthCheck`, the changed `GuardianModelProfileCheck` (it gained the `read_only` argument; an older copy would save the model profile when the health check runs it) and the replaced list `guardian_tool_denylist` (it now names the health check) before you run it.
+**After the last step**, add a model provider (step 7), then run `!GuardianHealthCheck` in the Playground or in any issue: it reports what is missing or wrong, with the fix. Content this edition leaves out is reported as "not in this edition".
+
+**Upgrading by hand to 1.0.3.** Import again, in the same order: the lists `guardian_prompt_report` (new), `guardian_settings` (new `report_enabled` and `report_max_calls`) and `guardian_tool_denylist`; the automations `GuardianReportBuild` and `GuardianLookup` (new), `GuardianLayoutRecommendedActions`, `GuardianToolBridge`, `GuardianHealthCheck` and `GuardianReasoningTick`; and the playbooks `GuardianAgentLoop`, `GuardianApprovalGate`, `GuardianTriageAndInvestigateIssue` and the nine typed `GuardianTriage<Type>` sub-playbooks (sub-playbooks first). Before you import a playbook over one that you rearranged in the editor, copy its layout (the `view` blocks) into the file, or the import undoes your arrangement.

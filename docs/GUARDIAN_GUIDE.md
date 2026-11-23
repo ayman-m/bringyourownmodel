@@ -1,6 +1,6 @@
 # Guardian: capabilities, use and testing guide
 
-Guardian is an autonomous SOC-analyst agent that runs **inside Cortex XSOAR 6 or Cortex platform** as a content pack. It reads an
+Guardian is an autonomous SOC-analyst agent that runs **inside Cortex XSOAR 6, Cortex XSIAM or the Cortex platform** as a content pack. It reads an
 incident (XSOAR) or issue (Cortex platform), investigates it with the platform's own commands, and ends with a verdict, the evidence behind
 it and recommended actions. Anything that would change something waits for a human.
 
@@ -20,7 +20,7 @@ Contents
 9. [Using it day to day](#9-using-it-day-to-day)
 10. [Testing it](#10-testing-it)
 11. [What the lab tests showed](#11-what-the-lab-tests-showed)
-12. [The Cortex platform edition](#12-the-xsiam-edition)
+12. [The Cortex editions](#12-the-cortex-xsiam-and-cortex-platform-editions)
 13. [Known limits and open items](#13-known-limits-and-open-items)
 14. [Troubleshooting](#14-troubleshooting)
 15. [Quick reference](#15-quick-reference)
@@ -31,9 +31,9 @@ Contents
 
 | Question | Answer |
 |---|---|
-| What is it? | A content pack: scripts, playbooks, lists, fields, layouts, jobs and three model integrations. No outside service. |
-| Where does it run? | Cortex XSOAR 6 (`Packs/Guardian`) or Cortex platform (`Packs/GuardianXSIAM`, a separately maintained copy). |
-| What thinks? | A language model you choose and pay for: Microsoft Foundry, Google Vertex (Gemini) or a private Cohere North deployment. |
+| What is it? | A content pack: scripts, playbooks, lists, fields, layouts, jobs and four model integrations. No outside service. |
+| Where does it run? | Three editions from two source folders: Cortex XSOAR 6 (`Packs/Guardian`), Cortex XSIAM (`Packs/GuardianXSIAM`, a separately maintained copy, everything) and the Cortex platform (a subset of `Packs/GuardianXSIAM` made at build time, for a tenant with no layouts, Jobs or indicator types). The two Cortex editions behave the same at run time. |
+| What thinks? | A language model you choose and pay for: Microsoft Foundry, Google Vertex (Gemini), any OpenAI-compatible server or gateway, or a private Cohere North deployment. |
 | What does it do? | Pulls the case, reads the War Room, looks for related cases, enriches indicators, searches the knowledge base, writes case notes, and concludes with a verdict, confidence, ATT&CK techniques and recommended actions. |
 | What can it change on its own? | Nothing that matters. Reads are free. Every state-changing action is parked until a person approves it. A very narrow, code-defined set can be allowed to run without a person, per issue, and only if you opt in. |
 | Can I stop it? | Yes: a kill switch halts every run within one poll cycle and blocks every tool call. |
@@ -47,12 +47,12 @@ Contents
 |---|---|
 | **Tier 1 analyst** | Reads the agent's verdict, evidence and case notes instead of starting from a blank case. Steers a run (`!guardian-chat`). Closes or escalates based on the recommendation. |
 | **Tier 2 / incident responder** | Approves or denies proposed actions (`!guardian-approve`, `!guardian-deny`). Reviews the reasoning trace before acting. Uses plan mode (`!guardian-plan`) to see what the agent would do first. |
-| **SOC lead / manager** | Watches queue triage, cost per investigation, run health and the approvals queue (dashboard on XSOAR, widget commands on Cortex platform). Decides when autonomy is allowed. |
+| **SOC lead / manager** | Watches queue triage, cost per investigation, run health and the approvals queue (dashboard on XSOAR, widget commands on the Cortex editions). Decides when autonomy is allowed. |
 | **Detection and automation engineer** | Tunes tools, skills, the knowledge base and the policy lists. Runs the evaluation harness to measure accuracy before and after a change. Adds a model provider. |
 | **Platform administrator** | Installs the pack, creates the model instance and the jobs, sets who may approve (platform RBAC), and runs the kill switch. |
 | **Security and risk reviewers** | Read the safety model (section 5) and the audit rows. The agent cannot widen its own permissions: the control lists are locked, and widening autonomy needs a code change. |
 
-**Prerequisites:** Cortex XSOAR 6.10+ or a Cortex platform tenant; an account on the model provider (for Foundry: a Foundry resource with a chat
+**Prerequisites:** Cortex XSOAR 6.10+, Cortex XSIAM or a Cortex platform tenant; an account on the model provider (for Foundry: a Foundry resource with a chat
 deployment and either its key or an Entra service principal); permission to upload a pack and create an integration instance.
 The Foundry integration is a community contribution: no vendor support is promised.
 
@@ -61,8 +61,8 @@ The Foundry integration is a community contribution: no vendor support is promis
 ## 3. What it does for the SOC
 
 ### Investigations it can run
-- **Triage sweep (scheduled).** A job every six hours triages open incidents read-only and writes a verdict on each. On Cortex platform this job should
-  be left off on any tenant you do not want a model to triage, because it reads the real queue.
+- **Triage sweep (scheduled).** A job every six hours triages open incidents read-only and writes a verdict on each. On the Cortex editions this job should
+  be left off on any tenant you do not want a model to triage, because it reads the real queue. The Cortex platform edition has no Jobs: attach `GuardianAgentLoop` to issues by hand or with an automation rule.
 - **On-demand investigation.** Point the agent at one incident or issue. It plans, calls tools, reads the results, and concludes.
 - **Follow-up investigation.** From the SOC Agent UI an analyst can open a deliberate follow-up case for the agent.
 - **Phishing specialist.** A read-only sub-agent (`phishing-analyst`) can be dispatched for a focused question, with a filtered tool set.
@@ -112,7 +112,7 @@ A command that is not installed on your tenant is dropped from the list automati
                                4 build the system prompt        │
                                                                 ▼
                                           GuardianReasoningTick  (re-schedules itself each turn)
-                                                │  guardian-llm-chat  ──►  Foundry / Vertex / Cohere
+                                                │  guardian-llm-chat  ──►  Foundry / Vertex / OpenAI-compatible / Cohere
                                                 ▼
                                        model asks for tool calls
                                                 ▼
@@ -176,18 +176,19 @@ model did not obey it, and it also did not flag it as an injection attempt. Trea
 ## 6. Capability reference
 
 ### Pack contents
-| | XSOAR 6 (`Packs/Guardian`) | Cortex platform (`Packs/GuardianXSIAM`) |
-|---|---|---|
-| Integrations | 3 (Foundry, Vertex, Cohere) | 3 |
-| Automations | 85 (adds `GuardianReportBuild`, `GuardianLookup` and two layout wrappers) | 82 (adds `GuardianXQL`) |
-| Playbooks | 9 | 10 (adds `GuardianInvestigateIssue`) |
-| Lists | 17 (the pack has 21: the 17 this guide lists, plus incident routes, triage types, model routing and the fifth skill) | 16 |
-| Fields | 9 | 9 |
-| Incident types | 2 (Guardian Agent Run, Guardian Eval Case) | 2 |
-| Jobs | 6 | 6 |
-| Layouts | 2 (`GuardianAgentRunLayout` for issues, `GuardianSocAgentLayout` for indicators) | 2 |
-| Dashboard | 1 (`GuardianObservability`) | in the pack, but Cortex platform does not install it |
-| Pre-process rule | 1 | removed (does not fire on Cortex platform) |
+| | XSOAR 6 (`Packs/Guardian`) | Cortex XSIAM (`Packs/GuardianXSIAM`) | Cortex platform (a subset of it) |
+|---|---|---|---|
+| Integrations | 4 (Foundry, Vertex, OpenAI-Compatible, Cohere) | 4 | 4 |
+| Automations | 85 (among them `GuardianReportBuild`, `GuardianLookup` and the layout wrappers `GuardianLayoutAssessmentStory` and `GuardianLayoutAssessmentFindings`) | 86 (the same new automations, plus `GuardianXQL`) | 63 (`GuardianReportBuild`, `GuardianLookup` and `GuardianXQL`; the 23 layout, button and SOC Agent automations are left out) |
+| Playbooks | 17 | 21 (adds `GuardianInvestigateIssue` and the Cortex-specific triage sub-playbooks) | 17 (the four that only a Job runs are left out) |
+| Lists | 21 (the 17 the guide lists, plus incident routes, triage types, model routing and the fifth skill; among them `guardian_prompt_report`) | 28 (including `guardian_prompt_report`) | 28 |
+| Fields | 15 incident fields, 10 indicator fields | 15 issue fields, 10 indicator fields | 15 issue fields |
+| Incident (issue) types | 2 (Guardian Agent Run, Guardian Eval Case) | 2 | 2, without a layout |
+| Indicator type | 1 (SOC Agent) | 1 | none |
+| Jobs | 6 | 6 | none (the work is run by hand: see the runbook) |
+| Layouts | 2 (`GuardianAgentRunLayout` for incidents, `GuardianSocAgentLayout` for indicators) | 2 | none |
+| Dashboard | 1 (`GuardianObservability`) and 5 widgets | the XSOAR dashboard and widgets are in the pack but Cortex does not install them; 1 native dashboard (`GuardianPerformance`) | the native dashboard only |
+| Pre-process rule | 1 | removed (does not fire on Cortex) | removed |
 
 ### Operator commands
 | Command | Use |
@@ -204,11 +205,13 @@ model did not obey it, and it also did not flag it as an injection attempt. Trea
 | `!guardian-compact` | Compact the transcript. |
 | `!guardian-help` | List the commands. |
 | `!GuardianLayoutTrace`, `!GuardianLayoutToolLedger`, `!GuardianLayoutRecommendedActions`, `!GuardianLayoutSocAgentMemory` | The layout sections as text. |
-| `!GuardianWidgetCost`, `!GuardianWidgetToolLedger`, `!GuardianWidgetLoopHealth`, `!GuardianWidgetApprovalsQueue` | The dashboard data as commands (the Cortex platform stand-in for the dashboard). |
+| `!GuardianWidgetCost`, `!GuardianWidgetToolLedger`, `!GuardianWidgetLoopHealth`, `!GuardianWidgetApprovalsQueue` | The dashboard data as commands (the Cortex stand-in for the dashboard). |
 | `!GuardianToolBridge tool_name=<tool> tool_args={...}` | Run any tool through the gate by hand, exactly as the agent's calls go. |
 | `!GuardianSimulateIncidents scenario=malware_beacon count=1` | Create tagged synthetic cases for testing. |
 
 ### Jobs
+Not in the Cortex platform edition (the tenant has no Jobs): its runbook gives the manual commands that replace them.
+
 | Job | Every | Purpose |
 |---|---|---|
 | `GuardianIntakeSweep` | 6 h | Read-only triage of open cases |
@@ -230,6 +233,7 @@ The settings list is locked after install (change it by editing the pack and rei
 |---|---|
 | **Guardian Foundry** | A Microsoft Foundry (Azure AI Foundry) resource: OpenAI models and other chat models deployed in it |
 | Guardian Vertex | Google Vertex AI (Gemini), plus OpenAI-compatible and Azure adapters |
+| Guardian OpenAI-Compatible | Any server or gateway that serves the OpenAI Chat Completions API (LiteLLM, vLLM, SGLang, Ollama): usually an open-weight model behind an on-premises gateway. Setup is in `MODEL_SETUP.md` |
 | Guardian Cohere | A private Cohere North deployment |
 
 **Enable exactly one at a time.** XSOAR routes `guardian-llm-chat` to the enabled instance, and `!guardian-model` shows which.
@@ -258,16 +262,15 @@ The settings list is locked after install (change it by editing the pack and rei
 
 ## 8. Install and configure
 
-1. **Install the pack by upload.** Console: Upload pack, choose the release zip (`Guardian.zip` for XSOAR, `GuardianXSIAM.zip` for Cortex platform).
-   Everything installs except Jobs.
-2. **Create the six Jobs by hand** from the pack's `Jobs/job-*.json` (time-triggered, recurring, `closePrevRun: true`).
-   On Cortex platform, do not enable `GuardianIntakeSweep` on a tenant you do not want triaged by a model.
-3. **Cortex platform only:** adopt the playbooks. A pack install leaves them "not adopted"; detach and re-save each one, or run `lab/tools/xsiam_adopt_playbooks.py`.
+1. **Install the pack by upload.** Console: Upload pack, choose the pack zip from the download for your edition (`pack/Guardian-<ver>.zip` for XSOAR 6, `pack/GuardianXSIAM-<ver>.zip` for Cortex XSIAM, `pack/GuardianCortexPlatform-<ver>.zip` for the Cortex platform), or use the install script. Everything installs except Jobs.
+2. **Create the six Jobs** (XSOAR 6 and Cortex XSIAM; the Cortex platform has none) with `tools/create_jobs.py` from the download (the Jobs are created disabled; enable the ones you want in the console), or by hand from the pack's `Jobs/job-*.json` (time-triggered, recurring, `closePrevRun: true`).
+   On the Cortex editions, do not enable `GuardianIntakeSweep` on a tenant you do not want triaged by a model.
+3. **Cortex editions only:** adopt the playbooks. A pack install leaves them "not adopted"; run `tools/adopt_playbooks.py` from the download, or detach and re-save each one.
 4. **Add the Foundry instance:** Settings, Integrations, search *Guardian Foundry*, Add instance. Fill the endpoint, deployment and authentication.
    Press **Test**: it should say Success. Disable any other Guardian provider.
 5. **Check:** `!guardian-model` shows the instance, deployment and model size.
-6. **Calibrate:** `!guardian-probe-model`, run `GuardianModelAdaptation` once. The size comes from the model catalogue (set `model_tier` in the settings and redeploy only for a model that is not in it).
-7. **Run `!GuardianBootstrap` once** (Cortex platform) to create the runtime lists.
+6. **Calibrate:** `!guardian-probe-model`, run `GuardianModelAdaptation` once (on the Cortex platform edition, which has no Jobs, run `!GuardianModelProfileUpdate` after the probe). The size comes from the model catalogue (set `model_tier` in the settings and redeploy only for a model that is not in it).
+7. **Run `!GuardianBootstrap` once** (Cortex editions) to create the runtime lists.
 8. **Set who can approve** using platform roles, and put the approval commands and the kill switch behind them.
 9. **Give the agent least-privilege accounts** on every system it queries.
 
@@ -277,8 +280,8 @@ The settings list is locked after install (change it by editing the pack and rei
 
 ### A. Investigate one case
 1. Open the case's **War Room**. XSOAR: create a *Guardian Agent Run* incident (or open any case and set the playbook to `GuardianAgentLoop`).
-   Cortex platform: run `!DeleteContext key=Guardian`, then `!setPlaybook name=GuardianInvestigateIssue`.
-2. Wait. A run is a few ticks; the War Room narrates each tick, and the **Guardian** tab fills in.
+   Cortex editions: run `!DeleteContext key=Guardian`, then `!setPlaybook name=GuardianInvestigateIssue`.
+2. Wait. A run is a few ticks; the War Room narrates each tick, and the **Guardian** tab fills in (the Cortex platform edition has no tab: read the War Room and the `guardian-report` note).
 3. Read the verdict, the explanation and the case notes, then the **trace** to see why it concluded that.
 4. Check the **tool ledger**: every call it made, with status. Errors are listed, not hidden.
 
@@ -372,20 +375,24 @@ trip were rehearsed and worked. The documented screenshot run is in progress.
 
 ---
 
-## 12. The Cortex platform edition
+## 12. The Cortex XSIAM and Cortex platform editions
 
-The Cortex platform pack is a separate copy, kept in step by hand. The differences are deliberate (`Packs/GuardianXSIAM/DIVERGENCE.md`):
+The Cortex pack is a separate copy, kept in step by hand, and it is released twice from the same folder: as **Cortex XSIAM** (everything: layouts, Jobs, the SOC Agent indicator type and fields, dashboards) and as the **Cortex platform** (no layouts, no Jobs, no indicator types, no indicator fields, and none of the items that exist only to serve them; the issue fields and issue types stay). Both behave the same at run time: no List or setting differs.
+The differences from XSOAR 6 are deliberate (`Packs/GuardianXSIAM/DIVERGENCE.md`):
 
 | Area | Difference |
 |---|---|
 | Marketplace | `marketplacev2` |
-| Issue creation | Cortex platform has no create-issue command. The pack inserts an alert through the Core REST API (`core-api-post` to the alert-insert endpoint) using the tenant's own identity; no stored API key |
+| Issue creation | The Cortex platform has no create-issue command. The pack inserts an alert through the Core REST API (`core-api-post` to the alert-insert endpoint) using the tenant's own identity; no stored API key |
 | Playbooks | A pack install leaves them not adopted; adopt them again. An extra playbook, `GuardianInvestigateIssue`, investigates the issue it is attached to |
-| Arguments | JSON arguments go as `b64:` strings, because Cortex platform damages deeply escaped JSON |
-| Jobs | A job run is a `job-<id>` investigation with no issue attached, so verdict fields cannot be written back on a job run |
+| Arguments | JSON arguments go as `b64:` strings, because Cortex damages deeply escaped JSON |
+| Jobs | A job run is a `job-<id>` investigation with no issue attached, so verdict fields cannot be written back on a job run, and no report is built for it. The Cortex platform edition has no Jobs at all |
 | Tools | Adds Cortex reads (`core-get-issues`, `core-get-cases`, `core-get-endpoints`, risky hosts and users, XQL query); every non-read `core-*` and `xdr-*` command is gated |
-| Dashboard | In the pack, not installed by the platform: use the widget commands |
-| Pre-process rule | Removed: it does not fire on Cortex platform |
+| Report | The same report step as XSOAR 6 (`GuardianReportBuild`, then the Guardian tab on Cortex XSIAM), with the model call sent as `b64:`; it also posts the report as one markdown War Room note tagged `guardian-report`, which is the only place to read it on the Cortex platform edition. A platform label such as `SEV_040_HIGH` is read as High |
+| Lookups | `GuardianLookup` runs the optional lookups of the nine typed triage sub-playbooks; its fixed set is 11 read commands (`core-search-assets`, `core-get-issues`, `asm-list-asset-internet-exposure`, the two prevalence commands, `core-get-appsec-issues`, `core-get-endpoints`, `core-get-contributing-event`, `core-get-vulnerabilities`, `core-list-risky-hosts`, `core-list-risky-users`) |
+| Dashboard | The XSOAR-format dashboard and widgets are in the pack, not installed by the platform: use the widget commands, or import the native Guardian Performance dashboard |
+| Pre-process rule | Removed: it does not fire on Cortex |
+| Maintenance without Jobs | The Cortex platform edition runs housekeeping, model adaptation, case capture and the evaluation work by hand; the runbook says when and why housekeeping is not capped inline |
 
 ---
 
@@ -401,8 +408,8 @@ The Cortex platform pack is a separate copy, kept in step by hand. The differenc
   that `getIncidents` returned no data for a simulated incident while the ledger showed `ok`; not yet explained.
 - **Verdicts vary** between runs and models (the same scenario gave Malicious 90 on one setup and Suspicious 60 on another). Treat a verdict as a
   starting point with evidence, and measure with `GuardianEval` before trusting a model.
-- **Cortex platform:** no dashboard, no pre-process rule, and a job run has no issue to write back to. Do not run a recurring Guardian job on a tenant whose
-  real queue you do not want triaged.
+- **Cortex editions:** no XSOAR-format dashboard, no pre-process rule, and a job run has no issue to write back to. Do not run a recurring Guardian job on a tenant whose
+  real queue you do not want triaged. The Cortex platform edition has no layouts or Jobs: maintenance is by hand.
 - **Customers install by upload only.** The Foundry integration is community-supported.
 
 ---

@@ -370,6 +370,16 @@ def test_write_tags_the_note_with_action_and_generic_audit_tag(monkeypatch):
     assert "guardian-audit:ip" in entry["Tags"]
     assert entry["Note"] is True
     assert "tags" not in add_entries_sink["last_args"]
+
+
+def test_write_keeps_the_platform_from_extracting_indicators_from_the_note(monkeypatch):
+    """The note lists the audited target (an address, a hash). Extracting indicators from it would enrich
+    Guardian's own bookkeeping and, during a run, make the platform drop the run's earlier context writes."""
+    _, add_entries_sink = _install_happy_path(monkeypatch)
+
+    gaw.guardian_audit_write(action="ip", target="198.51.100.7", status="ok")
+
+    assert add_entries_sink["last_args"]["entries"][0]["IgnoreAutoExtract"] is True
     assert "note" not in add_entries_sink["last_args"]
 
 

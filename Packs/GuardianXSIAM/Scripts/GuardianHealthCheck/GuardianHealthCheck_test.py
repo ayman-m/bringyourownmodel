@@ -50,6 +50,8 @@ class Tenant:
         self.fields = list(hc.GUARDIAN_HC_FIELDS)
         self.types = list(hc.GUARDIAN_HC_TYPES)
         self.layouts = list(hc.GUARDIAN_HC_LAYOUTS)
+        self.indicator_types = list(hc.GUARDIAN_HC_INDICATOR_TYPES)
+        self.indicator_fields = list(hc.GUARDIAN_HC_INDICATOR_FIELDS)
         self.list_names = None
         self.post_errors = {}
         self.get_errors = {}
@@ -122,6 +124,10 @@ class Tenant:
             response = [{"id": n, "name": n} for n in self.types] + [{"id": "Phishing", "name": "Phishing"}]
         elif uri == "/layouts":
             response = [{"id": n} for n in self.layouts]
+        elif uri == "/reputation":
+            response = [{"id": n, "details": n} for n in self.indicator_types] + [{"id": "IP", "details": "IP"}]
+        elif uri == "/indicatorfields":
+            response = [{"id": n, "cliName": n.replace("indicator_", "")} for n in self.indicator_fields] + [{"id": "indicator_x", "cliName": "x"}]
         else:
             raise AssertionError("unexpected get " + uri)
         return [{"Type": 1, "Contents": {"response": response}}]
@@ -272,13 +278,13 @@ def test_the_yml_documents_the_arguments_and_the_summary():
 
 def test_the_edition_keeps_to_its_own_platform():
     code = own_code()[2]
-    for word in ("GUARDIAN_HC_JOBS", "/jobs/search", "GuardianIncident", "marketplaces: [xsoar]"):
+    for word in ("GuardianIncident", "marketplaces: [xsoar]"):
         assert word not in code, word
     assert "xdr-xql-generic-query" in code
 
 
 MANIFEST_NAMES = {"GUARDIAN_HC_SCRIPTS", "GUARDIAN_HC_PLAYBOOKS", "GUARDIAN_HC_JSON_LISTS", "GUARDIAN_HC_MARKDOWN_LISTS", "GUARDIAN_HC_FIELDS",
-                  "GUARDIAN_HC_TYPES", "GUARDIAN_HC_LAYOUTS", "GUARDIAN_HC_JOBS", "GUARDIAN_HC_INTEGRATIONS"}
+                  "GUARDIAN_HC_TYPES", "GUARDIAN_HC_LAYOUTS", "GUARDIAN_HC_JOBS", "GUARDIAN_HC_INTEGRATIONS", "GUARDIAN_HC_OPTIONAL_SCRIPTS", "GUARDIAN_HC_OPTIONAL_PLAYBOOKS", "GUARDIAN_HC_LAYOUT_COMPANIONS", "GUARDIAN_HC_JOB_COMPANIONS", "GUARDIAN_HC_INDICATOR_COMPANIONS", "GUARDIAN_HC_INDICATOR_TYPES", "GUARDIAN_HC_INDICATOR_FIELDS"}
 
 
 def own_code():
@@ -308,8 +314,9 @@ def test_the_command_set_is_exactly_the_read_only_one():
     assert hc.GUARDIAN_HC_COMMANDS - rest == expected
     assert rest == {"demisto-api-post", "demisto-api-get", "core-api-post", "core-api-get"}
     assert not hc.GUARDIAN_HC_COMMANDS & WRITE_COMMANDS
-    assert hc.GUARDIAN_HC_REST_GET_URIS == {"/lists/names", "/incidentfields", "/incidenttype", "/incidenttypes/export", "/layouts"}
-    assert hc.GUARDIAN_HC_REST_POST_URIS == {"/settings/integration/search", "/automation/search", "/playbook/search"}
+    assert hc.GUARDIAN_HC_REST_GET_URIS == {"/lists/names", "/incidentfields", "/incidenttype", "/incidenttypes/export", "/layouts",
+                                            "/reputation", "/indicatorfields"}
+    assert hc.GUARDIAN_HC_REST_POST_URIS == {"/settings/integration/search", "/automation/search", "/playbook/search", "/jobs/search"}
     assert all(uri.endswith("/search") for uri in hc.GUARDIAN_HC_REST_POST_URIS)
 
 
@@ -551,7 +558,7 @@ def test_missing_playbooks_lists_fields_types_and_layouts(tenant):
     assert rows["Playbooks"]["status"] == "FAIL"
     assert rows["Lists"]["status"] == "FAIL" and "guardian_policy" in rows["Lists"]["detail"] and rows["Lists"]["problem"] == "list_missing"
     assert rows["Issue fields"]["status"] == "FAIL" and rows["Issue types"]["status"] == "FAIL"
-    assert rows["Layouts"]["status"] == "WARN"
+    assert rows["Layouts"]["status"] == "FAIL"  # some of the layouts are there and one is missing
 
 
 def test_runtime_lists_and_operators_own_skills_are_not_unknown(tenant):
@@ -581,13 +588,15 @@ def test_the_content_section_makes_one_call_per_kind(tenant):
     run({})
     uris = [a["uri"] for c, a in tenant.calls if c.endswith("-post") or c.endswith("-get")]
     assert sorted(uris) == sorted(["/settings/integration/search", "/automation/search", "/playbook/search", "/lists/names", "/incidentfields",
-                                   "/incidenttype", "/incidenttypes/export", "/layouts"])
+                                   "/incidenttype", "/incidenttypes/export", "/layouts", "/jobs/search", "/reputation", "/indicatorfields"])
 
 
-def test_jobs_are_not_part_of_the_cortex_check(tenant):
-    run({})
-    assert "/jobs/search" not in [a["uri"] for c, a in tenant.calls if c.endswith("-post")]
-    assert not hasattr(hc, "GUARDIAN_HC_JOBS")
+def test_jobs_are_checked_and_shipped_disabled(tenant):
+    rows = by_name(run({})[0])
+    assert rows["Jobs"]["status"] == "PASS" and rows["Jobs enabled"]["status"] == "PASS"
+    tenant.jobs["GuardianHousekeeping"] = "enabled"
+    rows = by_name(run({})[0])
+    assert rows["Jobs enabled"]["status"] == "WARN" and rows["Jobs enabled"]["problem"] == "job_enabled"
 
 
 
@@ -1176,7 +1185,7 @@ def test_every_known_problem_has_a_cause_and_a_fix_and_the_table_covers_the_brie
         assert isinstance(value, tuple) and len(value) == 2 and all(isinstance(part, str) and len(part) > 20 for part in value), key
     assert {"no_rest_api", "no_provider", "provider_auth", "model_not_available", "list_invalid_json", "list_wrapper", "script_missing",
             "kill_switch_on", "docker_pull", "timeout", "bridge_not_enforcing", "xql_unavailable", "xql_error"} <= set(hc.GUARDIAN_HC_PROBLEMS)
-    assert 'job_enabled' not in hc.GUARDIAN_HC_PROBLEMS
+    assert {'job_enabled', 'job_missing', 'audit_large'} <= set(hc.GUARDIAN_HC_PROBLEMS)
 
 
 def test_every_problem_key_the_source_names_is_in_the_table():
@@ -1203,3 +1212,196 @@ def test_every_problem_key_the_source_names_is_in_the_table():
             keys |= set(strings(node.elts[2]))
     assert keys and keys <= set(hc.GUARDIAN_HC_PROBLEMS), keys - set(hc.GUARDIAN_HC_PROBLEMS)
     assert {"no_rest_api", "no_provider", "check_error", "bridge_not_enforcing"} <= keys
+
+
+# --- an edition without layouts, Jobs and the SOC Agent flow (read off what is installed, nothing patched) -----------------
+
+OPTIONAL_SCRIPTS = {n for _label, names in hc.GUARDIAN_HC_OPTIONAL_SCRIPTS for n in names}
+OPTIONAL_PLAYBOOKS = {n for _label, names in hc.GUARDIAN_HC_OPTIONAL_PLAYBOOKS for n in names}
+
+
+def make_platform_tenant(tenant):
+    """What a Cortex platform tenant holds: no layout sections or buttons, no SOC Agent automations, no Job playbooks, no layouts,
+    no Jobs, no indicator type or fields. The issue fields and types stay."""
+    tenant.scripts = [n for n in tenant.scripts if n not in OPTIONAL_SCRIPTS]
+    tenant.playbooks = [n for n in tenant.playbooks if n not in OPTIONAL_PLAYBOOKS]
+    tenant.layouts, tenant.indicator_types, tenant.indicator_fields, tenant.jobs = [], [], [], {}
+    return tenant
+
+
+def test_the_manifest_classes_are_inside_the_manifests():
+    assert OPTIONAL_SCRIPTS <= set(hc.GUARDIAN_HC_SCRIPTS) and OPTIONAL_PLAYBOOKS <= set(hc.GUARDIAN_HC_PLAYBOOKS)
+    assert len(OPTIONAL_SCRIPTS) == sum(len(names) for _label, names in hc.GUARDIAN_HC_OPTIONAL_SCRIPTS)  # no name in two classes
+    assert set(hc.GUARDIAN_HC_LAYOUT_COMPANIONS) | set(hc.GUARDIAN_HC_INDICATOR_COMPANIONS) <= OPTIONAL_SCRIPTS
+
+
+def test_a_platform_tenant_passes_and_reports_what_is_not_in_its_edition(tenant):
+    make_platform_tenant(tenant)
+    results, state = run({})
+    summary = hc.guardian_hc_summary(results, state)
+    assert summary["status"] == "PASS" and summary["fail"] == 0 and summary["warn"] == 0, [r for r in results if r["status"] in ("WARN", "FAIL")]
+    skipped = {r["name"]: r["detail"] for r in results if r["status"] == "SKIP" and "not in this edition" in r["detail"]}
+    for name in ("Layouts", "Jobs", "Indicator type", "Indicator fields", "Automations (layout sections)", "Automations (layout buttons)",
+                 "Automations (SOC Agent automations)", "Playbooks (Job playbooks)"):
+        assert name in skipped, (name, sorted(skipped))
+    make_problem_keys_known(results)
+
+
+def test_a_platform_tenant_is_asked_about_every_class_and_skips_only_what_neither_it_nor_its_content_has(tenant):
+    make_platform_tenant(tenant)
+    run({})
+    asked = [a["uri"] for c, a in tenant.calls if c.endswith("-post") or c.endswith("-get")]
+    assert {"/layouts", "/jobs/search", "/reputation", "/indicatorfields"} <= set(asked)  # the class itself is always asked for
+
+
+def test_a_class_installed_without_the_content_it_goes_with_is_a_fail_not_a_skip(tenant):
+    make_platform_tenant(tenant)
+    tenant.layouts = ["GuardianAgentRunLayout", "GuardianSocAgentLayout"]
+    tenant.jobs = {"GuardianHousekeeping": "enabled", "GuardianIntakeSweep": "disabled"}
+    tenant.indicator_types = ["SOC Agent"]
+    tenant.indicator_fields = list(hc.GUARDIAN_HC_INDICATOR_FIELDS)
+    results, _state = run({})
+    failed = {r["name"] for r in results if r["status"] == "FAIL"}
+    assert {"Layouts", "Jobs", "Indicator type", "Indicator fields"} <= failed, failed
+    rows = by_name(results)
+    assert rows["Jobs enabled"]["status"] == "WARN" and rows["Jobs enabled"]["problem"] == "job_enabled"  # the warning is not lost
+    make_problem_keys_known(results)
+
+
+def test_the_content_present_without_its_class_is_a_warn_and_a_class_with_nothing_around_it_is_a_skip(tenant):
+    make_platform_tenant(tenant)
+    assert by_name(run({})[0])["Layouts"]["status"] == "SKIP"
+    tenant.scripts = list(hc.GUARDIAN_HC_SCRIPTS)  # every layout section is installed, the layouts are not
+    tenant.playbooks = list(hc.GUARDIAN_HC_PLAYBOOKS)
+    rows = by_name(run({})[0])
+    assert rows["Layouts"]["status"] == "WARN" and rows["Jobs"]["status"] == "WARN" and rows["Indicator type"]["status"] == "WARN"
+
+
+def test_a_partial_class_is_a_fail_not_a_skip(tenant):
+    tenant.scripts.remove("GuardianLayoutTrace")          # one layout section missing while the others are installed
+    tenant.scripts.remove("GuardianButtonDeny")
+    tenant.scripts.remove("GuardianSocAgentSetState")
+    tenant.playbooks.remove("GuardianHousekeeping")
+    rows = by_name(run({})[0])
+    assert rows["Automations"]["status"] == "FAIL"
+    for name in ("GuardianLayoutTrace", "GuardianButtonDeny", "GuardianSocAgentSetState"):
+        assert name in rows["Automations"]["detail"]
+    assert rows["Playbooks"]["status"] == "FAIL" and "GuardianHousekeeping" in rows["Playbooks"]["detail"]
+    assert "Automations (layout sections)" not in rows
+
+
+def test_some_layouts_missing_is_a_fail_and_none_with_layout_sections_installed_is_a_warn(tenant):
+    tenant.layouts = ["GuardianAgentRunLayout"]
+    assert by_name(run({})[0])["Layouts"]["status"] == "FAIL"
+    tenant.layouts = []
+    rows = by_name(run({})[0])
+    assert rows["Layouts"]["status"] == "WARN" and rows["Layouts"]["problem"] == "item_missing"
+
+
+def test_some_jobs_missing_is_a_fail_and_no_job_yet_is_a_warn(tenant):
+    del tenant.jobs["GuardianHousekeeping"]
+    rows = by_name(run({})[0])
+    assert rows["Jobs"]["status"] == "FAIL" and "GuardianHousekeeping" in rows["Jobs"]["detail"] and rows["Jobs"]["problem"] == "job_missing"
+    tenant.jobs = {}
+    rows = by_name(run({})[0])
+    assert rows["Jobs"]["status"] == "WARN" and rows["Jobs"]["problem"] == "job_missing"
+
+
+def test_the_soc_agent_indicator_type_and_fields_follow_the_same_rule(tenant):
+    tenant.indicator_fields.pop()
+    rows = by_name(run({})[0])
+    assert rows["Indicator fields"]["status"] == "FAIL" and rows["Indicator type"]["status"] == "PASS"
+    tenant.indicator_fields, tenant.indicator_types = [], []
+    rows = by_name(run({})[0])
+    assert rows["Indicator fields"]["status"] == "WARN" and rows["Indicator type"]["status"] == "WARN"
+
+
+def test_the_issue_fields_and_types_stay_checked_on_a_platform_tenant(tenant):
+    make_platform_tenant(tenant)
+    tenant.fields.pop()
+    tenant.types.pop()
+    rows = by_name(run({})[0])
+    assert rows["Issue fields"]["status"] == "FAIL" and rows["Issue types"]["status"] == "FAIL"
+
+
+def test_a_search_that_could_not_be_trusted_still_checks_the_classes(tenant):
+    tenant.post_errors["/automation/search"] = "boom"
+    rows = by_name(run({})[0])
+    assert rows["Automations"]["status"] == "WARN"
+    assert rows["Layouts"]["status"] == "PASS"  # not skipped: whether the edition has layouts is not known
+
+
+def test_a_large_audit_list_is_a_warn_that_names_the_manual_run(tenant):
+    tenant.lists["guardian_audit"] = json.dumps([{"ts": "2026-10-01T00:00:00Z", "action": "x" * 200}] * 1500)
+    rows = by_name(run({})[0])
+    assert rows["Audit list size"]["status"] == "WARN" and rows["Audit list size"]["problem"] == "audit_large"
+    assert "GuardianHousekeeping" in hc.GUARDIAN_HC_PROBLEMS["audit_large"][1]
+    tenant.lists["guardian_audit"] = "[]"
+    assert by_name(run({})[0])["Audit list size"]["status"] == "PASS"
+    del tenant.lists["guardian_audit"]
+    assert by_name(run({})[0])["Audit list size"]["status"] == "PASS"
+
+
+
+
+# --- the OpenAI-compatible provider ------------------------------------------------------------------------------------------------
+
+def _use_the_openai_compatible_provider(tenant):
+    tenant.instances[0] = {"name": "gateway", "brand": "GuardianOpenAI", "enabled": "true",
+                           "data": [{"name": "model", "value": "gpt-5-mini"}, {"name": "model_label", "value": "gpt-5-mini"}]}
+    tenant.health = {"gateway": {"instance": "gateway", "lastError": ""}}
+
+
+def test_the_openai_compatible_integration_is_one_of_the_provider_integrations_the_pack_ships(tenant):
+    assert ("GuardianOpenAI", "Guardian OpenAI-Compatible") in hc.GUARDIAN_HC_INTEGRATIONS
+    assert ("GuardianGLM", "Guardian GLM") in hc.GUARDIAN_HC_INTEGRATIONS
+    assert len(hc.GUARDIAN_HC_INTEGRATIONS) == 5
+    row = by_name(run({})[0])["Provider integrations"]
+    assert row["status"] == "PASS" and "all 5 provider integrations are uploaded" in row["detail"]
+
+
+def test_an_openai_compatible_integration_that_is_not_uploaded_is_named_in_the_warning(tenant):
+    original = tenant.search_response
+
+    def without():
+        response = original()
+        response["configurations"] = [c for c in response["configurations"] if c["name"] != "GuardianOpenAI"]
+        return response
+    tenant.search_response = without
+    row = by_name(run({})[0])["Provider integrations"]
+    assert row["status"] == "WARN" and "GuardianOpenAI" in row["detail"]
+
+
+def test_the_openai_compatible_instance_is_found_as_the_enabled_provider_and_can_be_routed(tenant):
+    """Routing is decided by the provider's answer (MODEL_SELECTION_UNSUPPORTED), never by its brand, so a provider that
+    takes the `model` argument is routed like Foundry and Vertex."""
+    _use_the_openai_compatible_provider(tenant)
+    tenant.lists["guardian_model_routing"] = json.dumps({"triage": "gpt-5", "complexity": {}})
+    rows = by_name(run({})[0])
+    assert rows["Model provider"]["status"] == "PASS" and "GuardianOpenAI" in rows["Model provider"]["detail"]
+    assert rows["Model answers"]["status"] == "PASS"
+    assert rows["Routed model gpt-5"]["status"] == "PASS"
+    assert [c.get("model") for c in tenant.llm_calls if c.get("model")] == ["gpt-5"]
+
+
+def test_a_routed_model_the_gateway_does_not_serve_is_a_fail_with_the_model_cause(tenant):
+    _use_the_openai_compatible_provider(tenant)
+    tenant.lists["guardian_model_routing"] = json.dumps({"triage": "ghost", "complexity": {}})
+    row = by_name(run({})[0])["Routed model ghost"]
+    assert row["status"] == "FAIL" and row["problem"] == "model_not_available"
+
+
+def test_the_provider_problem_texts_name_the_openai_compatible_integration():
+    assert "Guardian OpenAI-Compatible" in hc.GUARDIAN_HC_PROBLEMS["no_provider"][1]
+    assert "OpenAI-Compatible" in hc.GUARDIAN_HC_PROBLEMS["model_selection_unsupported"][1]
+    assert "Guardian GLM" in hc.GUARDIAN_HC_PROBLEMS["no_provider"][1]
+    assert "GLM" in hc.GUARDIAN_HC_PROBLEMS["model_selection_unsupported"][1]
+
+
+def test_the_configured_alias_is_not_called_again_when_it_is_routed_and_the_instance_has_a_catalogue_name(tenant):
+    _use_the_openai_compatible_provider(tenant)
+    tenant.instances[0]["data"] = [{"name": "model", "value": "gateway-alias"}, {"name": "model_label", "value": "gpt-5-mini"}]
+    tenant.lists["guardian_model_routing"] = json.dumps({"triage": "gateway-alias", "complexity": {}})
+    results, _state = run({})
+    assert len(tenant.llm_calls) == 1
+    assert by_name(results)["Routed models"]["status"] == "PASS"

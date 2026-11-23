@@ -110,14 +110,16 @@ tasks:
       description: >-
         Asks Attack Surface Management whether an asset with this name is reachable from the internet
         (ASM.AssetInternetExposure). Read-only.
-      script: '|||asm-list-asset-internet-exposure'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "4"
     scriptarguments:
+      command:
+        simple: "asm-list-asset-internet-exposure"
       name:
         simple: "${Guardian.Triage.inputs.resource}"
     separatecontext: false

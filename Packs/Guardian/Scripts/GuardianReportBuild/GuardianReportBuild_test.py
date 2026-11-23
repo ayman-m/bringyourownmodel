@@ -6,6 +6,8 @@ import pytest
 
 import GuardianReportBuild as rb
 
+# a token-shaped fake, split so that secret scanners do not flag it
+FAKE_KEY = "abcdefghijkl" "mnop1234"
 LISTS = pathlib.Path(__file__).resolve().parents[2] / "Lists"
 
 INCIDENT = {"id": "4217", "name": "Beacon from WS-0142", "type": "Guardian Agent Run", "severity": 3,
@@ -295,12 +297,12 @@ def test_a_group_that_stays_unusable_is_recorded_while_the_others_succeed():
 
 def test_a_failed_call_is_recorded_and_not_repaired():
     def failing(messages):
-        return {"ok": False, "content": "", "usage": {}, "model": "", "error": "HTTP 500 api_key=abcdef0123456789abcdef"}
+        return {"ok": False, "content": "", "usage": {}, "model": "", "error": "HTTP 500 api_key=" + FAKE_KEY}
 
     record = _generate(failing)
     assert record["calls"] == 3 and record["report"] is None and record["refs"] == {}
     assert len(record["errors"]) == 3 and record["errors"][0].startswith("core: model call failed: HTTP 500")
-    assert "abcdef0123456789abcdef" not in " ".join(record["errors"])
+    assert FAKE_KEY not in " ".join(record["errors"])
 
 
 def test_the_model_helper_raising_is_recorded_and_nothing_escapes():
@@ -430,7 +432,7 @@ def test_the_run_id_and_tick_are_written_to_the_record():
     record = _generate(Model(CORE, STORY, CLOSE))
     assert (record["run_id"], record["tick"], record["v"], record["fingerprint"]) == ("4217", 6, 1, None)
     assert set(record) == {"v", "run_id", "tick", "fingerprint", "generated_at", "model", "calls", "tokens", "cost_usd", "seconds", "report",
-                           "refs", "errors"}
+                           "refs", "errors", "attack_corrections", "timeline_from_alert", "verdict_techniques"}
 
 
 # --- the prompt text ---------------------------------------------------------------------------------------------------
@@ -800,3 +802,463 @@ def test_a_budget_the_fixed_text_does_not_fit_makes_no_call_and_says_so(monkeypa
 
 def test_the_shipped_budget_fits_the_fixed_text():
     assert _inputs()["fits"] is True
+
+
+# --- ATT&CK validation -------------------------------------------------------------------------------------------------
+
+def _step(tech, name="", tactic="Execution", **extra):
+    return dict({"tactic": tactic, "tech": tech, "name": name, "time": "", "evidence": "", "ents": [], "ref": ["t1"]}, **extra)
+
+
+def _fix(report):
+    corrections = rb.guardian_report_validate_attack(report)
+    return report, corrections
+
+
+def test_the_table_comes_from_mitre_and_is_consistent():
+    assert rb.GUARDIAN_ATTACK_VERSION and len(rb.GUARDIAN_ATTACK_TECHNIQUES) > 600
+    assert rb.GUARDIAN_ATTACK_TECHNIQUES["T1059.001"] == "PowerShell"
+    assert rb.GUARDIAN_ATTACK_TECHNIQUES["T1566.002"] == "Spearphishing Link"
+    assert rb.GUARDIAN_ATTACK_TECHNIQUES["T1567.002"] == "Exfiltration to Cloud Storage"
+    assert rb.GUARDIAN_ATTACK_RETIRED["T1086"] == ("T1059.001", "PowerShell")
+    assert rb.GUARDIAN_ATTACK_RETIRED["T1064"][0] == ""  # deprecated, nothing replaced it
+    assert not set(rb.GUARDIAN_ATTACK_TECHNIQUES) & set(rb.GUARDIAN_ATTACK_RETIRED)
+    assert all(not replacement or replacement in rb.GUARDIAN_ATTACK_TECHNIQUES for replacement, _ in rb.GUARDIAN_ATTACK_RETIRED.values())
+    assert all(rb.re.match(rb.GUARDIAN_TECHNIQUE_PATTERN_STR, attack_id) for attack_id in list(rb.GUARDIAN_ATTACK_TECHNIQUES) + list(rb.GUARDIAN_ATTACK_RETIRED))
+
+
+def test_a_valid_id_with_a_matching_name_is_kept_with_the_official_name():
+    report, corrections = _fix({"attack": [_step("T1110", "brute force", "Credential Access"), _step("T1071.001", "Web protocols"),
+                                           _step("T1078", "VALID ACCOUNTS")]})
+    assert [(s["tech"], s["name"]) for s in report["attack"]] == [("T1110", "Brute Force"), ("T1071.001", "Web Protocols"),
+                                                                   ("T1078", "Valid Accounts")]
+    assert corrections == []
+
+
+def test_the_long_form_of_a_sub_technique_name_matches():
+    report, corrections = _fix({"attack": [_step("T1059.001", "Command and Scripting Interpreter: PowerShell")]})
+    assert (report["attack"][0]["tech"], report["attack"][0]["name"], corrections) == ("T1059.001", "PowerShell", [])
+
+
+def test_a_revoked_id_is_replaced_by_its_replacement():
+    report, corrections = _fix({"attack": [_step("T1086", "PowerShell")]})
+    assert (report["attack"][0]["tech"], report["attack"][0]["name"]) == ("T1059.001", "PowerShell")
+    assert corrections == [{"given": "T1086", "used": "T1059.001", "reason": "revoked"}]
+
+
+def test_a_revoked_id_with_the_old_name_gets_the_name_of_its_replacement():
+    old_tech = next(i for i, (new, name) in rb.GUARDIAN_ATTACK_RETIRED.items()
+                    if new and name != rb.GUARDIAN_ATTACK_TECHNIQUES[new] and rb.guardian_attack_name_key(name) not in rb.GUARDIAN_ATTACK_NAME_INDEX)
+    new_tech, old_name = rb.GUARDIAN_ATTACK_RETIRED[old_tech]
+    report, corrections = _fix({"attack": [_step(old_tech, old_name)]})
+    assert (report["attack"][0]["tech"], report["attack"][0]["name"]) == (new_tech, rb.GUARDIAN_ATTACK_TECHNIQUES[new_tech])
+    assert corrections == [{"given": old_tech, "used": new_tech, "reason": "revoked"}]
+
+
+def test_when_the_id_and_the_name_disagree_the_name_wins():
+    report, corrections = _fix({"attack": [_step("T1566.001", "Spearphishing Link", "Initial Access")]})
+    assert (report["attack"][0]["tech"], report["attack"][0]["name"]) == ("T1566.002", "Spearphishing Link")
+    assert corrections == [{"given": "T1566.001", "used": "T1566.002", "reason": "name_overrides_id"}]
+
+
+def test_the_name_wins_over_a_parent_technique_id_too():
+    report, corrections = _fix({"attack": [_step("T1059", "PowerShell")]})
+    assert report["attack"][0]["tech"] == "T1059.001" and corrections[0]["reason"] == "name_overrides_id"
+
+
+def test_a_sub_technique_under_the_technique_the_name_gives_is_left_alone():
+    report, corrections = _fix({"attack": [_step("T1059.001", "Command and Scripting Interpreter")]})
+    assert (report["attack"][0]["tech"], report["attack"][0]["name"], corrections) == ("T1059.001", "Command and Scripting Interpreter", [])
+
+
+def test_a_name_several_techniques_carry_is_told_apart_by_the_parent_then_the_tactic():
+    assert set(rb.GUARDIAN_ATTACK_NAME_INDEX["spearphishing link"]) == {"T1566.002", "T1598.003"}
+    by_tactic, _ = _fix({"attack": [_step("T1190", "Spearphishing Link", "Initial Access")]})
+    assert by_tactic["attack"][0]["tech"] == "T1566.002"
+    by_reconnaissance, _ = _fix({"attack": [_step("T1190", "Spearphishing Link", "Reconnaissance")]})
+    assert by_reconnaissance["attack"][0]["tech"] == "T1598.003"
+    ambiguous, corrections = _fix({"attack": [_step("T1190", "Spearphishing Link", "Collection")]})
+    assert ambiguous["attack"][0]["tech"] == "T1190" and corrections == []
+
+
+def test_an_id_with_a_name_that_matches_nothing_is_left_alone():
+    report, corrections = _fix({"attack": [_step("T1020", "Automated Exfiltration", "Exfiltration"),
+                                           _step("T1110", "Password guessing against the VPN", "Credential Access")]})
+    assert [(s["tech"], s["name"]) for s in report["attack"]] == [("T1020", "Automated Exfiltration"),
+                                                                   ("T1110", "Password guessing against the VPN")]
+    assert corrections == []
+
+
+def test_an_unknown_id_takes_the_id_of_a_matching_name_or_loses_the_id_and_keeps_the_text():
+    report, corrections = _fix({"attack": [_step("T9999", "Brute Force"), _step("T9999.001", "Something the model made up", evidence="kept")]})
+    assert [(s["tech"], s["name"]) for s in report["attack"]] == [("T1110", "Brute Force"), ("", "Something the model made up")]
+    assert report["attack"][1]["evidence"] == "kept"
+    assert corrections == [{"given": "T9999", "used": "T1110", "reason": "unknown_id_name_match"},
+                           {"given": "T9999.001", "used": "", "reason": "unknown_id_removed"}]
+
+
+def test_a_retired_id_with_no_replacement_is_treated_like_an_unknown_one():
+    report, corrections = _fix({"attack": [_step("T1064", "Scripting"), _step("T1064", "PowerShell")]})
+    assert [(s["tech"], s["name"]) for s in report["attack"]] == [("", "Scripting"), ("T1059.001", "PowerShell")]
+    assert corrections == [{"given": "T1064", "used": "", "reason": "retired_id_removed"},
+                           {"given": "T1064", "used": "T1059.001", "reason": "retired_id_name_match"}]
+
+
+def test_a_step_left_with_nothing_is_dropped():
+    report, corrections = _fix({"attack": [_step("T9999", "")]})
+    assert report["attack"] == [] and corrections == [{"given": "T9999", "used": "", "reason": "unknown_id_removed"}]
+
+
+def test_the_timeline_and_the_tree_follow_the_attack_chain_then_the_table():
+    report, corrections = _fix({
+        "attack": [_step("T1566.001", "Spearphishing Link", "Initial Access"), _step("T1086", "PowerShell")],
+        "timeline": [{"t": "", "event": "link clicked", "tech": "T1566.001"}, {"t": "", "event": "ran", "tech": "T1086"},
+                     {"t": "", "event": "other", "tech": "T9999"}, {"t": "", "event": "fine", "tech": "T1110"}],
+        "tree": [{"id": "n1", "name": "powershell.exe", "tech": "T1086"}, {"id": "n2", "name": "x", "tech": "T1064"}]})
+    assert [e["tech"] for e in report["timeline"]] == ["T1566.002", "T1059.001", "", "T1110"]
+    assert [n["tech"] for n in report["tree"]] == ["T1059.001", ""]
+    assert {"given": "T9999", "used": "", "reason": "unknown_id_removed"} in corrections
+    assert corrections.count({"given": "T1086", "used": "T1059.001", "reason": "revoked"}) == 1  # each change once
+
+
+def test_an_id_the_attack_chain_keeps_is_not_remapped_elsewhere():
+    report, _ = _fix({"attack": [_step("T1566.001", "Spearphishing Attachment", "Initial Access"),
+                                 _step("T1566.001", "Spearphishing Link", "Initial Access")],
+                      "timeline": [{"t": "", "event": "mail opened", "tech": "T1566.001"}]})
+    assert [s["tech"] for s in report["attack"]] == ["T1566.001", "T1566.002"]
+    assert report["timeline"][0]["tech"] == "T1566.001"
+
+
+def test_text_gets_a_replaced_id_in_place_and_nothing_else_changes():
+    report, corrections = _fix({
+        "headline": "T1086 seen",
+        "attack": [_step("T1566.001", "Spearphishing Link", "Initial Access", evidence="Link T1566.001 and parent T1566")],
+        "findings": [{"text": "Technique identified: T1566.001 (phishing with malicious link).", "ref": ["t1"]},
+                     {"text": "T1566.0012 is not an id, T15660 neither, T9999 is unknown", "ref": []}],
+        "actions": [{"action": "Hunt for T1086"}], "gaps": ["No data for T1064 or T1110"]})
+    assert report["headline"] == "T1059.001 seen"
+    assert report["attack"][0]["evidence"] == "Link T1566.002 and parent T1566"
+    assert report["findings"][0]["text"] == "Technique identified: T1566.002 (phishing with malicious link)."
+    assert report["findings"][1]["text"] == "T1566.0012 is not an id, T15660 neither, T9999 is unknown"
+    assert report["actions"][0]["action"] == "Hunt for T1059.001"
+    assert report["gaps"] == ["No data for T1064 or T1110"]  # retired with no replacement: left alone in text
+    assert {"given": "T1086", "used": "T1059.001", "reason": "revoked"} in corrections
+
+
+def test_a_tech_value_that_is_not_an_id_is_checked_by_its_name():
+    step = {"tactic": "Execution", "name": "PowerShell", "evidence": "", "ents": [], "ref": [], **rb.guardian_report_tech_fields("1059.001")}
+    assert step["tech"] == "" and step["tech_given"] == "1059.001"
+    report, corrections = _fix({"attack": [step]})
+    assert (report["attack"][0]["tech"], "tech_given" in report["attack"][0]) == ("T1059.001", False)
+    assert corrections == [{"given": "1059.001", "used": "T1059.001", "reason": "unknown_id_name_match"}]
+
+
+def test_a_report_without_technique_ids_is_not_touched():
+    report = {"headline": "x", "attack": [], "timeline": [{"t": "", "event": "e", "tech": ""}], "gaps": ["g"]}
+    assert _fix(copy.deepcopy(report)) == (report, [])
+
+
+def test_generate_validates_the_model_reply_and_records_every_change():
+    story = dict(STORY, attack=[dict(STORY["attack"][0], tech="T1086", name="PowerShell"),
+                                dict(STORY["attack"][0], tech="T1566.001", name="Spearphishing Link", tactic="Initial Access")],
+                 timeline=[dict(STORY["timeline"][0], tech="T1086")])
+    close = dict(CLOSE, findings=[{"text": "Phishing link (T1566.001)", "ref": ["t2"]}])
+    record = _generate(Model(CORE, story, close))
+    report = record["report"]
+    assert [(s["tech"], s["name"]) for s in report["attack"]] == [("T1059.001", "PowerShell"), ("T1566.002", "Spearphishing Link")]
+    assert report["timeline"][0]["tech"] == "T1059.001" and report["findings"][0]["text"] == "Phishing link (T1566.002)"
+    assert record["attack_corrections"] == [{"given": "T1086", "used": "T1059.001", "reason": "revoked"},
+                                            {"given": "T1566.001", "used": "T1566.002", "reason": "name_overrides_id"}]
+    assert "tech_given" not in json.dumps(report)
+
+
+def test_a_failing_attack_check_does_not_cost_the_report(monkeypatch):
+    def boom(report):
+        raise RuntimeError("table broke")
+
+    monkeypatch.setattr(rb, "guardian_report_validate_attack", boom)
+    story = dict(STORY, attack=[dict(STORY["attack"][0], tech="1059.001")])
+    record = _generate(Model(CORE, story, CLOSE))
+    assert record["report"] and record["attack_corrections"] == []
+    assert any("ATT&CK check failed" in error for error in record["errors"])
+    assert "tech_given" not in json.dumps(record["report"])
+
+
+def test_the_corrections_are_in_the_war_room_note_and_the_audit_row(monkeypatch):
+    story = dict(STORY, attack=[dict(STORY["attack"][0], tech="T1086", name="PowerShell")])
+    log = _tenant(monkeypatch, context={"Loop": LOOP, "ToolCatalog": [{"function": {"name": n}} for n in TOOLS]},
+                  replies=[CORE, story, CLOSE])
+    rb.guardian_report_run_all()
+    record = log["context"][0][1]
+    assert record["attack_corrections"] == [{"given": "T1086", "used": "T1059.001", "reason": "revoked"}]
+    note = rb.guardian_report_readable(record, rb.guardian_report_summary(record))
+    assert "ATT&CK corrections" in note and "T1086" in note and "T1059.001" in note and "revoked" in note
+    audit = [a for c, a in log["execute"] if c == "GuardianAuditWrite"][0]
+    assert json.loads(audit["detail"])["attack_corrections"] == 1
+
+
+def test_a_report_with_no_corrections_has_no_corrections_table():
+    record = _generate(Model(CORE, STORY, CLOSE))
+    assert record["attack_corrections"] == []
+    assert "ATT&CK corrections" not in rb.guardian_report_readable(record, rb.guardian_report_summary(record))
+
+
+# --- the timeline from the alert's own times ---------------------------------------------------------------------------
+
+ALERT = {"id": "4217", "name": "Beacon", "created": "2026-10-27T21:40:05.123456789Z", "occurred": "2026-10-27T21:38:00+00:00",
+         "labels": [{"type": "Email/sentTime", "value": "2026-10-27T21:20:00Z"}, {"type": "Port", "value": "8443"},
+                    {"type": "Email/subject", "value": "Invoice 2026-10-27"}],
+         "CustomFields": {"alerttime": "2026-10-27T21:35:00Z", "slaexpiry": "2026-10-27T22:00:00Z", "dbotmirrorlasttime": "1793136200",
+                          "guardianlastrun": "2026-10-27T21:41:00Z", "tcpport": 4433}}
+
+
+def _empty_story():
+    return dict(STORY, timeline=[])
+
+
+def test_an_empty_timeline_is_seeded_from_the_alert_and_marked():
+    record = _generate(Model(CORE, _empty_story(), CLOSE), inp=_inputs(incident=dict(INCIDENT, **ALERT)))
+    timeline = record["report"]["timeline"]
+    assert [e["t"] for e in timeline] == ["2026-10-27T21:20:00Z", "2026-10-27T21:35:00Z", "2026-10-27T21:38:00Z", "2026-10-27T21:40:05Z"]
+    assert [e["event"] for e in timeline] == [
+        "Alert label Email/sentTime (taken from the alert)", "Alert field alerttime (taken from the alert)",
+        "Alert occurred (taken from the alert)", "Incident created (taken from the alert)"]
+    assert all(e["src"] == "alert" and e["ref"] == [] and e["ents"] == [] and e["tech"] == "" for e in timeline)
+    assert record["timeline_from_alert"] == 4
+
+
+def test_a_timeline_the_model_returned_is_never_replaced():
+    record = _generate(Model(CORE, STORY, CLOSE), inp=_inputs(incident=dict(INCIDENT, **ALERT)))
+    assert [e["event"] for e in record["report"]["timeline"]] == ["powershell.exe started"] and record["timeline_from_alert"] == 0
+
+
+def test_a_missing_timeline_is_seeded_too_but_only_when_a_report_exists():
+    record = _generate(Model(CORE, "no json", "still none"), inp=_inputs(incident=dict(INCIDENT, **ALERT)))
+    assert [e["src"] for e in record["report"]["timeline"]] == ["alert"] * 4
+    nothing = _generate(Model("no json", "none", "none"), inp=_inputs(incident=dict(INCIDENT, **ALERT)))
+    assert nothing["report"] is None and nothing["timeline_from_alert"] == 0
+
+
+def test_no_time_is_invented():
+    incident = dict(INCIDENT, created="0001-01-01T00:00:00Z", occurred="2026-10-27", labels=[
+        {"type": "alertTime", "value": "2026-10-27 21:35:00"},          # no zone
+        {"type": "alertTime", "value": "2026-10-27"},                   # a date only
+        {"type": "alertTime", "value": "8443"},                         # a port
+        {"type": "alertTime", "value": "12345678901"},                  # eleven digits
+        {"type": "alertTime", "value": True},
+        {"type": "alertTime", "value": None}])
+    assert rb.guardian_report_alert_times(incident) == []
+    record = _generate(Model(CORE, _empty_story(), CLOSE), inp=_inputs(incident=incident))
+    assert record["report"]["timeline"] == [] and record["timeline_from_alert"] == 0
+
+
+def test_epoch_times_need_ten_or_thirteen_digits_and_a_nearby_created_time():
+    incident = {"created": "2026-10-27T21:40:05Z", "labels": [
+        {"type": "firstSeen", "value": "1793136200"},                       # seconds, 2026-10-27T21:23:20Z
+        {"type": "lastSeen", "value": 1793136300000},                         # milliseconds, 2026-10-27T21:25:00Z
+        {"type": "startTime", "value": "1500000000"},                    # years earlier
+        {"type": "endTime", "value": "1900000000"}]}                     # years later
+    assert [row["t"] for row in rb.guardian_report_alert_times(incident)] == [
+        "2026-10-27T21:23:20Z", "2026-10-27T21:25:00Z", "2026-10-27T21:40:05Z"]
+
+
+def test_fields_about_the_record_and_names_that_are_not_times_are_skipped():
+    incident = {"created": "2026-10-27T21:40:05Z", "CustomFields": {
+        "slabreach": "2026-10-27T21:00:00Z", "duedate": "2026-10-27T21:01:00Z", "modified": "2026-10-27T21:02:00Z",
+        "closetime": "2026-10-27T21:03:00Z", "retentionexpiry": "2026-10-27T21:04:00Z", "guardiantime": "2026-10-27T21:05:00Z",
+        "owner": "2026-10-27T21:06:00Z", "firstseen": "2026-10-27T21:07:00Z"}}
+    assert [row["event"] for row in rb.guardian_report_alert_times(incident)] == [
+        "Alert field firstseen (taken from the alert)", "Incident created (taken from the alert)"]
+
+
+def test_a_field_far_from_the_creation_time_is_not_an_alert_time():
+    incident = {"created": "2026-10-27T21:40:05Z", "CustomFields": {
+        "firstseen": "2026-08-01T00:00:00Z", "lastseen": "2026-10-29T21:40:05Z", "detected": "2026-10-20T00:00:00Z"}}
+    assert [row["t"] for row in rb.guardian_report_alert_times(incident)] == ["2026-10-20T00:00:00Z", "2026-10-27T21:40:05Z"]
+
+
+def test_times_in_the_evidence_packet_count_too_and_each_time_is_listed_once():
+    packet = {"items": [{"name": "incident_fields", "data": {
+        "occurred": "2026-10-27T21:38:00Z", "labels": [{"type": "detectionTime", "value": "2026-10-27T21:37:00+00:00"}],
+        "alertstart": "2026-10-27T21:30:00Z", "details": "2026-10-27T21:00:00Z"}}, {"name": "indicators", "data": {"detected": "2026-10-27T21:10:00Z"}}]}
+    incident = {"created": "2026-10-27T21:40:05Z", "occurred": "2026-10-27T21:38:00Z"}
+    found = rb.guardian_report_alert_times(incident, packet)
+    assert [row["t"] for row in found] == ["2026-10-27T21:30:00Z", "2026-10-27T21:37:00Z", "2026-10-27T21:38:00Z", "2026-10-27T21:40:05Z"]
+    assert [row["event"] for row in found][2] == "Alert occurred (taken from the alert)"
+
+
+def test_a_time_with_an_offset_is_converted_to_utc():
+    assert rb.guardian_report_strict_time("2026-10-27T23:38:00+02:00") == rb.guardian_report_strict_time("2026-10-27T21:38:00Z")
+    assert rb.guardian_report_strict_time("2026-10-27T21:38:00") is None
+
+
+def test_run_all_reads_the_evidence_packet_for_the_alert_times(monkeypatch):
+    packet = {"items": [{"name": "incident_fields", "data": {"labels": [{"type": "detectionTime", "value": "2026-10-27T21:37:00Z"}]}}]}
+    incident = dict(INCIDENT, created="2026-10-27T21:40:05Z")
+    log = _tenant(monkeypatch, incident=incident, context={"Loop": LOOP, "Evidence": packet,
+                                                           "ToolCatalog": [{"function": {"name": n}} for n in TOOLS]},
+                  replies=[CORE, _empty_story(), CLOSE])
+    rb.guardian_report_run_all()
+    timeline = log["context"][0][1]["report"]["timeline"]
+    assert [e["t"] for e in timeline] == ["2026-10-27T21:37:00Z", "2026-10-27T21:40:05Z"] and timeline[0]["src"] == "alert"
+
+
+# --- ATT&CK v20 tactics, alert-sourced rows, the verdict's own technique lists ------------------------------------------
+
+def test_the_tactic_list_follows_attack_v20_and_the_old_defense_evasion_lands_on_stealth():
+    assert len(rb.GUARDIAN_REPORT_TACTICS) == 15 and rb.GUARDIAN_REPORT_TACTICS[6:8] == ("Stealth", "Defense Impairment")
+    for name in ("Defense Evasion", "defense-evasion", "TA0005", "stealth", "Stealth"):
+        assert rb.guardian_report_tactic(name) == "Stealth", name
+    assert rb.guardian_report_tactic("Defense Impairment") == "Defense Impairment" and rb.guardian_report_tactic("TA0112") == "Defense Impairment"
+    assert rb.guardian_report_tactic("credential-access") == "Credential Access" and rb.guardian_report_tactic("Impact") == "Impact"
+
+
+def test_the_shared_name_tie_break_knows_the_stealth_tactic():
+    assert any("stealth" in tactics for tactics in rb.GUARDIAN_ATTACK_SHARED_TACTICS.values())
+
+
+def test_a_timeline_event_from_the_alert_is_not_counted_unverified():
+    report = {"timeline": [{"t": "x", "event": "a", "src": "alert", "ref": []}, {"t": "x", "event": "b", "src": "EDR", "ref": []},
+                           {"t": "x", "event": "c", "src": "EDR", "ref": ["t1"]}], "findings": [{"text": "f", "ref": []}]}
+    assert rb.guardian_report_unverified(report) == 2
+
+
+def test_a_model_cannot_claim_the_alert_as_the_source_of_an_event():
+    story = dict(STORY, timeline=[{"t": "2026-10-27T21:31:00Z", "event": "claimed", "src": "Alert", "ents": [], "ref": []}])
+    record = _generate(Model(CORE, story, CLOSE))
+    assert record["report"]["timeline"][0]["src"] == ""
+    assert rb.guardian_report_unverified(record["report"]) >= 1
+
+
+def test_the_seeded_timeline_is_counted_verified():
+    record = _generate(Model(CORE, _empty_story(), CLOSE), inp=_inputs(incident=dict(INCIDENT, **ALERT)))
+    assert record["timeline_from_alert"] == 4 and rb.guardian_report_unverified(record["report"]) == 0
+    assert all(e["src"] == "alert" for e in record["report"]["timeline"])
+    unverified_timeline = [e for e in record["report"]["timeline"] if not e["ref"] and e["src"] != "alert"]
+    assert unverified_timeline == []
+
+
+def test_verdict_technique_lists_get_the_same_corrections():
+    used, corrections = rb.guardian_report_fix_technique_list(["T1086", "T1110", "T9999", "T1064"], {})
+    assert used == ["T1059", "T1110"]
+    assert corrections == [{"given": "T1086", "used": "T1059", "reason": "revoked"},
+                           {"given": "T9999", "used": "", "reason": "unknown_id_removed"},
+                           {"given": "T1064", "used": "", "reason": "retired_id_removed"}]
+
+
+def test_a_valid_verdict_list_is_left_exactly_as_written():
+    assert rb.guardian_report_fix_technique_list(["T1110", "T1059.001"], {}) == (["T1059.001", "T1110"], [])
+    assert rb.guardian_report_fix_technique_list("T1110, t1078", {}) == (["T1078", "T1110"], [])
+    assert rb.guardian_report_fix_technique_list(None, {}) == ([], [])
+
+
+def test_the_verdict_follows_the_attack_chains_corrections():
+    follow = rb.guardian_report_follow_map([{"given": "T9999", "used": "T1110", "reason": "unknown_id_name_match"},
+                                            {"given": "T9998", "used": "", "reason": "unknown_id_removed"}])
+    assert follow == {"T9999": ("T1110", "unknown_id_name_match")}
+    assert rb.guardian_report_fix_technique_list(["T9999"], follow) == (["T1110"], [{"given": "T9999", "used": "T1110", "reason": "unknown_id_name_match"}])
+
+
+def test_fix_verdict_techniques_reports_only_the_lists_that_change():
+    loop = {"verdict": {"verdict": "Suspicious", "techniques": ["T1086"]}}
+    incident = {"CustomFields": {"guardianattacktechniques": ["T1086", "T1110"]}}
+    corrections = [{"given": "T1086", "used": "T1059.001", "reason": "revoked"}]
+    change = rb.guardian_report_fix_verdict_techniques(loop, incident, corrections)
+    assert change == {"loop": {"given": ["T1086"], "used": ["T1059"]}, "field": {"given": ["T1086", "T1110"], "used": ["T1059", "T1110"]}}
+    assert {"given": "T1086", "used": "T1059", "reason": "revoked"} in corrections
+    assert rb.guardian_report_fix_verdict_techniques({"verdict": {"techniques": ["T1110"]}}, {}, []) == {}
+
+
+def _tenant_with_verdict(monkeypatch, loop_techniques, field_techniques, fields_enabled=True, replies=None):
+    loop = dict(copy.deepcopy(LOOP), verdict={"verdict": "Suspicious", "confidence": 65, "techniques": loop_techniques})
+    if not fields_enabled:
+        loop["incident_fields_enabled"] = False
+    incident = dict(INCIDENT, CustomFields=dict(INCIDENT["CustomFields"], guardianattacktechniques=field_techniques))
+    log = _tenant(monkeypatch, incident=incident, context={"Loop": loop, "ToolCatalog": [{"function": {"name": n}} for n in TOOLS]},
+                  replies=replies or [CORE, STORY, CLOSE])
+    writes = []
+    monkeypatch.setattr(rb, "guardian_set_incident_fields", lambda incident_id, fields, details=None: writes.append((incident_id, fields)) or {"ok": True})
+    return log, writes
+
+
+def test_run_all_corrects_the_verdict_in_the_run_state_and_the_issue_field(monkeypatch):
+    log, writes = _tenant_with_verdict(monkeypatch, ["T1086", "T1110"], ["T1086", "T1110"])
+    rb.guardian_report_run_all()
+    contexts = dict(log["context"])
+    assert contexts["Guardian.Loop.verdict.techniques"] == ["T1059", "T1110"]
+    assert writes == [("4217", {"guardianattacktechniques": ["T1059", "T1110"]})]
+    record = contexts["Guardian.Report"]
+    assert record["verdict_techniques"]["loop"] == {"given": ["T1086", "T1110"], "used": ["T1059", "T1110"], "status": "written"}
+    assert record["verdict_techniques"]["field"]["status"] == "written"
+    assert {"given": "T1086", "used": "T1059", "reason": "revoked"} in record["attack_corrections"]
+    note = rb.guardian_report_readable(record, rb.guardian_report_summary(record))
+    assert "Corrected the verdict in the run state: T1086, T1110 -> T1059, T1110 (written)" in note
+    assert "Corrected the issue's ATT&CK techniques field" in note
+
+
+def test_run_all_leaves_a_clean_verdict_alone(monkeypatch):
+    log, writes = _tenant_with_verdict(monkeypatch, ["T1071"], ["T1071"])
+    rb.guardian_report_run_all()
+    assert writes == [] and "Guardian.Loop.verdict.techniques" not in dict(log["context"])
+    assert dict(log["context"])["Guardian.Report"]["verdict_techniques"] == {}
+
+
+def test_run_all_does_not_write_the_field_when_field_writes_are_off(monkeypatch):
+    log, writes = _tenant_with_verdict(monkeypatch, ["T1086"], ["T1086"], fields_enabled=False)
+    rb.guardian_report_run_all()
+    record = dict(log["context"])["Guardian.Report"]
+    assert writes == [] and record["verdict_techniques"]["field"]["status"].startswith("skipped")
+    assert record["verdict_techniques"]["loop"]["status"] == "written"
+
+
+def test_a_failed_field_write_is_recorded_and_does_not_stop_the_step(monkeypatch):
+    log, writes = _tenant_with_verdict(monkeypatch, ["T1086"], ["T1086"])
+    monkeypatch.setattr(rb, "guardian_set_incident_fields", lambda *a, **k: {"ok": False, "error": "version conflict api_key=" + FAKE_KEY})
+    rb.guardian_report_run_all()
+    status = dict(log["context"])["Guardian.Report"]["verdict_techniques"]["field"]["status"]
+    assert status.startswith("failed: version conflict") and FAKE_KEY not in status
+
+# --- links in model and tool text are defanged -------------------------------------------------------------------------------
+
+LINKY = "see http://evil.example.org/a.png and https://x.io/p?q=1 and www.bad.example.net, or mail me@corp.example.com. ftp://h.example.net/x"
+
+
+def test_defang_makes_urls_www_hosts_and_email_addresses_unclickable():
+    out = rb.guardian_report_defang(LINKY)
+    assert "hxxp://evil[.]example[.]org/a[.]png" in out and "hxxps://x[.]io/p?q=1" in out
+    assert "www[.]bad[.]example[.]net" in out and "me[@]corp[.]example[.]com" in out and "fxp://h[.]example[.]net/x" in out
+    for needle in ("http://", "https://", "ftp://", "www.", "@corp", "evil.example"):
+        assert needle not in out, needle
+
+
+def test_defang_leaves_plain_names_alone_and_is_idempotent():
+    plain = "powershell.exe ran T1059.001 from C:\\Users\\jdoe\\invoice.docm on WS-0142 at 203.0.113.50"
+    assert rb.guardian_report_defang(plain) == plain
+    once = rb.guardian_report_defang(LINKY)
+    assert rb.guardian_report_defang(once) == once
+    assert rb.guardian_report_defang(None) == ""
+
+
+def test_war_room_output_of_the_step_defangs_error_text_and_ids():
+    record = {"calls": 1, "seconds": 1.0, "report": None, "errors": ["core: model call failed: GET https://api.example.net/v1 returned 500"]}
+    text = rb.guardian_report_readable(record, {"entities": 0, "techniques": 0, "unverified": 0})
+    assert "https://" not in text and "hxxps://api[.]example[.]net/v1" in text
+    record = {"calls": 1, "seconds": 1.0, "report": {"x": 1}, "errors": [], "attack_corrections": [{"given": "http://t.example.org", "used": "", "reason": "unknown_id_removed"}],
+              "verdict_techniques": {"loop": {"given": ["www.t.example.org"], "used": [], "status": "written"}}}
+    text = rb.guardian_report_readable(record, {"entities": 0, "techniques": 0, "unverified": 0})
+    assert "http://" not in text and "www." not in text
+
+def test_a_kill_switch_thrown_during_the_model_calls_stops_the_verdict_write(monkeypatch):
+    log, writes = _tenant_with_verdict(monkeypatch, ["T1086"], ["T1086"])
+    state = {"calls": 0}
+
+    def switch(name):
+        state["calls"] += 1
+        return state["calls"] > 3  # off for the early check and the two reads between the group calls; on when the writes come
+
+    monkeypatch.setattr(rb, "guardian_report_kill_switch_on", lambda: switch("x"))
+    rb.guardian_report_run_all()
+    record = dict(log["context"])["Guardian.Report"]
+    assert writes == [] and "Guardian.Loop.verdict.techniques" not in dict(log["context"])
+    assert record["verdict_techniques"] == {} and any("kill switch is on" in e for e in record["errors"])
+

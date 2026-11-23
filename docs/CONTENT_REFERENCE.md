@@ -1,7 +1,7 @@
 # Guardian content reference: what each object is for
 
 This page explains the role of every object in the Guardian packs, one content type at a time, so you know what you are importing and what each piece does.
-It applies to both editions (Cortex XSOAR 6 and the Cortex platform); where they differ, the text says so. Counts are for the XSOAR 6 pack unless stated.
+It applies to all three editions (Cortex XSOAR 6, Cortex XSIAM and the Cortex platform; the last is a subset of the Cortex XSIAM pack made at build time, without the layouts, Jobs and indicator types and the items that exist only to serve them); where they differ, the text says so. Counts are for the XSOAR 6 pack unless stated.
 
 | Chapter | Status |
 |---|---|
@@ -37,6 +37,8 @@ dependencies, so they can be imported in any order, but they must exist before t
 | 15 | `guardian_kb_soc_investigation` | content | A searchable knowledge base of investigation guides |
 | 16 | `guardian_model_catalog` | reference | Documented context limits of commonly used models, so a known model needs no probe |
 | 17 | `guardian_prompt_report` | text | The prompt of the report step: its rules and the schema of each of its three calls |
+
+The XSOAR 6 pack has 21 Lists (these 17, plus incident routes, triage types, model routing and a fifth skill). The Cortex pack, and so both Cortex editions, has 28: the same rules, prompts and reference data, with its own issue routes, XQL templates and skills. `guardian_prompt_report` is in all three editions.
 
 ### 1. `guardian_policy`: the approval policy
 
@@ -171,7 +173,7 @@ Lists the SOC Agent layout manages (such as a runtime copy of the allowlist writ
 
 ## 3. Automations (scripts)
 
-**What an automation is.** A Python script stored on the server and run in a container. It is called by a command (`!GuardianPing`), by a playbook task, by a layout button, by a dashboard widget, by a Job, or by another script. Guardian ships **85** of them.
+**What an automation is.** A Python script stored on the server and run in a container. It is called by a command (`!GuardianPing`), by a playbook task, by a layout button, by a dashboard widget, by a Job, or by another script. Guardian ships **85** of them in the XSOAR 6 pack, 86 in the Cortex pack (it adds `GuardianXQL` and has `GuardianIssue...` in place of the four `GuardianIncident...` scripts) and 63 in the Cortex platform package.
 They are grouped below by **who runs them**, because that decides which gate a script sits behind. Each script appears once, in its main class; other places it is used are in the *Called by* column.
 *Workflow* refers to the numbered Workflow sections of the animated deck (`docs/Guardian-Overview.html`): 1 Approval policy (the 7 checks), 2 Tool catalogue, 3 The system prompt, 4 One reasoning turn, 5 Skills and knowledge, 6 A run starts and ends, 7 Keeping the system healthy, 8 Install and upgrade.
 
@@ -181,11 +183,12 @@ They are grouped below by **who runs them**, because that decides which gate a s
 | B | The loop engine | 9 |
 | C | An operator, as a War Room command | 11 |
 | D | A playbook preflight task, an optional lookup, or the intake gate | 5 |
-| E | A layout section or button | 23 |
+| E | A layout section or button | 24 |
 | F | A dashboard widget | 5 |
-| G | Install, upgrade and maintenance | 7 |
+| G | Install, upgrade and maintenance | 8 |
 | H | Evaluation and testing | 4 |
 | I | The shared library | 1 |
+| J | The triage flow | 8 |
 
 Every script is a command whose name is the script name (`!GuardianMemory`), except the operator commands, which are registered as `!guardian-*`. A script that has no typed command (a layout section, a widget, a pre-process script) shows "none" in the *Command* column.
 Argument lists show the main arguments; the full list is in each script's `.yml`.
@@ -217,6 +220,7 @@ These scripts are the machinery of a run. The model never names them; `GuardianR
 | Script | Command (as typed) | Purpose | Called by | Workflow |
 |---|---|---|---|---|
 | `GuardianReasoningTick` | `!GuardianReasoningTick prompt="..." [skill= use_prebuilt=true]` | One step of the loop: kill-switch check, one model turn, cost charge, tool calls through the bridge, state saved, next tick scheduled. | The "Run Guardian model session" task of GuardianAgentLoop and GuardianEvalInvestigate; then itself, once per turn. By hand it runs once and does not reschedule | 4 One reasoning turn; 6 A run starts and ends |
+| `GuardianReasoningTurn` | `!GuardianReasoningTurn [prompt= skill= use_prebuilt=] [session_action=reset\|publish\|ping]` | One model turn of the same loop, with no scheduled follow-up: generated from `GuardianReasoningTick` by `scripts/generate_turn.py`. It keeps the session state in a List of its own per incident (`guardian_loopstate_<incident id>`) and writes `Guardian.Loop` (with the step result inside it as `step`) last. `session_action` resets that state, publishes it at the end of a session, or only proves the script loads. | The `(no scheduling)` playbooks (`Guardian Session Turn (no scheduling)` and `Guardian Session (no scheduling)`) | 4 One reasoning turn; 6 A run starts and ends |
 | `GuardianToolBridge` | `!GuardianToolBridge tool_name= [tool_args= approval_id= ...]` | The single checkpoint for every agent tool call: kill switch, denylist, allowlist, policy, approval, then run, redact, audit. Never raises. | GuardianReasoningTick; GuardianSubagentDispatch | 1 Approval policy |
 | `GuardianPromptBuilder` | `!GuardianPromptBuilder [summary_only=]` | Assembles the system prompt in a fixed order: head, action policy, persona, skills menu, approval mode, tail. | GuardianReasoningTick when a run starts; the "Build system prompt" task of the two run playbooks; `!guardian-plan` | 3 The system prompt |
 | `GuardianToolCatalogBuilder` | `!GuardianToolCatalogBuilder [use_snapshot=]` | Builds the tool definitions offered to the model: live commands, limited to the effective allowlist minus the denylist, trimmed to the token budget. | GuardianReasoningTick; the "Build tool list" task; `!guardian-tools`; GuardianSubagentDispatch | 2 Tool catalogue |
@@ -224,7 +228,7 @@ These scripts are the machinery of a run. The model never names them; `GuardianR
 | `GuardianAuditWrite` | `!GuardianAuditWrite action= status= [target= tick_id= run_id= detail=]` | Writes one redacted row to `guardian_audit` and one tagged War Room note for a tool call or control action. Append-only. | GuardianToolBridge (every dispatch); GuardianReasoningTick; GuardianApprovalResolve; GuardianKillSwitchToggle; GuardianJobGuard; GuardianHousekeeping; GuardianSubagentDispatch; the Apply Policy and New Investigation buttons | 1 Approval policy |
 | `GuardianCompact` | `!GuardianCompact messages= [keep_recent=]` | Summarises the older part of a transcript into one checkpoint message, copying identifiers exactly. Returns ok=false on failure instead of raising. | GuardianReasoningTick (automatic compaction); GuardianCompactCommand | 4 One reasoning turn |
 | `GuardianJobGuard` | `!GuardianJobGuard action=check\|report [job_name= outcome=]` | The per-job safety valve. `check` says whether a job may run; `report` counts consecutive failures and disables the job at the limit (default 10). | GuardianReasoningTick (checks each tick, reports when the run ends); GuardianJobGuardCheck | 6 A run starts and ends; 7 Keeping the system healthy |
-| `GuardianReportBuild` | `!GuardianReportBuild` | After the investigation, asks the run's model for the structured report the Guardian tab draws (three short calls over the numbered tool calls of the run and the conclusion), validates and grounds it (references must be the run's calls, an entity must be in the results or the conclusion, a command must be one of the run's tools) and saves it as `Guardian.Report`, with one `report_build` audit row and the cost in the ledger. Verdict, confidence and severity are the run's own. Never raises; does nothing when `report_enabled` is false or the kill switch is on. Operator-owned: denylisted. | The "Build the Guardian report" task of GuardianAgentLoop and GuardianTriageAndInvestigateIncident | 6 A run starts and ends |
+| `GuardianReportBuild` | `!GuardianReportBuild` | After the investigation, asks the run's model for the structured report the Guardian tab draws (three short calls over the numbered tool calls of the run and the conclusion), validates and grounds it (references must be the run's calls, an entity must be in the results or the conclusion, a command must be one of the run's tools), checks every ATT&CK technique id against MITRE's table (a revoked id is replaced, a name that contradicts its id wins, an unknown id is dropped; the changes are listed in `attack_corrections`), fills an empty timeline from the alert's own times (marked as taken from the alert) and saves it as `Guardian.Report`, with one `report_build` audit row and the cost in the ledger. Verdict, confidence and severity are the run's own. Never raises; does nothing when `report_enabled` is false or the kill switch is on. Operator-owned: denylisted. | The "Build the Guardian report" task of GuardianAgentLoop and GuardianTriageAndInvestigateIncident | 6 A run starts and ends |
 
 ### C. Operator commands
 
@@ -277,7 +281,7 @@ Every display script returns an HTML entry built with the shared `guardian_html_
 | `GuardianLayoutAssessmentStory` | none (layout section) | Runs `GuardianLayoutAssessment part=story` and shows its HTML unchanged: the relationship map, causality chain and timeline. The incident page limits what one dynamic section may return and a section cannot pass an argument, so the assessment page is three sections. An error or an empty answer is one muted line. | GuardianAgentRunLayout | 6 A run starts and ends |
 | `GuardianLayoutAssessmentFindings` | none (layout section) | The same with `part=findings`: the findings, recommended actions, gaps and footer. | GuardianAgentRunLayout | 6 A run starts and ends |
 | `GuardianLayoutRecommendedActions` | none (layout section) | Shows the actions waiting for approval on this incident (from `guardian_approvals_ledger`) as a table with risk tier, time left before the approval expires, a redacted argument summary and how to resolve each, then the agent's final conclusion as a card. | GuardianAgentRunLayout; the task in GuardianApprovalGate | 1 Approval policy |
-| `GuardianLayoutToolLedger` | none (layout section) | Shows this incident's rows from `guardian_audit` as an HTML table (tick, time, tool, status badge, target, duration, note) under a count per status. | GuardianAgentRunLayout | 1 Approval policy |
+| `GuardianLayoutToolLedger` | none (layout section) | Shows this incident's rows from `guardian_audit` as an HTML table (tick, time, tool, status badge, target, duration, note) under a count per status; the output is held to 30,000 bytes (newest calls kept, a closing line says how many earlier ones are not shown). | GuardianAgentRunLayout | 1 Approval policy |
 | `GuardianLayoutTrace` | none (layout section) | Turn-by-turn trace from `Guardian.Loop.messages`: status, tick, cost, verdict, then one card per turn with its reasoning and a table of its tool calls and their outcome. | GuardianAgentRunLayout | 4 One reasoning turn |
 
 **Guardian Agent Run layout (action buttons).** Each runs as the operator, takes only mandatory arguments (so the pop-up asks for all of them), and is listed in the code-level operator-only sets of `GuardianToolBridge` and `GuardianToolCatalogBuilder`, so the model can neither see nor call it. Approve and Deny refuse an approval that belongs to another incident.
@@ -360,6 +364,21 @@ All five belong to the GuardianObservability dashboard. Each only reads, never c
 
 Scripts cannot import one another on the server, which is why the helpers are copied rather than imported. Operators never run the copy step: it happens when the release is built.
 
+### J. The triage flow
+
+The scripts of `GuardianTriageAndInvestigateIncident` (`GuardianTriageAndInvestigateIssue` on the Cortex editions, where the four `GuardianIncident...` scripts are `GuardianIssue...`), which rates an incident and then investigates it by type. None is on the allowlist; the four that write are operator-owned and denylisted.
+
+| Script | Command (as typed) | Purpose | Called by | Workflow |
+|---|---|---|---|---|
+| `GuardianIncidentRoute` | `!GuardianIncidentRoute` | Decides what kind of incident this is (from its type, category, source integration, name and labels) and picks the domain, skill, evidence plan and assessment kind from `guardian_incident_routes`; records the rule and main entities. Read-only. | The route task of the triage playbook | 6 A run starts and ends |
+| `GuardianIncidentDuplicateCheck` | `!GuardianIncidentDuplicateCheck` | Decides, without a model, whether this incident repeats a lower-numbered open incident of the same type, name and source on the same entities, so the triage model can be skipped. Fails open. Operator-owned: denylisted. | The triage playbook, before the triage model | 6 A run starts and ends |
+| `GuardianIncidentEvidence` | `!GuardianIncidentEvidence [mode=append]` | Fetches what the platform already knows about the incident (its fields, linked indicators with reputation, similar and earlier closed incidents, Guardian's memory) and writes one bounded packet to `Guardian.Evidence`; `mode=append` adds a lookup's results. | The triage playbook and its typed sub-playbooks | 6 A run starts and ends |
+| `GuardianModelChoice` | `!GuardianModelChoice` | Chooses the model of the triage session or of the investigation (and its turn limit) from `guardian_model_routing`; with the List as shipped, the provider instance's own model. Operator-owned: denylisted. | The triage playbook | 6 A run starts and ends |
+| `GuardianTriageResult` | `!GuardianTriageResult` | Validates the triage session's block against `guardian_triage_types` (one repair request, then a fallback) and writes the deterministic `Guardian.Triage` record the playbook branches on. | The triage playbook | 6 A run starts and ends |
+| `GuardianTriageApply` | `!GuardianTriageApply` | Applies a triage result to the incident behind guards: only severity and phase change. Operator-owned: denylisted. | The triage playbook, after a second kill switch check | 6 A run starts and ends |
+| `GuardianIncidentSummary` | `!GuardianIncidentSummary stage=triage\|investigation` | Posts the triage summary or investigation conclusion as a War Room note and as the marked Guardian section at the end of the incident's details. Operator-owned: denylisted. | The triage playbook | 6 A run starts and ends |
+| `GuardianRunCapture` | `!GuardianRunCapture` | Stores one memory row for the finished run (`run:<incident id>`); needs no Job. | The typed sub-playbooks, after the model session | 5 Skills and knowledge |
+
 ### How a script is reached
 
 **The agent** can reach a script only through `GuardianToolBridge`. The catalogue offers the model the commands on the effective allowlist (`guardian_tool_allowlist_runtime` once the SOC Agent layout has created it, otherwise the pack's `guardian_tool_allowlist`), minus the denylist.
@@ -386,10 +405,15 @@ Every script exists in both editions under the same name, except the four incide
 | `GuardianToolBridge`, `GuardianPlanApprove` | The destructive risk tier names the `xdr-*` containment commands. | The tier also holds every non-read `core-*` and `xdr-*` command. Endpoint tag commands stay in the soft tier. |
 | `GuardianToolBridge`, `GuardianPlanApprove` (list arguments) | The bridge joins a list of plain values into one comma-separated string before any gate runs, except for `setIncident` and the `Guardian*` scripts; `GuardianPlanApprove` does the same to each plan step so the approved arguments match. | The same, and `core-get-case-extra-data` keeps its list: a one-item list is passed on as its item and a longer list is refused. |
 | `GuardianSkillRead` | Skill names `xsoar_case_triage`, `xsoar_case_investigation`, `xsoar_platform_reference`, `build_xsoar_playbook`. | The same four skills under `cortex_*` and `build_cortex_playbook` names. |
+| `GuardianReportBuild` | Three model calls with plain JSON arguments; the alert times come from the incident's own times, fields and labels and the `GuardianIncidentEvidence` packet; the Guardian tab draws the report. | The model call's messages go as a `b64:` argument; the alert times come from the packet items `issue_fields` and `issue_status`; a platform severity label such as `SEV_040_HIGH` is read as a severity name (High); the wording is "issue"; the step also posts the report as one markdown War Room note tagged `guardian-report` (at most 20,000 bytes, no HTML), which the XSOAR 6 step does not. Not built for a run started by a Job. Not in `GuardianInvestigateIssue`. |
+| `GuardianLookup` | Command set: `ip`, `domain`, `url`, `file`, `endpoint`, `cve`, `GetUserData`, `GetEndpointData`; used by six typed triage sub-playbooks. | Command set of 11: `core-search-assets`, `core-get-issues`, `asm-list-asset-internet-exposure`, `core-get-IP-analytics-prevalence`, `core-get-hash-analytics-prevalence`, `core-get-appsec-issues`, `core-get-endpoints`, `core-get-contributing-event`, `core-get-vulnerabilities`, `core-list-risky-hosts`, `core-list-risky-users`; used by nine typed sub-playbooks (21 tasks). Another command is refused. |
+| `GuardianLayoutAssessment`, `GuardianLayoutAssessmentStory`, `GuardianLayoutAssessmentFindings` | Draw the report on the Guardian Agent Run layout. | The same, in the Cortex XSIAM edition. The Cortex platform edition has no layouts, so these two wrappers and the layout display scripts are not in its package. |
+| `GuardianHealthCheck` | Checks the Jobs and the layouts; no notion of a missing class. | Reports a whole class of content that is not installed (layout sections and buttons, the SOC Agent automations, the playbooks that only a Job runs, the layouts, the Jobs, the indicator type and its fields) as "not in this edition" and keeps FAIL for a class that is partly installed; warns when `guardian_audit` passes 256 KB and nothing trims it on a schedule. |
+| `GuardianHousekeeping`, `GuardianCaseCapture`, `GuardianEvalHarvest`, `GuardianEval` (the Job-run work) | Run from Jobs. | Run from Jobs in the Cortex XSIAM edition. The Cortex platform edition has no Jobs and runs the automations by hand (`!GuardianHousekeeping`, `!GuardianCaseCapture`, `!GuardianEvalHarvest`, `!GuardianEval action=score`). |
 | The five widget scripts (class F) | Installed with the dashboard. | In the pack, but the platform does not install the dashboard and widgets. |
 | Scripts called by playbooks (class D, the Job sweeps) | Run once the pack is installed. | Run only after the pack's playbooks are adopted. |
 
-The Cortex platform pack also adds six read commands to the allowlist (`core-get-issues`, `core-get-cases`, `core-get-endpoints`, `core-list-risky-hosts`, `core-list-risky-users`, `xdr-xql-generic-query`); these are native commands, not Guardian scripts.
+The Cortex pack also adds six read commands to the allowlist (`core-get-issues`, `core-get-cases`, `core-get-endpoints`, `core-list-risky-hosts`, `core-list-risky-users`, `xdr-xql-generic-query`); these are native commands, not Guardian scripts.
 
 ### Scripts not yet in a workflow
 

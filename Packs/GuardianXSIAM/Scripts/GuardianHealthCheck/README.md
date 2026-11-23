@@ -106,7 +106,7 @@ A tenant that works, with an extra automation, a routed model that is not in the
 - PASS Model provider: lab-model (GuardianFoundry) is the one enabled provider
 - PASS Provider health: no last error on the enabled provider
 - PASS Core REST API: rest is enabled and answers
-- PASS Provider integrations: all 3 provider integrations are uploaded
+- PASS Provider integrations: all 5 provider integrations are uploaded
 - WARN XQL query command: no enabled integration offers xdr-xql-generic-query; GuardianXQL is unavailable
     - Likely cause: No integration offers xdr-xql-generic-query, so GuardianXQL cannot run queries.
     - Fix: Add and enable the Cortex Core - XQL Query Engine (or Cortex XDR) integration instance if you want telemetry lookups; otherwise ignore this line.

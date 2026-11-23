@@ -1,6 +1,6 @@
 # Model limits catalogue: sources and uncertainties
 
-Checked: 2026-10-09. 146 model entries in `model_catalog.json`. Every number was read from a page fetched on the check date (vendor model docs, the cloud provider's own model pages, or the vendor's own Hugging Face / GitHub files); nothing is from memory. Raw copies of the fetched pages are under `raw/`.
+Checked: 2026-10-09 (`glm-5.3` added 2026-11-12). 147 model entries in `model_catalog.json`. Every number was read from a page fetched on the check date (vendor model docs, the cloud provider's own model pages, or the vendor's own Hugging Face / GitHub files); nothing is from memory. Raw copies of the fetched pages are under `raw/`.
 
 ## How to read the catalogue
 
@@ -163,6 +163,7 @@ Checked: 2026-10-09. 146 model entries in `model_catalog.json`. Every number was
 | Moonshot AI | `kimi-k2-thinking` | 262,144 | null | null | DISCONTINUED on Kimi API 2026-05-25 | https://platform.kimi.ai/docs/models.md |
 | Moonshot AI | `kimi-k2-0905-preview` | 262,144 | null | null | DISCONTINUED on Kimi API 2026-05-25 | https://platform.kimi.ai/docs/models.md |
 | Moonshot AI | `kimi-k2-0711-preview` | 131,072 | null | null | DISCONTINUED on Kimi API 2026-05-25 | https://platform.kimi.ai/docs/models.md |
+| Z.ai | `glm-5.3` | 1,000,000 | null | 131,072 | active | https://docs.z.ai/guides/llm/glm-5.3 |
 
 ## Provider caps that differ from the vendor figure
 

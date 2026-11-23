@@ -650,8 +650,10 @@ class Time(unittest.TestCase):
 
 class Tactics(unittest.TestCase):
     def test_slots(self):
-        for name, slot in (("Initial Access", 2), ("initial-access", 2), ("TA0001", 2), ("C2", 11), ("Command and Control", 11),
-                           ("lateral movement", 9), ("Exfil", 12), ("bogus", None), (None, None), (5, None)):
+        for name, slot in (("Initial Access", 2), ("initial-access", 2), ("TA0001", 2), ("C2", 12), ("Command and Control", 12),
+                           ("lateral movement", 10), ("Exfil", 13), ("Stealth", 6), ("TA0005", 6), ("defense-evasion", 6),
+                           ("Defense Evasion", 6), ("Defense Impairment", 7), ("TA0112", 7), ("Credential Access", 8),
+                           ("Impact", 14), ("bogus", None), (None, None), (5, None)):
             self.assertEqual(gla._tactic_slot(name), slot, name)
 
 
@@ -870,20 +872,20 @@ def test_no_light_hex_fill_and_no_inline_font_family_but_monospace():
 
 def test_section_cards_are_rounded_have_an_uppercase_title_and_a_count_badge():
     out = _render(SAMPLE)
-    for title, count in (("KILL CHAIN", "8 of 14 tactics"), ("ATTACK CHAIN", "9 steps"), ("RELATIONSHIP MAP", "16 entities"),
+    for title, count in (("KILL CHAIN", "8 of 15 tactics"), ("ATTACK CHAIN", "9 steps"), ("RELATIONSHIP MAP", "16 entities"),
                          ("CAUSALITY CHAIN", "9 processes"), ("TIMELINE", "14 events"), ("FINDINGS", ">5<"),
                          ("RECOMMENDED ACTIONS", ">5<"), ("GAPS", ">2<")):
         assert title in out and count in out, title
     assert out.count("border-radius:8px;font-size:13px") >= 8
 
 
-def test_the_kill_chain_is_fourteen_equal_cells_with_solid_active_and_tinted_inactive_tactics():
+def test_the_kill_chain_is_fifteen_equal_cells_with_solid_active_and_tinted_inactive_tactics():
     out = _render(SAMPLE)
     chain = out[out.index("KILL CHAIN"):out.index("ATTACK CHAIN")]
-    assert chain.count('style="width:7.14%') == 14
+    assert chain.count('style="width:6.66%') == 15 == len(gla.TACTICS) == len(gla.TACTIC_FULL)
     active = [m for m in re.findall(r'<span style="([^"]*)">', chain) if "background:#f76b15;color:#fff" in m]
     assert len(active) == 8
-    assert chain.count("background:{};color:{};border-radius:7px".format(gla._tint("grey"), gla.GREY)) == 6
+    assert chain.count("background:{};color:{};border-radius:7px".format(gla._tint("grey"), gla.GREY)) == 7
 
 
 def test_attack_cards_share_the_full_row():
@@ -1093,7 +1095,7 @@ def _capped_report():
 
 CAPPED_META = {"model": _words(60), "turns": 14, "tokens": 368320, "cost": 0.0642, "run_id": _words(40).replace(" ", "-"),
                "tool_calls": 6, "generated": "2026-10-28 07:15Z",
-               "incident": {"id": "55503", "name": _words(80), "type": _words(80), "owner": _words(80)}}
+               "incident": {"id": "4217", "name": _words(80), "type": _words(80), "owner": _words(80)}}
 
 
 def test_the_synthetic_report_really_is_at_every_cap():
@@ -1258,3 +1260,23 @@ def test_an_error_in_a_later_part_shows_the_note_not_an_error(monkeypatch):
 def test_the_header_values_are_the_runs_own_in_every_part_that_has_a_header(monkeypatch):
     overview = _entry(monkeypatch, WITH_REPORT, part="overview")["Contents"]
     assert "SUSPICIOUS" in overview and ">70%<" in overview and "MALICIOUS" not in overview
+
+
+def test_an_old_defense_evasion_step_lands_on_the_stealth_tile():
+    report = {"attack": [{"tactic": "Defense Evasion", "name": "Obfuscated Files or Information", "tech": "T1027", "ref": ["t1"]}],
+              "refs": {"t1": {"tool": "x", "summary": "y"}}}
+    context = gla._Ctx(report, {})
+    assert context.all("attack")[0]["tactic"] == "Stealth" and context.all("attack")[0]["slot"] == 6
+    chain = gla._sec_killchain(context)
+    assert "Stealth" in chain and "1 of 15 tactics" in chain
+
+
+def test_an_event_taken_from_the_alert_is_verified_and_says_so():
+    report = {"timeline": [{"t": "2026-10-27T21:20:00Z", "event": "Alert occurred (taken from the alert)", "src": "alert", "ref": []},
+                           {"t": "2026-10-27T21:30:00Z", "event": "an unverified claim", "src": "EDR", "ref": []},
+                           {"t": "2026-10-27T21:40:00Z", "event": "a cited event", "src": "EDR", "ref": ["t1"]}],
+              "refs": {"t1": {"tool": "x", "summary": "y"}}}
+    context = gla._Ctx(report, {})
+    assert context.unverified() == 1 and context.referenced() == (2, 3)
+    rows = gla._sec_timeline(context)
+    assert rows.count("\u26a0 unverified") == 1 and "\u2713 from the alert" in rows and "\u2713 1 ref" in rows

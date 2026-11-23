@@ -2273,3 +2273,44 @@ def test_pricing_entry_exact_then_longest_boundary_prefix():
     assert gc.guardian_pricing_entry(pricing, "bad-model") is None
     assert gc.guardian_pricing_entry(pricing, "") is None and gc.guardian_pricing_entry(pricing, None) is None
     assert gc.guardian_pricing_entry(None, "gpt-5") is None and gc.guardian_pricing_entry([], "gpt-5") is None
+
+
+# --- the OpenAI-compatible integration's "Catalogue model name" -------------------------------------------------------------
+
+def _gateway_instance_data(alias="gateway-alias", label=None):
+    data = [{"name": "model", "value": alias}]
+    if label is not None:
+        data.append({"name": "model_label", "value": label})
+    return data
+
+
+def test_the_catalogue_model_name_is_what_the_catalogue_is_searched_by():
+    assert gc.guardian_catalog_configured_model(_gateway_instance_data(label="Qwen3.8-Flash-Next")) == "Qwen3.8-Flash-Next"
+    assert gc.guardian_catalog_configured_model(_gateway_instance_data(label="  Qwen3.8-Flash-Next ")) == "Qwen3.8-Flash-Next"
+    assert gc.guardian_catalog_configured_model(_gateway_instance_data(label="Public") + [{"name": "model_choice", "value": "gpt-5"}]) == "Public"
+
+
+def test_without_a_catalogue_model_name_the_model_param_is_used_as_before():
+    assert gc.guardian_catalog_configured_model(_gateway_instance_data()) == "gateway-alias"
+    assert gc.guardian_catalog_configured_model(_gateway_instance_data(label="")) == "gateway-alias"
+    assert gc.guardian_catalog_configured_model(_gateway_instance_data(label="   ")) == "gateway-alias"
+    assert gc.guardian_catalog_configured_model([{"name": "model_label", "value": None}]) is None
+    assert gc.guardian_catalog_configured_model(
+        [{"name": "model_choice", "value": "gpt-5-mini"}, {"name": "model", "value": "x"}]) == "gpt-5-mini"
+
+
+def test_a_gateway_alias_alone_is_unknown_to_the_catalogue_and_with_the_catalogue_name_it_is_a_large_model(monkeypatch):
+    catalog = _shipped_catalog()
+    assert gc.guardian_catalog_lookup(catalog, "gateway-alias") is None
+    assert gc.guardian_catalog_size_for_run({}, "gateway-alias", catalog) is None  # what Guardian 1.0.4 sees: no size from the catalogue
+
+    def response(label):
+        return {"instances": [{"name": "i", "brand": "GuardianOpenAI", "enabled": "true", "data": _gateway_instance_data(label=label)}],
+                "configurations": [{"name": "GuardianOpenAI", "integrationScript": {"commands": [{"name": "guardian-llm-chat"}]}}]}
+
+    monkeypatch.setattr(gc, "guardian_search_integrations", lambda: response("Qwen3.8-Flash-Next"))
+    size = gc.guardian_catalog_size_for_run({}, None, catalog)
+    assert (size["model_id"], size["size_class"], size["params_b"]) == ("Qwen3.8-Flash-Next", "large", 125)
+    monkeypatch.setattr(gc, "guardian_search_integrations", lambda: response(None))
+    assert gc.guardian_catalog_size_for_run({}, None, catalog) is None
+    assert gc.guardian_enabled_llm_provider(response("Qwen3.8-Flash-Next"))["configured_model"] == "Qwen3.8-Flash-Next"

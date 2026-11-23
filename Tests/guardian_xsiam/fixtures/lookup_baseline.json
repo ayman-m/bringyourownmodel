@@ -1,0 +1,1701 @@
+{
+ "_source": "git show cd6cf06:Packs/GuardianXSIAM/Playbooks/playbook-<name>.yml, before the lookups were replaced",
+ "playbooks": {
+  "GuardianTriageAttackPath": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "b06228fe-b7ef-59c9-8d41-28dcc4a84cc5",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "f3a01a814e6dd971b41cf4ea545e4c5415a0d4fe76ca1d4901bb2d0f6c296bd2"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "ba4c2b5f-49ab-5616-9eee-f1351879df1f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "09f196924fd80f169840b5451ec22803b7542388abd262bf3781e80bd6b6249f"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "e29d5247-0e02-5b19-9237-2fee7a28a7d7",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "15afc02f87ea6193dba33165eb6411feae49849b2eccd3e7123830241ebc245c"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": {
+      "#none#": [
+       "12"
+      ]
+     },
+     "taskid": "467885b3-90f0-5831-bf02-442f53687eab",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "f7537e3438209321635d82bf4824e59e03b1125d6803190e5c8cf631dd56a1c6"
+    },
+    "12": {
+     "id": "12",
+     "nexttasks": null,
+     "taskid": "6425f74a-26d0-5ed6-b46b-eeaeb2aad5b3",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2255\n  }\n}",
+     "whole": "b7930b2f80d6264cc2b603c70642dc400f42683f84c11877dc376e680c9a493b"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "5"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "6490834b-f773-5db9-b5bf-b300a1abe5ff",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "77fda1934bd3ad002e8fa75e66f427d06645f82f8e7997bb6b6294a8b54f8778"
+    },
+    "3": {
+     "id": "3",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "rest": "4b145a38820e7103e0be35962a78ee7d310f2a3b902f8b1fc38a4a0e64730d4d",
+     "script": "|||core-search-assets",
+     "scriptarguments": {
+      "asset_ids": {
+       "complex": {
+        "accessor": "asset_ids",
+        "root": "Guardian.Route.signals",
+        "transformers": [
+         {
+          "args": {
+           "separator": {
+            "value": {
+             "simple": ","
+            }
+           }
+          },
+          "operator": "join"
+         }
+        ]
+       }
+      },
+      "page_size": {
+       "simple": "5"
+      }
+     },
+     "task_rest": "a0425495afe805b398e438ee83a673c4ede60b994117b0c9deedc7945315f60b",
+     "taskid": "9227460c-e402-5fa3-84fe-4d5730ea846f",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}"
+    },
+    "4": {
+     "id": "4",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "rest": "4cda4e59999954d9be7a93a7c073b538e6ae6d0365662f189b75eefd8064b519",
+     "script": "|||core-get-issues",
+     "scriptarguments": {
+      "asset_ids": {
+       "complex": {
+        "accessor": "asset_ids",
+        "root": "Guardian.Route.signals",
+        "transformers": [
+         {
+          "args": {
+           "separator": {
+            "value": {
+             "simple": ","
+            }
+           }
+          },
+          "operator": "join"
+         }
+        ]
+       }
+      },
+      "output_keys": {
+       "simple": "internal_id,issue_name,severity,asset_ids,issue_source,case_ids"
+      },
+      "page_size": {
+       "simple": "10"
+      },
+      "status": {
+       "simple": "New,In Progress"
+      }
+     },
+     "task_rest": "15c38ce260eb251ce9f4846120d6b1c66466ceb0b2f5bcd88e064568b1942a6e",
+     "taskid": "4462c325-7a32-5e12-a188-2b246d5df3aa",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#default#": [
+       "7"
+      ],
+      "yes": [
+       "6"
+      ]
+     },
+     "taskid": "50a066d0-4340-5268-8c75-b36938eeb3b8",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 960\n  }\n}",
+     "whole": "d318c3b5e597e4a068f0f59efdafc07d89809fd49ee9a953415c8680a4bab2db"
+    },
+    "6": {
+     "id": "6",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "rest": "517e0bfc1965ad4c1e8a593c78cdf6d4b1c5a7dcbb0f76ddd781facd56f93f09",
+     "script": "|||asm-list-asset-internet-exposure",
+     "scriptarguments": {
+      "name": {
+       "simple": "${Guardian.Triage.inputs.resource}"
+      }
+     },
+     "task_rest": "3c71412fe628c4c02411b4374ad65e96629775a845ec485b085bb8c864e6a6a8",
+     "taskid": "56d018a6-b53a-5dec-8d34-0fd00b32226d",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1145\n  }\n}"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "6718abef-8ed6-58cc-8f46-f62c30381a36",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}",
+     "whole": "35b10f400a420fd33eebd1f81bb8e94b98b0e3fcf3b7004a6c35fe5c14b0e54c"
+    },
+    "8": {
+     "id": "8",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "54414e1c-c81b-53f3-9588-a236fe73316c",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1515\n  }\n}",
+     "whole": "12bce6e51e35da67e1132c59c055417af9627e2b755eafd5b82b966ffaa06a9f"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "c0534ac9-8b77-5a59-b266-fc884d85b110",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "a86950d32df9cb7eabab8c43831ee10460af72d22f243e289de581bc7aea1f8b"
+    }
+   },
+   "top": "53629a63f9e7040b15d65c3fe5f5f05ab86409a8760b53510c1ad7c124c4ef47",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2265,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageCloudChange": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "59cd7cd5-1b33-51f0-aacc-3ec6beaf271f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "4c4cbf1264591e941b918f40c590f992eece7a7e5d02be9a380420d6bf6831ab"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "bc7462d6-ebec-53af-9d08-9c8f34fabeb0",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "4a61f093db1e7359af33f53907d9eea17cef412c7ece22c19e2c78a79a7be07e"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "814ba6cb-eb82-5ca9-87ee-9be16a27d23f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "5fec76aaa06606d9b8ae8addbef424701a6fae9c0651fe5f30ad166df7a5515b"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": {
+      "#none#": [
+       "12"
+      ]
+     },
+     "taskid": "d227d666-5074-571a-800b-397498aa2299",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "845dffa2272638c91b91b1dae9939144c729f526efcabcda2069c35306814f7c"
+    },
+    "12": {
+     "id": "12",
+     "nexttasks": {
+      "#none#": [
+       "13"
+      ]
+     },
+     "taskid": "e9a304be-45ff-58f4-b299-12ab311dd841",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2255\n  }\n}",
+     "whole": "275ef061b1e55652418725c63c8400eb8664a9471868206ca7bed8ed59ed0c1a"
+    },
+    "13": {
+     "id": "13",
+     "nexttasks": {
+      "#none#": [
+       "14"
+      ]
+     },
+     "taskid": "9ec1dfa7-3d99-5b33-b0a7-47f6e00ac0d8",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2440\n  }\n}",
+     "whole": "0ac2b093b711e9c56e364c9af6633d78701e0c5d1537e7911801de5f9260f7a4"
+    },
+    "14": {
+     "id": "14",
+     "nexttasks": null,
+     "taskid": "35c9a408-450e-5250-b503-1c6a2fe62842",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2625\n  }\n}",
+     "whole": "0725c29979cae48e8c644089cf263b8de0a1e7342d509564e1f5985cbb37ea7f"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "5"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "a2fb4b73-66f7-5be0-8769-b2945e458fdd",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "b69dcc479ff9b2b5c30aad3d8c7f62cf428783863429a52458c09a77675615bf"
+    },
+    "3": {
+     "id": "3",
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "taskid": "ca8a0bbd-bf4c-504a-8fee-b7fa329d91ed",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}",
+     "whole": "1953d2329c014a8b229b02aa8ff320a25adc54443339e090c6c5b31ac9627cfd"
+    },
+    "4": {
+     "id": "4",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "rest": "4212f8f61d7afdd8a574c43b7966f2a6d49e27971d702aea9721433d07f95d02",
+     "script": "|||core-search-assets",
+     "scriptarguments": {
+      "asset_names": {
+       "simple": "${Guardian.Triage.inputs.resource}"
+      },
+      "page_size": {
+       "simple": "5"
+      }
+     },
+     "task_rest": "24ed5703ae48cbe0033e2d27b37a9f422611713a96d3532781a90b3aed0eeee7",
+     "taskid": "eebaba5a-e307-5ecc-ac3f-90a1836f8266",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#default#": [
+       "7"
+      ],
+      "yes": [
+       "6"
+      ]
+     },
+     "taskid": "7d67cc9b-2eca-54a1-a6e8-91cf5e0efd85",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 960\n  }\n}",
+     "whole": "49bd0e81c1b19997a01598415cf3175fd90b69e11f8567333f84efd8e574d4d7"
+    },
+    "6": {
+     "id": "6",
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "taskid": "90e12cbc-8fad-5103-b5a6-94392375dcea",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1145\n  }\n}",
+     "whole": "a741737f07995e0bbc0108ea4848908b6c1a9c58ea2fe3ec90148aa86d42536a"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#default#": [
+       "9"
+      ],
+      "yes": [
+       "8"
+      ]
+     },
+     "taskid": "12e80fd6-d0d7-568b-b014-f1963d7d1fbd",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}",
+     "whole": "a56926b7235594d3989f743c139a7e2feac93fa3f90487fa38f1e01882678318"
+    },
+    "8": {
+     "id": "8",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "rest": "17add967b60d92179e78507c88d10bf5c041ad72944970d53215ba1c13a667fa",
+     "script": "|||core-get-IP-analytics-prevalence",
+     "scriptarguments": {
+      "ip_address": {
+       "simple": "${Guardian.Triage.inputs.ip}"
+      }
+     },
+     "task_rest": "1293972812c8e2eb5002589d6cb33cf530abfa0ae4d78ef422fbbd20e8ce21e6",
+     "taskid": "6f33ca0e-c821-5309-acbf-07d7c3726397",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1515\n  }\n}"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "c2b8cf6a-c995-5e60-937f-62bfa498cf7f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "cdf0bd31df3cfdc24778f2f13a4ffa498606d7faca74bb14f4500d10e0f628d0"
+    }
+   },
+   "top": "9621ee62477a6af5c7e07314d5ac6b7d9c52370ca676943bca9c607fd5a1665d",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2635,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageCodeRisk": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "d9b94b8d-8399-5447-9d1b-8435f1d7ad74",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "af7345bac9c41ded811b3b5a6fd183c7005b2b7a347acf5ac67f87fca2ea560b"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "4255a919-6234-54d3-b45a-3e0ee82b06a5",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "cff29226ad145ebf45ef3ad9da47856e4fc166e8c633aa80624ffed9ad7bf1da"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "020ed270-60a2-5757-bb42-90025e4cad10",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "0b100e22d7cb8a9ee6a2ac1855da38dc7dae560576935d10e7771ca59ef36dc6"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": null,
+     "taskid": "a3bf0e78-ffa1-5168-8c2f-c52b8a653310",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "726767100df55e4770754c855a350443773af80a79cef3e909e21cfbfc059762"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "4"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "8cc93bac-2e92-5c09-b2c4-1416be607752",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "229a65885aad0e605e642c3219ec40b4e4cb8616ea624dd2407b1ced45657386"
+    },
+    "3": {
+     "id": "3",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "rest": "2cb909e003eda77a25830e318d17f814a091bb9fbb6bce8ff22e88e3ac93ff50",
+     "script": "|||core-get-appsec-issues",
+     "scriptarguments": {
+      "issue_name": {
+       "simple": "${incident.name}"
+      },
+      "limit": {
+       "simple": "10"
+      },
+      "status": {
+       "simple": "New,In Progress"
+      }
+     },
+     "task_rest": "2a7d669bb6e652476c6f9aee3952a363a3e0cbec0c91e804f4cc51cd3a7905a1",
+     "taskid": "3949ac48-6581-594f-9ce3-655a497f923b",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}"
+    },
+    "4": {
+     "id": "4",
+     "nexttasks": {
+      "#default#": [
+       "6"
+      ],
+      "yes": [
+       "5"
+      ]
+     },
+     "taskid": "cbccad94-10d1-55ff-97eb-a4daa58cfe59",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 775\n  }\n}",
+     "whole": "05cff09e5096453589c1993da66d2691cc4aa584dedbf2656ab13e1442f21df8"
+    },
+    "5": {
+     "id": "5",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "6"
+      ]
+     },
+     "rest": "4228139d0cb3257e98838ddff4619821be03bd31c69753f8b4334701b66ffeb5",
+     "script": "|||core-get-issues",
+     "scriptarguments": {
+      "output_keys": {
+       "simple": "internal_id,issue_name,severity,asset_ids,issue_source,case_ids"
+      },
+      "page_size": {
+       "simple": "10"
+      },
+      "rule_id": {
+       "simple": "${Guardian.Triage.inputs.rule_id}"
+      },
+      "status": {
+       "simple": "New"
+      }
+     },
+     "task_rest": "b988ecb653f257be0fb1b00ef9ed103d3f4cd64b07d150b9337309e7c11cc099",
+     "taskid": "44efb1f2-9cdc-5836-8f97-9dbffc5a3930",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 960\n  }\n}"
+    },
+    "6": {
+     "id": "6",
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "taskid": "16488394-1a33-54f5-860a-2044e215fa5a",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1145\n  }\n}",
+     "whole": "1579a904c53be9f8f18de576a0950b037b72d990caa49b091b6567982192e519"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "5adf49d2-4cdd-589b-8802-aef656ec3003",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}",
+     "whole": "eacc5b661967e6213a33d8c8ffbd415bc7599c4ddd4e1b38a82fbe8898def5f5"
+    },
+    "8": {
+     "id": "8",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "6f15e58f-857d-5665-81f5-285393f860bd",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1515\n  }\n}",
+     "whole": "c9d3f93e45bb42a9b9e314f47c59ff1de2be2e4b9137b611fa756ede45b5bfe4"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "43adabec-54a8-5be1-84b7-02e7e260f042",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "aa5c763470bf851509bb181bb4b1bb1cacee3f358d00db6cd8a78fac69b43d62"
+    }
+   },
+   "top": "f11255cbde2c4280ba523df34975cd6b3536b4af957a14109f43d9bfcd58ee52",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2080,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageDataExposure": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "6e21f1e9-3689-5840-bdf6-bb4719e723df",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "c8df9aa30cadf85b5c29f8bb212a7441798829c601fe3143deb036b464699328"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "ee8ce566-20a2-5038-9672-eedbe05a3b24",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "bdc8d6b177ffab2b36f050c80625349ffb34fcf6d59fc2f60ac428bf062e10e3"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "cbe674a2-d88a-598a-b530-3eae98517d77",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "ef6207bdc8d9d0da550f38f8f8210a88b65de9193144748ee90f9fa1fe11356a"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": null,
+     "taskid": "f222fc42-23b5-57ea-80ec-3388b31dffbd",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "dc87946f0309509b85e936fa9881f6e19b433821573a07eff2035a13496fdaef"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "6"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "4ea40d30-cf8f-55be-9dca-65618b00559e",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "723b5688768c81e743ae579e6677db44477d2abda426fdb32263ff2fe10b5805"
+    },
+    "3": {
+     "id": "3",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "rest": "d65c3ac5fe316466d37dce87786838fabe244aadf2402950d9f2e2602bd23ec2",
+     "script": "|||asm-list-asset-internet-exposure",
+     "scriptarguments": {
+      "name": {
+       "simple": "${Guardian.Triage.inputs.resource}"
+      }
+     },
+     "task_rest": "7123d63be93af2876b727fa7a5a6f842fcfd5c04f946badd2bc5fa04bfd70148",
+     "taskid": "1004cd64-5c5d-5040-bdec-d6e1f029006e",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}"
+    },
+    "4": {
+     "id": "4",
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "taskid": "1ffa4136-abb8-50d2-8f11-532ee867eb9f",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}",
+     "whole": "c3c2912ecdc88ac50d8cd23785a7ba8e3a3a12efd5494f7c2b0f26ce55c61a65"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#none#": [
+       "6"
+      ]
+     },
+     "taskid": "1ca57600-ee2e-5687-83da-533e0d166e35",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 960\n  }\n}",
+     "whole": "de657cebf6b4d1243708784dd40bb76dc86c413deb819d07d55e76cfb61afedf"
+    },
+    "6": {
+     "id": "6",
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "taskid": "ca7f6e87-fec7-534d-8be7-b3a917a5d0b7",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1145\n  }\n}",
+     "whole": "579be5b37ca144603ec4ef6e648f1c309011ed1f7ff82a17cc27194edb937bce"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "c353e140-c185-5b83-9082-2b450b4b8e50",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}",
+     "whole": "a9f0a499f23169b2f896661ebe8f0edb453fdb45a03027b1150e77901f241fa9"
+    },
+    "8": {
+     "id": "8",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "e28d364c-16f9-5f76-a2b1-5110e373ab11",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1515\n  }\n}",
+     "whole": "408ca971c18858b1332edbd16bd880f259f79cdc53e9f5cfa248a123fddcdeb7"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "94d3250a-31f4-5687-a3a8-ec019d53a52f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "0a5628f0b5a12f559c44b72592a4561840af7d6e3123f8dd1da5a3c3c0a72ef1"
+    }
+   },
+   "top": "cf9378ecea091362bd7b1f714c34c088acad3a1fdd5f2ffebaa5aa6f55dd324d",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2080,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageEndpointThreat": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "af1c572c-ba30-5b6e-a9b6-59a3c0261705",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "2ad728dfda502218147ada0e4e3b53618352b955374ca2fb1456c40f2010cacd"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "aa81a624-d69a-58d6-9c75-256cd06a1f5a",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "22ceca682a989deea204a971d43dd5b6514097fb259695d06bb070cd2bd5b846"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "6c96352d-cf06-58e7-a37e-385960dcbfb5",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "366d44924c00cf52ede21b9317a364c6cfd581f4003c8e64b0e5cffb9cfd6ddb"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": {
+      "#none#": [
+       "12"
+      ]
+     },
+     "taskid": "f2e0b26b-0f7d-584e-b9bd-8970134f3fe6",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "ffa654ab4e0cc6e706bc3b810156b3591a79c6cc09a8d86d875569045dd8279f"
+    },
+    "12": {
+     "id": "12",
+     "nexttasks": {
+      "#none#": [
+       "13"
+      ]
+     },
+     "taskid": "a7a9f386-cfa8-5190-a84e-f68c5a96380a",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2255\n  }\n}",
+     "whole": "47b09e485ec9da9481ef0cc5cb6e7db17e83452c409bce8b7efc8f78f3c11c69"
+    },
+    "13": {
+     "id": "13",
+     "nexttasks": null,
+     "taskid": "83101c4e-de22-5bc5-818c-683adc04f946",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2440\n  }\n}",
+     "whole": "c9a46f25322ada6a4d84d726c50f9baf8284f9b6ac05962cfdf0343ca802ddf9"
+    },
+    "14": {
+     "id": "14",
+     "nexttasks": {
+      "#default#": [
+       "8"
+      ],
+      "yes": [
+       "7"
+      ]
+     },
+     "taskid": "215967e0-1bda-5d69-b26f-06c2a57c50a7",
+     "view": "{\n  \"position\": {\n    \"x\": 300,\n    \"y\": 1237\n  }\n}",
+     "whole": "75cdd68da16c7539ada73d6e140a3aa1d851f791abe2881dd45e9b9ddcac2610"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "5"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "6fa2ddfd-a0b1-5f38-ab74-51aae51487a1",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "9a99a42932677e387aa30ef065768907e7ae18eb028c3600df91ab6be8ef61da"
+    },
+    "3": {
+     "id": "3",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "rest": "10abdc63b72470d096676efaa976f5fdd813a1222eab5720cef0a5fb6dd83d3d",
+     "script": "|||core-get-endpoints",
+     "scriptarguments": {
+      "hostname": {
+       "simple": "${Guardian.Triage.inputs.host}"
+      },
+      "limit": {
+       "simple": "5"
+      }
+     },
+     "task_rest": "3f763b91973c49f7e05eb5426ea05b348959b77e52b8add1b2ad88f61b1426d5",
+     "taskid": "295cf139-1498-5e53-83e7-0d8f2a2a8b97",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}"
+    },
+    "4": {
+     "id": "4",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "rest": "2a68130dce518ec8e6da6b08e9a5fd17127c9da141a8953b88a80d4d640ac02d",
+     "script": "|||core-list-risky-hosts",
+     "scriptarguments": {
+      "host_id": {
+       "simple": "${Guardian.Triage.inputs.host}"
+      }
+     },
+     "task_rest": "e44dd613a9130ba9e7b7f21a000bb879cb4098bf19a45947a05edfb5614cdd4b",
+     "taskid": "d3ed0c07-d495-5371-a04a-e7f17a29a2a1",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#default#": [
+       "14"
+      ],
+      "yes": [
+       "6"
+      ]
+     },
+     "taskid": "259b407e-05d8-50c3-aa86-d2579464eeb9",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 960\n  }\n}",
+     "whole": "37af2a4b1d80973a8033017b438db39db1849797006fb4e3fdc2244dd1a246f7"
+    },
+    "6": {
+     "id": "6",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "14"
+      ]
+     },
+     "rest": "4b88c97a172631303691db501ac7cd9184302233da5a46dd2078c4ca507b9888",
+     "script": "|||core-get-hash-analytics-prevalence",
+     "scriptarguments": {
+      "sha256": {
+       "simple": "${Guardian.Triage.inputs.sha256}"
+      }
+     },
+     "task_rest": "026c29ff34b446c5e29af959ba856b6513ac7d2af0e65a88b4bb9e98da289c5f",
+     "taskid": "5981214c-56cb-5bb4-9a69-ebb8bd74ccaa",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1145\n  }\n}"
+    },
+    "7": {
+     "id": "7",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "rest": "7874c258aa57df31834223f3c8ff92331d508a4b2252a35b0c245103dc547fcc",
+     "script": "|||core-get-contributing-event",
+     "scriptarguments": {
+      "alert_ids": {
+       "simple": "${incident.id}"
+      },
+      "limit": {
+       "simple": "20"
+      }
+     },
+     "task_rest": "b1a28c148926f00feccf27bf74b34fd7348722b3b743a5b23b97dc41a89afead",
+     "taskid": "3f59de9b-7f6d-540b-ad90-b9efcdf026f0",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}"
+    },
+    "8": {
+     "id": "8",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "565e5a40-e251-5fb4-9cb7-c4683d7e3b5f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1515\n  }\n}",
+     "whole": "7ec85f8f4f128cec2ca7c21c5bc08ae2b3ade600d9231cf3c8469838cfea0666"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "6843784d-7dfe-5d18-8bc1-5f937d796be3",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "2dce694f9f50a043892dc64495048ef89f0ae80a28cf44127743503735ebdf9a"
+    }
+   },
+   "top": "78457cce0d0a20f7cad4f8b184d086a4d3f89b29bc58db19c36fdacfef16ffb4",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2450,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageExcessivePrivilege": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "b7ac5b6d-4611-543b-be29-97fa0c69581d",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "1a52f8c8e46fb125e44a6d7eec5075f9a1e798a18306a61a6ffc1ad9bb461905"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "20069322-b7ba-5cab-bb6c-299f8d54d6d8",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "00053ce4f2b7fda14049e80a0cee93dcffb33c2545e75f9748c5a7d215f80d12"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "f6771aaf-5f3b-58e1-b37d-4fb9bd6bfbc6",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "81a4968ca6698750d4f1f22841e5e6e4398704c39d9ba0edd18274a7cbfb5596"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": {
+      "#none#": [
+       "12"
+      ]
+     },
+     "taskid": "ea9a10c4-7a57-59ab-9116-65a0bdd78a30",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "3c3447ddfa05f621229d6aaa0b54ca3513e96ac880d220a0833fae66ce0fc048"
+    },
+    "12": {
+     "id": "12",
+     "nexttasks": null,
+     "taskid": "24ed7da5-bc32-52ce-a86b-fa4b07801edc",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2255\n  }\n}",
+     "whole": "5b423648cf71c0b02ea704c724fe98c70e3b22c21d5d7565a1926ca39e1b5f5b"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "5"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "aa77016e-30b1-575f-bbfe-d56c3af6320b",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "75ed6bddcbc3c6d91d0b24424cfb0ac920a5338aab4fddc9e5e5015cdb7ca74b"
+    },
+    "3": {
+     "id": "3",
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "taskid": "1b038cbc-3456-5cdf-857d-36aa331b4e15",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}",
+     "whole": "b76833e81e722dca2540ad2a9060e6fbdb0d9f9931511d5e89a2bdfda3831c7b"
+    },
+    "4": {
+     "id": "4",
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "taskid": "77717ad6-a83f-5094-9895-a6d917fd3717",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}",
+     "whole": "f5bcd936a72ce50524981cee2bf34ad733fd8e7d8687ced5e686ef150587e36a"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#default#": [
+       "7"
+      ],
+      "yes": [
+       "6"
+      ]
+     },
+     "taskid": "380cf534-4472-5289-a652-52e053de1092",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 960\n  }\n}",
+     "whole": "8820aaee1d21691539fa33388efda687c5aa052da1e8f9b01d9d72de68a8bb9f"
+    },
+    "6": {
+     "id": "6",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "rest": "588b92eaf5a4d5559cbe86a1ef69f4016cdf17ee69f990049be7b0e56c68053a",
+     "script": "|||core-get-issues",
+     "scriptarguments": {
+      "asset_ids": {
+       "simple": "${Guardian.Triage.inputs.asset_id}"
+      },
+      "output_keys": {
+       "simple": "internal_id,issue_name,severity,asset_ids,issue_source,case_ids"
+      },
+      "page_size": {
+       "simple": "10"
+      },
+      "status": {
+       "simple": "New,In Progress"
+      }
+     },
+     "task_rest": "37f2e97ea4b29ea1ea450af994e02322bd6cef9f24593a886e4e35deb1c19a26",
+     "taskid": "67852b80-6f56-52d7-ba17-2b415774954a",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1145\n  }\n}"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "83e34e1d-65e9-5452-9bbb-7b971366a970",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}",
+     "whole": "3508ce297d9098ae219b17d3a73022f6ce45c652a18ab919b8c04b641fef462d"
+    },
+    "8": {
+     "id": "8",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "99ba3f18-cb08-5cd3-98a1-757209cd34ae",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1515\n  }\n}",
+     "whole": "601b6fb3d45db1e43bdb8560a3a41931d6a66cf0ca4622a5bbb94daa8ca95d3c"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "2f35887c-accd-561f-a4ba-82e927c19853",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "1cd39031f7ed8bc90b2e5158a067574bafa60282c1a080af20c4bb1ebe506ae3"
+    }
+   },
+   "top": "a5ce111549ce541b63941b95b02a133b3618120a350508345c70a00b5d7a3d9b",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2265,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageIdentityThreat": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "6cb0dfbc-e361-5c5a-aaf4-946f5a3021cf",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "05c62120dc7c47ae23c565be8f8025a903cb4939915bfb53638f244f0dbb01cd"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "64ab3ca7-5346-5942-9211-93c29ae71eb3",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "867c197a515b1e900d531dc537c60d3d57c0d17799d1a4aee09888ac9a09d2a5"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "e57afe93-d9fd-5b4e-a5db-ed5986b32966",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "2adb0ddfc2e2a31a5a1ecc019d59fed44d045d1c187770bfa1c370dedcdb4867"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": {
+      "#none#": [
+       "12"
+      ]
+     },
+     "taskid": "c953a83a-ec40-529e-beba-f6f32ab89824",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "0f08e176cf6e0259872e193e49700f7a2016695d40a39e35228b621ac4649598"
+    },
+    "12": {
+     "id": "12",
+     "nexttasks": {
+      "#none#": [
+       "13"
+      ]
+     },
+     "taskid": "9b84e095-8680-5806-ae85-8486a6d05b77",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2255\n  }\n}",
+     "whole": "a8d868fd9508092c2de85d4e98ee57f96cfae6cffd1c287c68977c8e44c9b01d"
+    },
+    "13": {
+     "id": "13",
+     "nexttasks": null,
+     "taskid": "bdb6e5a9-1505-517e-a9d1-7325067216b2",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2440\n  }\n}",
+     "whole": "362130d8cde2763bec4acb11735211549778c04211de93b3b27638dfbfaf0ec5"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "5"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "3d46a79b-60d5-5c1f-9354-1769b686727f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "f7a354eb3c36046d7d9966c23b0f03c3a1cbe65a34e77c98edd8fc0e8101f4e2"
+    },
+    "3": {
+     "id": "3",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "rest": "4d7f7303be0cc8c087f489fe5dd7befe9d52ac375c25a75df77fd6d57641e3b0",
+     "script": "|||core-list-risky-users",
+     "scriptarguments": {
+      "user_id": {
+       "simple": "${Guardian.Triage.inputs.identity}"
+      }
+     },
+     "task_rest": "a70d0b62dadc976ce013762bace293d751953dee461ebb91feb41754bfe5bb1e",
+     "taskid": "7499d7dd-aaeb-5b6e-bf30-143c28945d35",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}"
+    },
+    "4": {
+     "id": "4",
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "taskid": "16bf490a-631e-57cc-abcc-0e2f7ebe151d",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}",
+     "whole": "a0a24835c15c813c6f3a2efa209ed42a86f6de90ab98df8cfbf83fa31e425d25"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#default#": [
+       "8"
+      ],
+      "yes": [
+       "6"
+      ]
+     },
+     "taskid": "60833452-fdce-5fcf-8365-038d2e859b61",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 960\n  }\n}",
+     "whole": "9dce455b1009ec5171dce0387de2dd7352c45b26fa48f4c8b56a1ce874ec53c2"
+    },
+    "6": {
+     "id": "6",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "rest": "5efc69410ca8aaf080af29270de7e91ae98a13e16030e964c7253020bbb2a812",
+     "script": "|||core-get-IP-analytics-prevalence",
+     "scriptarguments": {
+      "ip_address": {
+       "simple": "${Guardian.Triage.inputs.ip}"
+      }
+     },
+     "task_rest": "0b877f67f9212fda6030424421a87001af899b6373a8bbafbc815c9db86bdd52",
+     "taskid": "a8398af7-ad10-5c71-a737-fc4fa1f54b5c",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1145\n  }\n}"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "0ba114c3-dea3-543a-ac4f-6c1b250416ec",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1330\n  }\n}",
+     "whole": "d9012daa27c1af69b86348ebbbf9cfef2030d1fee44081866957fff9e0937ead"
+    },
+    "8": {
+     "id": "8",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "f46d8811-b82a-5860-89c1-3955bb717530",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1515\n  }\n}",
+     "whole": "c0cab103caa05894953f4ce5d40f56e220f22feb0b0c560f3b8e95cb1b0f6f50"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "d619c34e-ae5d-555a-a4f9-57381571f2be",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "f50918afda0a0e9f5e1682db90520ed69e92465e06bbc07ef93411bffa40dc56"
+    }
+   },
+   "top": "72b0c15f3dba069106c9a2b79d9b678f12a9f8f1f167c6c2b8dde6d9f989fe2a",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2450,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageMisconfiguration": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "8a67b7b2-72df-56de-aa9a-364b867976aa",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "b28ad1c50b9ed1f428799f5acbc65d9ce6dd644a0350ef1e9a7c878c13711896"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "b4e18582-96b3-5476-b343-e110add5c47b",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "4e683d1f89e5ce15474cca9b7e3cf4cc4b5c303f65dbdba8c9a98155ef7b27c5"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "43e19252-f740-5935-846e-705d9989b336",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "a4b7f20e6e9bd8f1f4b4f86f29402e133e79ac25b53541abaa2910bd58898a26"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": {
+      "#none#": [
+       "12"
+      ]
+     },
+     "taskid": "3ae2ae49-2231-5acc-8699-5abc7ffd17f8",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "8b7ecb8b4c59750ae3e5f2cb795e22415dfeb4757b45c84d8c41e04b4d82689a"
+    },
+    "12": {
+     "id": "12",
+     "nexttasks": null,
+     "taskid": "80f342cd-9bc2-547b-bc5c-169d75cadbe0",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2255\n  }\n}",
+     "whole": "86cecb2bf06d98fede9d614a66c05a8d7b64c32ccaf6cea3bfc48d7f5ba1a58d"
+    },
+    "2": {
+     "id": "2",
+     "nexttasks": {
+      "#default#": [
+       "5"
+      ],
+      "yes": [
+       "3"
+      ]
+     },
+     "taskid": "9783ab66-7748-575e-9fca-c93f7805244f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}",
+     "whole": "51ab7898bad3ec8f037a143858ceeefe413910a2cfaedf46b8a93d0622083999"
+    },
+    "3": {
+     "id": "3",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "rest": "c1c635ffc56e93f6b4348e1e8ee479cb94388e14bacb778d581486497daf8338",
+     "script": "|||asm-list-asset-internet-exposure",
+     "scriptarguments": {
+      "name": {
+       "simple": "${Guardian.Triage.inputs.resource}"
+      }
+     },
+     "task_rest": "ab5f28141e46f232a8bf455dbe1cc1b22223b3829d3be42c934214defa8d27f3",
+     "taskid": "e8132f1e-ec4c-597d-96fe-9197983273c9",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 590\n  }\n}"
+    },
+    "4": {
+     "id": "4",
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "taskid": "f3b5c0fc-b9fa-524e-9856-c257fb6b2f75",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}",
+     "whole": "8880a8c4afb868b86eb8c9b8d922cf4855e56b20b115dd26d91c847d09cea0d6"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#default#": [
+       "7"
+      ],
+      "yes": [
+       "6"
+      ]
+     },
+     "taskid": "8654dd31-cacd-506b-851f-53b3c6832ad9",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 960\n  }\n}",
+     "whole": "639bc87102e92e670ccaca89476d0fb7f6091a85cd5e933e1410f18d18cf4ca3"
+    },
+    "6": {
+     "id": "6",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "rest": "18f1bad48c1c2a344df1b2d3ca5d19ef9e7a207a125f5b05d595a97bede604c9",
+     "script": "|||core-get-issues",
+     "scriptarguments": {
+      "output_keys": {
+       "simple": "internal_id,issue_name,severity,asset_ids,issue_source,case_ids"
+      },
+      "page_size": {
+       "simple": "10"
+      },
+      "rule_id": {
+       "simple": "${Guardian.Triage.inputs.rule_id}"
+      },
+      "status": {
+       "simple": "New"
+      }
+     },
+     "task_rest": "32279acf254e4e48b9a895b9eb5183291dae467babffd766cc4c83f183e5d33d",
+     "taskid": "12abcacf-3712-5e94-b295-86cf925c0cfd",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1145\n  }\n}"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "58b05ea1-2cc1-5860-b405-97a25a4023f6",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}",
+     "whole": "0ddc62e7388f215f1f5ddd981e255c128e1dc3972a572528f594db1af9421432"
+    },
+    "8": {
+     "id": "8",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "e83a0041-b465-54e9-8635-23e69ab370ba",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1515\n  }\n}",
+     "whole": "f52e52d2022cbb3e32eef480e346bf34baa4aa7dff69ffe36dd6c267f942a24e"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "b7a5ce55-5885-59e0-941e-5a036c7d25b4",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "ed2e8e488b18d29153d55317bb943beda4b20eb06e24336895297f961f860dd9"
+    }
+   },
+   "top": "45f03fb6e3b180ca691ffb366ef6e09f37d452ba3a7c792caa7016e5e11dd37c",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2265,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  },
+  "GuardianTriageVulnerability": {
+   "starttaskid": "0",
+   "tasks": {
+    "0": {
+     "id": "0",
+     "nexttasks": {
+      "#none#": [
+       "1"
+      ]
+     },
+     "taskid": "e6d9d66d-7825-5d0a-a83d-97b89aa1e63f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 50\n  }\n}",
+     "whole": "25f91d76fa936e28ab4aea3c29f7c96da86965cadb54a561f9b0eb4d263400f4"
+    },
+    "1": {
+     "id": "1",
+     "nexttasks": {
+      "#none#": [
+       "2"
+      ]
+     },
+     "taskid": "c5db71a3-11a4-54e0-922b-f5cb1ec45406",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 220\n  }\n}",
+     "whole": "a09118ea5b15e25f176f9dbc6b7f0eba1eede5af5fc40aa200dc151a0fb3819f"
+    },
+    "10": {
+     "id": "10",
+     "nexttasks": {
+      "#none#": [
+       "11"
+      ]
+     },
+     "taskid": "ea4c806c-a1d6-5c56-87e9-86fd2f76563f",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1885\n  }\n}",
+     "whole": "4b9605676ba19741703ea786114a7bfa8b8badf60722182f3edff128ac25bed0"
+    },
+    "11": {
+     "id": "11",
+     "nexttasks": {
+      "#none#": [
+       "12"
+      ]
+     },
+     "taskid": "6f36f6c8-d3bd-5b2b-99eb-e1cb4a04ae8a",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2070\n  }\n}",
+     "whole": "7d5d5b9fd564ede1dab3c75c9c3db5a76062ccbb9be15ca867115d438c994eb3"
+    },
+    "12": {
+     "id": "12",
+     "nexttasks": {
+      "#none#": [
+       "13"
+      ]
+     },
+     "taskid": "2f015ed2-dc09-5aee-a5bc-bed9488b6b7e",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2255\n  }\n}",
+     "whole": "6910bd61d16d4a2fd0b13e4027c874a112c0fd228f9c2b2c19fd9163d4733d93"
+    },
+    "13": {
+     "id": "13",
+     "nexttasks": {
+      "#none#": [
+       "14"
+      ]
+     },
+     "taskid": "b8ad91b7-58d2-5ccc-8438-d1d4724edd5a",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2440\n  }\n}",
+     "whole": "c92dc228a823de4f2a6e4ade09bd4e8d3a4e292167327934bae9ae63bc5d11d6"
+    },
+    "14": {
+     "id": "14",
+     "nexttasks": null,
+     "taskid": "47bfa163-7d5f-5081-bc97-644f9e9e5006",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 2625\n  }\n}",
+     "whole": "2d26abed430a4b7548cd961702da5732ceb9627eac764086ec130b3e577b6331"
+    },
+    "2": {
+     "id": "2",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "3"
+      ]
+     },
+     "rest": "4ec426f10c5a1474c74e6e26aab39630b5646860abd29cf76dfe52af499fced2",
+     "script": "|||core-get-vulnerabilities",
+     "scriptarguments": {
+      "issue_id": {
+       "simple": "${incident.id}"
+      },
+      "limit": {
+       "simple": "5"
+      }
+     },
+     "task_rest": "8f86924d3257f3bd2ebc4da08dd4dda5ec73511ce9067cf63913657497a5b983",
+     "taskid": "a7e0c9b3-6ffc-5630-bf43-a1d9a5bd83d1",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 405\n  }\n}"
+    },
+    "3": {
+     "id": "3",
+     "nexttasks": {
+      "#default#": [
+       "5"
+      ],
+      "yes": [
+       "4"
+      ]
+     },
+     "taskid": "994f1c1f-9805-5fe5-ade8-31925c18ea79",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 590\n  }\n}",
+     "whole": "46577e338b4a2328ad267ee7c8749f11c234dcd86174b22643b4f44b239d1346"
+    },
+    "4": {
+     "id": "4",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "rest": "f90cac121993a35a640b95fb616bd16a48156a020915b5bd1934964437e5acba",
+     "script": "|||core-get-vulnerabilities",
+     "scriptarguments": {
+      "cve_id": {
+       "simple": "${Guardian.Triage.inputs.cve}"
+      },
+      "limit": {
+       "simple": "10"
+      }
+     },
+     "task_rest": "f8199f2df79f2e3c5d1678f7304b137434f3c2f0699c31782e98aeb9303f167b",
+     "taskid": "c4df31a9-1ac8-53ad-8f90-f4ba9f0addf1",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 775\n  }\n}"
+    },
+    "5": {
+     "id": "5",
+     "nexttasks": {
+      "#default#": [
+       "7"
+      ],
+      "yes": [
+       "6"
+      ]
+     },
+     "taskid": "1f73fefc-1a50-5a84-aaad-44de9b11348e",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 960\n  }\n}",
+     "whole": "2419751911b64f60f10fab4b44972ce9d1d0549870a5fcd449643bea1205fb0f"
+    },
+    "6": {
+     "id": "6",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "rest": "c1238a70b751826c8ba322bf47d96200513d0a22855c370df28badfe2ed10b6a",
+     "script": "|||asm-list-asset-internet-exposure",
+     "scriptarguments": {
+      "ip_address": {
+       "simple": "${Guardian.Triage.inputs.ip}"
+      }
+     },
+     "task_rest": "e453f2f1d4c972a5b21eba2de4d59c3d293c4cbd91ad5c41b3acd17442334f1d",
+     "taskid": "2300a113-48b8-56f6-bfc7-da09ffb75a72",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1145\n  }\n}"
+    },
+    "7": {
+     "id": "7",
+     "nexttasks": {
+      "#default#": [
+       "9"
+      ],
+      "yes": [
+       "8"
+      ]
+     },
+     "taskid": "d8ef8467-8952-59de-bf97-5ddd283ab053",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1330\n  }\n}",
+     "whole": "87e9f820dad1e7339c55854e57830115ee3c5a487a70edd8bf5eda89575ae0b0"
+    },
+    "8": {
+     "id": "8",
+     "lookup": true,
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "rest": "96d3c65eb96dc0ae082c511373d6cf97727454d49381cbd82287a26b557b7509",
+     "script": "|||core-get-issues",
+     "scriptarguments": {
+      "asset_ids": {
+       "simple": "${Guardian.Triage.inputs.asset_id}"
+      },
+      "output_keys": {
+       "simple": "internal_id,issue_name,severity,asset_ids,issue_source,case_ids"
+      },
+      "page_size": {
+       "simple": "10"
+      },
+      "status": {
+       "simple": "New,In Progress"
+      }
+     },
+     "task_rest": "04361d5242e2cbfee31b2969ce15a2248a1c7a513b8143d6f3860f79ce04a0ce",
+     "taskid": "a6425ce8-a4c3-5cad-b4f3-f98ad139576a",
+     "view": "{\n  \"position\": {\n    \"x\": 162.5,\n    \"y\": 1515\n  }\n}"
+    },
+    "9": {
+     "id": "9",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "beca74c3-a3fb-50d5-9d7b-5c099d2f9327",
+     "view": "{\n  \"position\": {\n    \"x\": 50,\n    \"y\": 1700\n  }\n}",
+     "whole": "cce7e3045a4ba3b16e065640953166b0b8f257b8362890395cc005c694caaa9c"
+    }
+   },
+   "top": "72662699b12be683a55e04e99134e13852faf9af1898e2ba968b217f8f9f431c",
+   "view": "{\n  \"linkLabelsPosition\": {},\n  \"paper\": {\n    \"dimensions\": {\n      \"height\": 2635,\n      \"width\": 492.5,\n      \"x\": 50,\n      \"y\": 50\n    }\n  }\n}"
+  }
+ }
+}

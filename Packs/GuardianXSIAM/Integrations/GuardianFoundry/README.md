@@ -5,7 +5,7 @@ Microsoft Foundry (Azure AI Foundry) provider integration for the Guardian model
 | **Parameter** | **Description** | **Required** |
 | --- | --- | --- |
 | Endpoint | The Foundry resource endpoint, e.g. https://&lt;resource&gt;.services.ai.azure.com. The project endpoint is also accepted. | True |
-| Deployment name | The deployment name from Models + endpoints in the Foundry portal, sent as `model`. | True |
+| Deployment name | The deployment name from Models + endpoints in the Foundry portal, sent as `model`. `!guardian-foundry-list-models` lists the names. | True |
 | Authentication | `api-key` (default), `bearer-key`, `entra-client-credentials` (client secret) or `entra-client-certificate` (certificate). | True |
 | API key | The Foundry resource key. Required for api-key and bearer-key. | False |
 | Tenant ID / Client ID / Client secret (Entra ID only) | Service principal for `entra-client-credentials` (the Tenant ID and Client ID are also used by `entra-client-certificate`). | False |
@@ -43,6 +43,10 @@ request's `model` (the deployment name), and the model family (when "auto") is d
 the configured deployment means no change. A deployment the resource does not have (HTTP 404 `DeploymentNotFound`, or an
 HTTP 400 that names the model) gives an error that starts with `MODEL_NOT_AVAILABLE:`.
 
+### guardian-foundry-list-models
+
+Read-only. Lists the deployments of the Foundry resource (`GET <resource>/openai/deployments`, sent with the API version `2022-12-01`, not the instance's own API version), as a table of deployment name, model, status and scale type with the configured deployment marked. The Deployment name is the value the instance's Model field and the `guardian_model_routing` list need. It uses the instance's credentials, and there are no arguments. Context output: `GuardianFoundry.Deployment` (`name`, `model`, `status`, `scale_type`, `configured`). If the configured model is not among the deployments, the output says chat calls to it will fail with `DeploymentNotFound`. An endpoint with no deployments route (HTTP 400, 404, 405 or 501) is reported plainly, not as a failure; the names are then under Models + endpoints in the Foundry portal.
+
 ## Status
 
-The wire format follows Microsoft's published Foundry v1 API. The unit tests mock the HTTP layer; verify a new resource with **Test** and a short `!guardian-llm-chat user_message="hi"` before enabling it.
+The wire format follows Microsoft's published Foundry v1 API. The unit tests mock the HTTP layer; verify a new resource with **Test**, `!guardian-foundry-list-models` and a short `!guardian-llm-chat user_message="hi"` before enabling it.

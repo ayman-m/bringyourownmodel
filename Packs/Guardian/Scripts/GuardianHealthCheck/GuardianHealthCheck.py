@@ -1106,6 +1106,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1188,10 +1192,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1205,6 +1210,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1613,7 +1630,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1642,7 +1660,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -2836,7 +2855,7 @@ GUARDIAN_HC_SCRIPTS = (
     "GuardianLayoutSocAgentTools", "GuardianLayoutToolLedger", "GuardianLayoutTrace", "GuardianLookup", "GuardianMemory",
     "GuardianModelChoice", "GuardianModelProfileCheck", "GuardianModelProfileUpdate", "GuardianPing",
     "GuardianPlanApprove", "GuardianPlaybookMonitor", "GuardianPromptBuilder", "GuardianReasoningTick",
-    "GuardianReportBuild", "GuardianRunCapture", "GuardianSeedContent", "GuardianSimulateIncidents", "GuardianSkillRead",
+    "GuardianReasoningTurn", "GuardianReportBuild", "GuardianRunCapture", "GuardianSeedContent", "GuardianSimulateIncidents", "GuardianSkillRead",
     "GuardianSkillsCRUD",
     "GuardianSocAgentApplyToolPolicy", "GuardianSocAgentCreateInvestigation", "GuardianSocAgentExportConfiguration",
     "GuardianSocAgentReadiness", "GuardianSocAgentReadinessCheck", "GuardianSocAgentSetState",
@@ -2848,11 +2867,15 @@ GUARDIAN_HC_SCRIPTS = (
 )
 
 GUARDIAN_HC_PLAYBOOKS = (
-    "GuardianAgentLoop", "GuardianApprovalGate", "GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalInvestigate",
+    "Guardian Investigate This Incident (no scheduling)", "Guardian Session (no scheduling)",
+    "Guardian Session Turn (no scheduling)", "GuardianAgentLoop", "GuardianApprovalGate", "GuardianCaseCapture", "GuardianEvalHarvest", "GuardianEvalInvestigate",
     "GuardianEvalScore", "GuardianHousekeeping", "GuardianModelAdaptation", "GuardianSubagentRunner",
-    "GuardianTriageAndInvestigateIncident", "GuardianTriageDataExposure", "GuardianTriageEndpointThreat",
-    "GuardianTriageIdentityThreat", "GuardianTriageNetworkThreat", "GuardianTriageOther", "GuardianTriagePhishing",
-    "GuardianTriageVulnerability"
+    "GuardianTriageAndInvestigateIncident", "GuardianTriageAndInvestigateIncident (no scheduling)",
+    "GuardianTriageDataExposure", "GuardianTriageDataExposure (no scheduling)", "GuardianTriageEndpointThreat",
+    "GuardianTriageEndpointThreat (no scheduling)", "GuardianTriageIdentityThreat", "GuardianTriageIdentityThreat (no scheduling)",
+    "GuardianTriageNetworkThreat", "GuardianTriageNetworkThreat (no scheduling)", "GuardianTriageOther",
+    "GuardianTriageOther (no scheduling)", "GuardianTriagePhishing", "GuardianTriagePhishing (no scheduling)",
+    "GuardianTriageVulnerability", "GuardianTriageVulnerability (no scheduling)"
 )
 
 GUARDIAN_HC_JSON_LISTS = (
@@ -2890,6 +2913,8 @@ GUARDIAN_HC_JOBS = (
 GUARDIAN_HC_INTEGRATIONS = (
     ("GuardianCohere", "Guardian Cohere"),
     ("GuardianFoundry", "Guardian Foundry"),
+    ("GuardianGLM", "Guardian GLM"),
+    ("GuardianOpenAI", "Guardian OpenAI-Compatible"),
     ("GuardianVertex", "Guardian Vertex"),
 )
 
@@ -2907,8 +2932,8 @@ GUARDIAN_HC_PROBLEMS = {
         "Add and enable the Core REST API integration instance (Settings > Integrations > Instances) with a Standard API key that may read and write content, press Test, and run this check again."),
     "no_provider": (
         "No Guardian model provider integration instance is enabled, so there is no model to call.",
-        "Add and enable exactly one of Guardian Vertex, Guardian Foundry or Guardian Cohere (Settings > Integrations > "
-        "Instances), press Test, then run this check again. See docs/MODEL_SETUP.md."),
+        "Add and enable exactly one of Guardian Vertex, Guardian Foundry, Guardian OpenAI-Compatible, Guardian GLM or Guardian Cohere "
+        "(Settings > Integrations > Instances), press Test, then run this check again. See docs/MODEL_SETUP.md."),
     "many_providers": (
         "More than one Guardian model provider instance is enabled; they all answer the same command, so the platform picks "
         "one of them.",
@@ -2926,7 +2951,7 @@ GUARDIAN_HC_PROBLEMS = {
     "model_selection_unsupported": (
         "This provider cannot choose a model per call (Cohere North has one fixed agent), so routing to another model is "
         "ignored.",
-        "Leave guardian_model_routing empty for this provider, or use Foundry or Vertex if you need routing."),
+        "Leave guardian_model_routing empty for this provider, or use Foundry, Vertex, OpenAI-Compatible or GLM if you need routing."),
     "model_no_answer": (
         "The model answered, but not with OK. It may be a reasoning model that spent its budget, or the prompt was filtered.",
         "Read the reply shown. If it is empty, raise the provider's output limit or check the content filter; if the model "
@@ -3798,9 +3823,10 @@ def guardian_hc_section_model(state):
 
     args = state["args"]
     enabled = [p for p in state["providers"] if p["enabled"]]
-    configured = None
+    configured = []
     if state["search"] is not None:
-        configured = (guardian_enabled_llm_provider(state["search"]) or {}).get("configured_model")
+        found = guardian_enabled_llm_provider(state["search"]) or {}
+        configured = [str(found[k]).lower() for k in ("called_model", "configured_model") if found.get(k)]
 
     def answer():
         if not args["test_model"]:
@@ -3828,7 +3854,7 @@ def guardian_hc_section_model(state):
             models = guardian_hc_routing_models(entry["data"]) if entry["parsed"] else []
         if not args["test_routing"]:
             return guardian_hc_result(section, "Routed models", "SKIP", "test_routing is false")
-        models = [m for m in models if not configured or m.lower() != str(configured).lower()]
+        models = [m for m in models if m.lower() not in configured]
         if not models:
             return guardian_hc_result(section, "Routed models", "PASS", "no model other than the configured one is routed")
         if not enabled:

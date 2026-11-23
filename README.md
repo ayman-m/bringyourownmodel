@@ -1,8 +1,8 @@
-# Bring Your Own Model: Guardian, an AI incident-investigation agent for Cortex XSOAR 6 and the Cortex platform
+# Bring Your Own Model: Guardian, an AI incident-investigation agent for Cortex XSOAR 6, Cortex XSIAM and the Cortex platform
 
 Guardian is an autonomous SOC-analyst agent that runs **entirely inside Cortex XSOAR 6** as a single
-content pack (`Packs/Guardian`) — no external harness, no sidecar service. A separately maintained edition,
-`Packs/GuardianXSIAM`, does the same on the **Cortex platform** (developed and tested on Cortex XSIAM 8.15). A re-entrant reasoning loop
+content pack (`Packs/Guardian`) — no external harness, no sidecar service. A separately maintained pack,
+`Packs/GuardianXSIAM`, does the same on **Cortex XSIAM** and, as a subset made at build time, on the **Cortex platform**. A re-entrant reasoning loop
 drives a Bring-Your-Own-Inference LLM that selects native XSOAR commands as tools, investigates
 incidents, and proposes actions — every one of which passes through a single security chokepoint before
 it can touch anything.
@@ -16,16 +16,19 @@ Cohere North, or any OpenAI-compatible endpoint) and the size of model. It runs 
 
 ## Install
 
-Guardian ships as **two editions, one per platform**. They are different content: install only the one for your platform.
+Guardian ships as **three editions** from two source folders. Install only the one for your platform.
 
-| Your platform | Content | Install guide |
-|---|---|---|
-| **Cortex XSOAR 6** (6.10+) | `Packs/Guardian` | [`docs/xsoar/README.md`](docs/xsoar/README.md) |
-| **Cortex platform** | `Packs/GuardianXSIAM` | [`docs/cortex-platform/README.md`](docs/cortex-platform/README.md) |
+| Your platform | Content | Download | Install guide |
+|---|---|---|---|
+| **Cortex XSOAR 6** (6.10+) | `Packs/Guardian` | `Guardian-XSOAR-v<version>.zip` | [`docs/xsoar/README.md`](docs/xsoar/README.md) |
+| **Cortex XSIAM**: everything (layouts, Jobs, the SOC Agent indicator type, dashboards) | `Packs/GuardianXSIAM` | `Guardian-XSIAM-v<version>.zip` | [`docs/xsiam/README.md`](docs/xsiam/README.md) |
+| **Cortex platform**: a tenant with no layouts, Jobs or indicator types | a subset of `Packs/GuardianXSIAM`, made by `scripts/build_release.py` | `Guardian-Cortex-Platform-v<version>.zip` | [`docs/cortex-platform/README.md`](docs/cortex-platform/README.md) |
 
-Each guide lists the content types in that edition and gives three ways to install it: an install script, the console's pack upload, or **item by item in the
-right order** (which content type first, and what each one needs). Everything in the packs is unified YAML, so nothing has to be built and `demisto-sdk` is
-not needed. Download `Guardian-v<version>.zip` from this repository's Releases page, unzip it and start at `INSTALL.md`.
+The two Cortex editions behave the same at run time (no List or setting differs); the Cortex platform package leaves out the layouts, the Jobs, the indicator types and
+indicator fields, and every item that exists only to serve them, and its guide says what to do by hand instead. Each guide lists the content types in that edition and gives
+the ways to install it: an install script, the console's pack upload, or **item by item in the right order** (which content type first, and what each one needs; a separate
+`Guardian-<Edition>-Manual-Upload-v<version>.zip`). Everything in the packs is unified YAML, so nothing has to be built and `demisto-sdk` is
+not needed. Download the zip for your platform from this repository's Releases page, unzip it and start at its `README.md` (see `docs/INSTALL.md`).
 Model setup, including Microsoft Foundry with a resource key or Microsoft Entra ID: [`docs/MODEL_SETUP.md`](docs/MODEL_SETUP.md).
 What it does, who uses it and how to test it: [`docs/GUARDIAN_GUIDE.md`](docs/GUARDIAN_GUIDE.md). Build the download from this repository with `python3 scripts/build_release.py`.
 
@@ -96,7 +99,7 @@ playbook. From there:
                           │                        native XSOAR commands ────────────┘ │
                           │                        (getIncidents, ip, splunk-search…)   │
                           └──────────────────────────────────────────────────────────┘
-        model plane (interchangeable):  guardian-llm-chat  ─▶  Guardian Vertex (Gemini) | Guardian Cohere (North) | Guardian Foundry (Azure)
+        model plane (interchangeable):  guardian-llm-chat  ─▶  Guardian Vertex (Gemini) | Guardian Cohere (North) | Guardian Foundry (Azure) | Guardian OpenAI-Compatible
 ```
 
 **Key design properties**
@@ -145,6 +148,7 @@ at a time and swap models with zero content changes.
 |---|---|---|
 | **Guardian Vertex** | Google Vertex AI (Gemini), + OpenAI-compatible / Azure adapters | Mints a per-call OAuth token from a service account; translates OpenAI↔Gemini. |
 | **Guardian Foundry** | Microsoft **Foundry** (Azure AI Foundry): OpenAI models and the other chat models deployed in a Foundry resource | OpenAI-compatible v1 API (`/openai/v1/chat/completions`); resource key or Entra ID service principal; reasoning-model parameter handling. |
+| **Guardian OpenAI-Compatible** | Any server or gateway that serves the OpenAI Chat Completions API (LiteLLM, vLLM, SGLang, Ollama, OpenAI): usually an open-weight model behind an on-premises gateway | `POST <base>/chat/completions`; bearer, header or no key; removes `<think>` blocks, recovers text tool calls, optional tool results as text; `!guardian-openai-list-models`. |
 | **Guardian Cohere** | A private **Cohere North** deployment | Two-hop protocol (`POST /api/v1/chat` → poll `/api/v1/conversations/{id}`); `per_run`/`stateless`/`reuse` conversation modes; `openai`/`cohere` tool formats. |
 
 Adding a provider (e.g. Guardian Claude) = one new integration implementing `guardian-llm-chat`; the
@@ -163,9 +167,11 @@ model catalogue on every run (`guardian_settings.model_tier` is only for a model
 
 ## What's in the pack
 
-`Packs/Guardian` — **3 integrations · 85 automations · 17 playbooks · 21 lists · 15 fields · 2 incident
-types · 6 jobs · 2 layouts · 1 dashboard · 1 pre-process rule.** The Cortex platform edition, `Packs/GuardianXSIAM`, is a separately
-maintained copy (21 playbooks, no pre-process rule; see its `DIVERGENCE.md`).
+`Packs/Guardian` — **3 integrations · 86 automations · 28 playbooks · 21 lists · 15 incident fields · 10 indicator fields · 2 incident
+types · 1 indicator type · 6 jobs · 2 layouts · 5 widgets · 1 dashboard · 1 pre-process rule.** The Cortex pack, `Packs/GuardianXSIAM`, is a separately
+maintained copy: **3 integrations · 86 automations · 21 playbooks · 28 lists · 15 issue fields · 10 indicator fields · 2 issue
+types · 1 indicator type · 6 jobs · 2 layouts · 5 widgets · 1 dashboard · 1 native dashboard**, no pre-process rule (see its `DIVERGENCE.md`). The Cortex platform
+package cuts 23 automations, 4 playbooks, the layouts, the Jobs, the indicator type and the indicator fields out of it: 3 integrations · 63 automations · 17 playbooks · 28 lists · 15 issue fields · 2 issue types.
 
 - **Reasoning core** — `GuardianReasoningTick` (the loop), `GuardianPromptBuilder`,
   `GuardianToolCatalogBuilder` (native commands → OpenAI tools, priority-ordered + token-budgeted),
@@ -182,8 +188,11 @@ maintained copy (21 playbooks, no pre-process rule; see its `DIVERGENCE.md`).
 - **Lifecycle / ops** — `GuardianHousekeeping` (reap stale approvals/memory, rotate audit, re-arm
   stalled runs), `GuardianJobGuard`, `GuardianIntakeHygiene`, `GuardianBootstrap`,
   `GuardianContentBackup`, `GuardianSimulateIncidents`, `GuardianEval`, `GuardianCostLedger`.
-- **Playbooks** — `GuardianAgentLoop` (preflight and prep tasks, then one model-session task that re-schedules itself), `GuardianApprovalGate`,
+- **Playbooks** — `GuardianAgentLoop` (preflight and prep tasks, then one model-session task that re-schedules itself, then the report step), `GuardianApprovalGate`,
   `GuardianSubagentRunner`, `GuardianHousekeeping`, `GuardianEvalScore`.
+- **Report and lookups** — `GuardianReportBuild` is the last task of the loop and of the triage playbook: it asks the run's model for the structured report of the run, grounds it
+  in the run's tool calls, checks every ATT&CK technique against MITRE's table and saves it as `Guardian.Report` (the Guardian tab draws it; the Cortex editions also post it as a
+  War Room note tagged `guardian-report`). `GuardianLookup` runs the optional lookups of the typed triage sub-playbooks without stopping them when a command is missing.
 - **Triage and investigation** — `GuardianTriageAndInvestigateIncident` routes an incident (`GuardianIncidentRoute`, List
   `guardian_incident_routes`), pre-fetches its evidence (`GuardianIncidentEvidence`), runs a short triage session that
   ends with a fixed block (with an optional analysis, recommendations and complexity), validates it
@@ -227,8 +236,8 @@ items are `system:true` and can't be edited item-by-item).
 
 Full detail in [`docs/OPERATOR_RUNBOOK.md`](docs/OPERATOR_RUNBOOK.md). In short:
 
-1. **Configure a model** — add an instance of one Guardian provider integration (Guardian Vertex or
-   Guardian Cohere); disable the others. `!guardian-model` shows what's live.
+1. **Configure a model** — add an instance of one Guardian provider integration (Guardian Foundry, Guardian Vertex,
+   Guardian OpenAI-Compatible or Guardian Cohere); disable the others. `!guardian-model` shows what's live.
 2. **Calibrate** — run the `GuardianModelAdaptation` job once (create it by hand on a manual install); it
    then refreshes the measured model profile daily. The size comes from the model catalogue (`guardian_settings.model_tier` is only for a model that is not in it).
 3. **Run** — the `GuardianIntakeSweep` job triages open incidents every 6h, or create a *Guardian Agent
@@ -269,9 +278,10 @@ See [`lab/cohere-north/README.md`](lab/cohere-north/README.md) for the GCP GPU p
 
 ```
 Packs/Guardian/          Cortex XSOAR 6 edition (content pack)
-Packs/GuardianXSIAM/     Cortex platform edition (content pack)
-docs/xsoar/              XSOAR 6: install and first-run guide
-docs/cortex-platform/    Cortex platform: install, manual upload guide, test workbook
+Packs/GuardianXSIAM/     Cortex XSIAM edition (content pack); the Cortex platform package is a subset of it made at build time
+docs/xsoar/              XSOAR 6: install and first-run guide, manual upload guide
+docs/xsiam/              Cortex XSIAM: install guide, manual upload guide
+docs/cortex-platform/    Cortex platform: install guide, manual upload guide, test workbook
 docs/                    shared: runbooks, model setup, content reference, chat contract, decks
 scripts/                 deploy, inject_common, release build, smoke checks
 lab/tools/               tenant tooling used by the runbooks
@@ -285,13 +295,15 @@ Tests/                   content tests and demisto mocks
 
 | Doc | What it covers |
 |---|---|
-| [`docs/INSTALL.md`](docs/INSTALL.md) | Start here: choose XSOAR 6 or Cortex platform, what is in the download, quick start. |
+| [`docs/INSTALL.md`](docs/INSTALL.md) | Start here: choose XSOAR 6, Cortex XSIAM or the Cortex platform, what is in the download, quick start. |
 | [`docs/xsoar/README.md`](docs/xsoar/README.md) | Cortex XSOAR 6: content, install by script, console or item by item in order, Jobs, first run. |
-| [`docs/cortex-platform/README.md`](docs/cortex-platform/README.md) | Cortex platform: content, install, adopting the playbooks, Jobs, first run. |
+| [`docs/xsiam/README.md`](docs/xsiam/README.md) | Cortex XSIAM: content, install, adopting the playbooks, Jobs, layouts, first run. |
+| [`docs/cortex-platform/README.md`](docs/cortex-platform/README.md) | Cortex platform: what the package contains and leaves out, install, adopting the playbooks, what replaces the Jobs and layouts, first run. |
 | [`docs/CONTENT_REFERENCE.md`](docs/CONTENT_REFERENCE.md) | What each object in the packs is for, one content type at a time (Lists first). |
-| [`docs/MODEL_SETUP.md`](docs/MODEL_SETUP.md) | Add a model provider: Foundry (key or Entra ID), Vertex, Cohere; model size. |
+| [`docs/MODEL_SETUP.md`](docs/MODEL_SETUP.md) | Add a model provider: Foundry (key or Entra ID), Vertex, an OpenAI-compatible gateway, Cohere; model size. |
 | [`docs/GUARDIAN_GUIDE.md`](docs/GUARDIAN_GUIDE.md) | Capabilities, who uses it, how to use and test it, Microsoft Foundry details, lab results and limits. |
-| [`docs/CORTEX_PLATFORM_RUNBOOK.md`](docs/CORTEX_PLATFORM_RUNBOOK.md) | Operating the Cortex platform edition. |
+| [`docs/CORTEX_XSIAM_RUNBOOK.md`](docs/CORTEX_XSIAM_RUNBOOK.md) | Operating the Cortex XSIAM edition. |
+| [`docs/CORTEX_PLATFORM_RUNBOOK.md`](docs/CORTEX_PLATFORM_RUNBOOK.md) | Operating the Cortex platform edition, including the manual maintenance that replaces the Jobs. |
 | [`docs/OPERATOR_RUNBOOK.md`](docs/OPERATOR_RUNBOOK.md) | Configure a model, run intake, approve actions, toggle autonomy, kill-switch, observability. |
 | [`docs/GUARDIAN_LLM_CHAT_CONTRACT.md`](docs/GUARDIAN_LLM_CHAT_CONTRACT.md) | The `guardian-llm-chat` command + `Guardian.LLM.Completion` shape every provider must implement. |
 | [`lab/cohere-north/README.md`](lab/cohere-north/README.md) | The self-hosted GPU lab (real model behind Cohere North's wire contract). |

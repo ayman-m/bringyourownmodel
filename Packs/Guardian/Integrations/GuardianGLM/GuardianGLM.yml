@@ -1,0 +1,257 @@
+category: Utilities
+commonfields:
+  id: GuardianGLM
+  version: -1
+name: GuardianGLM
+display: Guardian GLM
+description: >-
+  GLM model provider for the Guardian model plane (the GLM API of Z.ai, and of BigModel in mainland China). Implements
+  the same guardian-llm-chat command as every other Guardian provider and returns the canonical Guardian.LLM.Completion
+  shape, so the rest of the Guardian pack is unaffected by the model choice. It translates the GLM differences (tool
+  choice, reasoning effort and thinking, error codes, finish reasons) so callers see the normal shape. Enable only one
+  Guardian model provider integration at a time.
+configuration:
+- display: Base URL
+  name: url
+  type: 0
+  required: true
+  defaultvalue: https://api.z.ai/api/paas/v4
+  additionalinfo: >-
+    The GLM API base URL. https://api.z.ai/api/paas/v4 (the default) is the international platform;
+    https://open.bigmodel.cn/api/paas/v4 is the mainland China platform, which needs a key from that platform. The
+    integration appends /chat/completions. Keep the standard /api/paas/v4 path: Z.ai limits a GLM Coding Plan key and
+    its /api/coding/paas/v4 endpoint to its supported coding tools.
+- display: API key
+  name: api_key
+  type: 4
+  required: true
+  additionalinfo: A standard GLM API key from the platform of the Base URL. Sent as Authorization Bearer. Stored encrypted.
+- display: Model
+  name: model
+  type: 0
+  required: true
+  defaultvalue: glm-5.3
+  additionalinfo: >-
+    The GLM model id sent in every request, for example glm-5.3, glm-5.3-flashx or glm-5.3-flash. Run
+    !guardian-glm-list-models to see the ids this key may use.
+- display: Model size
+  name: model_tier
+  type: 15
+  required: true
+  defaultvalue: auto
+  options:
+  - auto
+  - small
+  - medium
+  - large
+  additionalinfo: >-
+    The capability class of the model, for information. "auto" (the default) declares nothing: the size a run uses is
+    taken from the model catalogue, looked up by the Model id. Choose "small", "medium" or "large" only to document a
+    model that is not in the catalogue, and set the same value in `guardian_settings.model_tier` (the field itself
+    changes nothing). The size is also shown next to the model name in `Guardian.LLM.Completion` and by
+    `!guardian-model`.
+- display: Reasoning effort
+  name: reasoning_effort
+  type: 15
+  required: false
+  defaultvalue: Not sent (default)
+  options:
+  - Not sent (default)
+  - low
+  - high
+  - max
+  additionalinfo: >-
+    How much GLM-5.3 thinks before it answers: low, high or max. "Not sent" leaves the server default, which is max
+    (the slowest). A call that asks for its own effort (low, medium or high) is sent as low, high or max. Choose "high"
+    or "low" if reasoning turns come near the platform's scheduled-entry limit of about three minutes.
+- display: Thinking
+  name: thinking
+  type: 15
+  required: false
+  defaultvalue: Not sent (default)
+  options:
+  - Not sent (default)
+  - enabled
+  - disabled
+  additionalinfo: >-
+    Sent as thinking.type. Leave it on "Not sent": GLM-5.3 and the GLM-5.3 Flash models always think and refuse
+    "disabled". Older models (GLM-5.2, GLM-5.1, GLM-5, GLM-4.6) decide for themselves unless this is set.
+- display: Max output tokens
+  name: max_output_tokens
+  type: 0
+  required: false
+  additionalinfo: >-
+    Optional cap on tokens generated per call (sent as max_tokens, at most 131072). Leave empty for the server's
+    default. The thinking counts against it, so give a thinking model a generous cap (for example 32768).
+- display: Extra request body
+  name: extra_body
+  type: 12
+  required: false
+  additionalinfo: >-
+    Optional JSON object merged into every request body, for GLM options Guardian does not set, for example
+    {"top_p": 0.9}. It cannot set messages, tools, tool_choice, model or stream. Anything that is not a JSON object is
+    refused when you press Test.
+- display: Request timeout (seconds)
+  name: request_timeout
+  type: 0
+  required: false
+  defaultvalue: '200'
+  additionalinfo: >-
+    How long one call may take in all, retries and their waits included (default 200 seconds, at most 600). A timeout
+    is not retried. A reasoning turn that runs longer than about three minutes can be cut off by the platform's
+    scheduled-entry limit, so lower the reasoning effort instead of raising this for a model that is only slow.
+- display: Trust any certificate (not secure)
+  name: insecure
+  type: 8
+  required: false
+  additionalinfo: >-
+    Tick it only when a proxy on the way to the GLM API presents a certificate from an internal certificate authority
+    that this server or engine does not trust. It turns certificate checking off, so use it only on a network you
+    trust.
+- display: Use system proxy settings
+  name: proxy
+  type: 8
+  required: false
+script:
+  script: '-'
+  type: python
+  subtype: python3
+  dockerimage: demisto/python3:3.11.10.116949
+  isfetch: false
+  runonce: false
+  commands:
+  - name: guardian-llm-chat
+    description: >-
+      Provider-independent chat completion. Sends OpenAI-Chat-Completions-shaped messages
+      (and optional tool definitions / structured-output schema) through the configured
+      provider adapter, and returns a normalized completion under Guardian.LLM.Completion
+      regardless of which provider served the request.
+    arguments:
+    - name: messages
+      required: false
+      description: >-
+        JSON array of OpenAI Chat-Completions message objects, e.g.
+        [{"role":"system","content":"..."},{"role":"user","content":"..."}]. Supports the
+        full message shape including "name", "tool_call_id", and assistant "tool_calls".
+        Mutually exclusive with system_message/user_message -- provide this OR that pair,
+        never both. Required if user_message is not given.
+    - name: system_message
+      required: false
+      description: >-
+        Convenience alternative to messages, for a single interactive turn (e.g. testing from
+        the Playground) without hand-formatting a JSON array. Optional system-role text.
+        Ignored/rejected if messages is also provided.
+    - name: user_message
+      required: false
+      description: >-
+        Convenience alternative to messages: the user-role text for a single turn. Required
+        if messages is not given; combined with system_message (if set) into a two-message
+        array. Ignored/rejected if messages is also provided.
+    - name: tools
+      required: false
+      description: >-
+        JSON array of OpenAI "tools" (function) definitions to make available for tool/function
+        calling, e.g. [{"type":"function","function":{"name":"...","parameters":{...}}}]. At most 128 are sent.
+    - name: tool_choice
+      required: false
+      description: >-
+        Either a plain string ("auto" | "none" | "required") or a JSON object selecting one
+        specific tool, e.g. {"type":"function","function":{"name":"my_tool"}}. The GLM API has only "auto": "none" is
+        sent without tool definitions, and "required" or a named tool as "auto".
+    - name: response_format
+      required: false
+      description: >-
+        JSON object requesting structured output, e.g. {"type":"json_object"}. The GLM API has JSON mode only, so a
+        {"type":"json_schema",...} request is sent as {"type":"json_object"}.
+    - name: temperature
+      required: false
+      description: Sampling temperature. The GLM API accepts 0 to 1; a larger value is sent as 1.
+    - name: reasoning_effort
+      required: false
+      description: 'Reasoning effort hint for reasoning-capable models: low | medium | high. Sent to GLM as low, high or max.'
+      auto: PREDEFINED
+      predefined:
+      - low
+      - medium
+      - high
+    - name: parallel_tool_calls
+      required: false
+      description: Whether the model may return multiple tool calls in one response (true/false). Accepted for the contract; the GLM API has no such switch, so it is not sent.
+      auto: PREDEFINED
+      predefined:
+      - 'true'
+      - 'false'
+    - name: model
+      required: false
+      description: >-
+        Optional. Run this call on another model than the instance's configured one. Empty (the default) uses the
+        configured model, exactly as before. The GLM model id to send as the request's model. An unknown model gives an error that starts with `MODEL_NOT_AVAILABLE:`.
+    - name: timeout
+      required: false
+      description: Per-call time limit in seconds. A hard bound for this one call (one attempt, no retries), never longer than the instance's request timeout. Leave empty for the default.
+    outputs:
+    - contextPath: Guardian.LLM.Completion.id
+      description: Provider-assigned completion id (null for a request blocked by a content filter before generation).
+      type: String
+    - contextPath: Guardian.LLM.Completion.model
+      description: Model that served the request, as the GLM API reports it.
+      type: String
+    - contextPath: Guardian.LLM.Completion.model_tier
+      description: The instance's declared Model size (auto, small, medium or large). Informational.
+      type: String
+    - contextPath: Guardian.LLM.Completion.created
+      description: Unix timestamp of the completion, as reported by the provider.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.choices.index
+      description: Choice index.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.choices.message.role
+      description: Role of the returned message (normally "assistant").
+      type: String
+    - contextPath: Guardian.LLM.Completion.choices.message.content
+      description: Text content of the returned message (may be null when only tool_calls are returned). The model's thinking is never included.
+      type: String
+    - contextPath: Guardian.LLM.Completion.choices.message.tool_calls
+      description: Tool/function calls requested by the model, in OpenAI tool_calls shape.
+      type: Unknown
+    - contextPath: Guardian.LLM.Completion.choices.finish_reason
+      description: 'Per-choice normalized finish reason: stop | length | tool_calls | content_filter (GLM sensitive) | other provider-reported values.'
+      type: String
+    - contextPath: Guardian.LLM.Completion.finish_reason
+      description: Normalized finish reason of the first choice, surfaced at the top level for convenience.
+      type: String
+    - contextPath: Guardian.LLM.Completion.content_filter
+      description: True if this request or response was blocked/flagged by the provider's content filter.
+      type: Boolean
+    - contextPath: Guardian.LLM.Completion.content_filter_detail
+      description: Structured detail (message, raw provider error) when content_filter is true.
+      type: Unknown
+    - contextPath: Guardian.LLM.Completion.usage.prompt_tokens
+      description: Prompt tokens billed for the request.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.usage.completion_tokens
+      description: Completion tokens billed for the request (the thinking included).
+      type: Number
+    - contextPath: Guardian.LLM.Completion.usage.total_tokens
+      description: Total tokens billed for the request.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.usage.cached_tokens
+      description: Cached prompt-token count (GLM prompt_tokens_details.cached_tokens), when reported; null otherwise.
+      type: Number
+  - name: guardian-glm-list-models
+    description: >-
+      Lists the model ids the GLM API offers to this key (GET <Base URL>/models), so the Model field can be checked
+      before it is configured. Read-only.
+    arguments: []
+    outputs:
+    - contextPath: GuardianGLM.Model.id
+      description: Model id as the API reports it (the value to enter in the Model field).
+      type: String
+    - contextPath: GuardianGLM.Model.owned_by
+      description: The owner the API reports.
+      type: String
+fromversion: 6.10.0
+marketplaces:
+- xsoar
+tests:
+- No tests (auto formatted)

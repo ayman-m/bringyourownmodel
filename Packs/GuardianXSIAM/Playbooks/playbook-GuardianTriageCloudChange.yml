@@ -149,14 +149,16 @@ tasks:
       description: >-
         Looks the resource up by name in the asset inventory (Core.Asset): type, tags, related issues and
         cases. Read-only.
-      script: '|||core-search-assets'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "5"
     scriptarguments:
+      command:
+        simple: "core-search-assets"
       asset_names:
         simple: "${Guardian.Triage.inputs.resource}"
       page_size:
@@ -291,14 +293,16 @@ tasks:
       description: >-
         Reads how many endpoints and users across the tenant have seen this address
         (Core.AnalyticsPrevalence.Ip). Read-only.
-      script: '|||core-get-IP-analytics-prevalence'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "9"
     scriptarguments:
+      command:
+        simple: "core-get-IP-analytics-prevalence"
       ip_address:
         simple: "${Guardian.Triage.inputs.ip}"
     separatecontext: false

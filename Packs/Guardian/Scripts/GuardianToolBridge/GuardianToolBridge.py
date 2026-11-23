@@ -1460,6 +1460,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1542,10 +1546,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1559,6 +1564,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1967,7 +1984,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1996,7 +2014,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -3988,6 +4007,8 @@ def guardian_bridge_create_approval(tool_name, parsed_args, tick_id, run_id):
                     "ContentsFormat": "markdown",
                     "Tags": [GUARDIAN_APPROVAL_NOTE_TAG],
                     "Note": True,
+                    # The note shows the tool arguments (often an address): keep the platform from extracting indicators from it.
+                    "IgnoreAutoExtract": True,
                 }
             ]
         },
@@ -5346,6 +5367,44 @@ def guardian_bridge_flatten_list_args(tool_name, parsed_args):
     return flattened
 
 
+#: Reads by id where a field list only gets in the way: the record is read whole, and a long list of field names made the
+#: platform reject the call (`getIncidents` with `id` and `populateFields`, a few milliseconds in). `populateFields` is for
+#: listing several incidents.
+GUARDIAN_BRIDGE_ID_READ_DROPPED_ARGS = {"getIncidents": ("populateFields",)}
+
+
+def guardian_bridge_normalize_id_read_args(tool_name, parsed_args):
+    """Drop the arguments that only make sense when listing from a read of one record by its id.
+
+    ``getIncidents`` with a single ``id`` returns that one incident (several ids, joined by the list flattening, are a
+    listing and keep their field list). The model also sends ``populateFields`` with it (the skills
+    teach the field list for listings), and long lists of field names made the platform refuse the call, while the same
+    call with the id alone succeeded every time. This runs before the gates, so they check what is dispatched; it only
+    removes an argument from a read, so it cannot widen what may run.
+
+    :param tool_name: The resolved name of the tool being called.
+    :param parsed_args: The model's parsed arguments (after list flattening).
+    :return: ``(arguments, dropped)``: ``parsed_args`` itself when nothing is dropped, else a copy without the dropped
+        arguments, and the names of those arguments.
+    :rtype: ``tuple(dict, list)``
+    """
+    names = GUARDIAN_BRIDGE_ID_READ_DROPPED_ARGS.get(tool_name)
+    if not names or not isinstance(parsed_args, dict):
+        return parsed_args, []
+    record_id = str(parsed_args.get("id") or "").strip()
+    if not record_id or "," in record_id:  # no id, or several ids (a listing): the field list stays
+        return parsed_args, []
+    dropped = [name for name in names if name in parsed_args]
+    if not dropped:
+        return parsed_args, []
+    return {key: value for key, value in parsed_args.items() if key not in dropped}, dropped
+
+
+#: The most characters of a failed call's error text kept on its audit row. The text is already scrubbed of secrets
+#: (`guardian_scrub_secrets`); the cap keeps a long payload out of the audit List.
+GUARDIAN_BRIDGE_AUDIT_ERROR_MAX_CHARS = 300
+
+
 def guardian_tool_bridge_run(
     tool_name,
     tool_args,
@@ -5442,6 +5501,7 @@ def guardian_tool_bridge_run(
         demisto.error("GuardianToolBridge: {}".format(args_warning))
     # Before every gate, so each of them checks the value that is dispatched (see the function's docstring).
     parsed_args = guardian_bridge_flatten_list_args(tool_name, parsed_args)
+    parsed_args, args_dropped = guardian_bridge_normalize_id_read_args(tool_name, parsed_args)
     target_summary = guardian_bridge_summarize_target(parsed_args)
     risk_tier = guardian_bridge_risk_tier(tool_name, parsed_args)
     spl_write_commands = guardian_bridge_spl_write_commands(tool_name, parsed_args)
@@ -5460,6 +5520,8 @@ def guardian_tool_bridge_run(
         detail.setdefault("would_require_approval", would_require_approval)
         if spl_write_commands:
             detail.setdefault("spl_write_commands", spl_write_commands)
+        if args_dropped:
+            detail.setdefault("args_dropped", args_dropped)
         kwargs["detail"] = detail
         return _guardian_bridge_finalize(*args, **kwargs)
 
@@ -5897,6 +5959,8 @@ def guardian_tool_bridge_run(
         "truncated": truncated,
         "truncation_note": truncation_note,
         "retryable": exec_result["retryable"],
+        # What the platform said, for the ledger: audit only, it changes nothing about what may run.
+        "error": " ".join(str(error_text).split())[:GUARDIAN_BRIDGE_AUDIT_ERROR_MAX_CHARS] if status == "error" and error_text else None,
         "is_auth_error": exec_result["is_auth_error"],
         # Retain both decisions so a later policy change can distinguish a
         # genuine policy-gated call from a high-risk call that code promoted

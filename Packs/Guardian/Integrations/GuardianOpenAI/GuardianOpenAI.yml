@@ -1,0 +1,319 @@
+category: Utilities
+commonfields:
+  id: GuardianOpenAI
+  version: -1
+name: GuardianOpenAI
+display: Guardian OpenAI-Compatible
+description: >-
+  OpenAI-compatible model provider for the Guardian model plane. Implements the same guardian-llm-chat command as
+  every other Guardian provider and returns the canonical Guardian.LLM.Completion shape, so the rest of the Guardian
+  pack is unaffected by the model choice. Talks to any server or gateway that serves POST <Base URL>/chat/completions
+  (LiteLLM, vLLM, SGLang, Ollama, OpenAI itself and most on-premises gateways). Built for open-weight models behind a
+  gateway: it removes the model's visible thinking, recovers tool calls the server wrote as text, and can send tool
+  results as plain text. Enable only one Guardian model provider integration at a time.
+configuration:
+- display: Base URL
+  name: url
+  type: 0
+  required: true
+  additionalinfo: >-
+    The server's base URL, for example https://llm.example.internal/v1. The integration appends /chat/completions.
+    Include /v1 only when the server needs it (OpenAI, vLLM and Ollama use /v1; LiteLLM serves both). A URL that
+    already ends with /chat/completions is used as given, and trailing slashes are ignored. Run
+    !guardian-openai-list-models to check the URL.
+- display: Authentication
+  name: auth_type
+  type: 15
+  required: true
+  defaultvalue: bearer
+  options:
+  - bearer
+  - header
+  - none
+  additionalinfo: >-
+    "bearer" (the default) sends Authorization: Bearer <API key>, the standard OpenAI way. "header" sends the key
+    as it is, with no prefix, in the header named in the next field (for example api-key or x-api-key). "none" sends
+    no key, for a server that needs none.
+- display: Header name (Authentication header only)
+  name: auth_header
+  type: 0
+  required: false
+  defaultvalue: api-key
+  additionalinfo: The header that carries the key when Authentication is "header". Not used by the other types.
+- display: API key
+  name: api_key
+  type: 4
+  required: false
+  additionalinfo: The server's API key. Required for the bearer and header types. Stored encrypted.
+- display: Model
+  name: model
+  type: 0
+  required: true
+  additionalinfo: >-
+    The model name sent in every request, exactly as the server expects it. On a gateway this is usually an alias
+    the gateway owner chose, not the public name of the model. Run !guardian-openai-list-models to see the names the
+    server offers.
+- display: Catalogue model name
+  name: model_label
+  type: 0
+  required: false
+  additionalinfo: >-
+    Optional. The public name of the model that the Model alias serves, for example the name on its Hugging Face page.
+    Guardian looks the model up in its model catalogue by name, and a gateway alias is not in it. When this is set,
+    Guardian uses it for the catalogue lookup (the model's size and documented limits), reports it as the model that
+    answered (Guardian.LLM.Completion.model, the cost ledger and !guardian-model), and still sends the Model alias to
+    the server. Leave it empty when the Model field already holds a name the catalogue knows.
+- display: Model size
+  name: model_tier
+  type: 15
+  required: true
+  defaultvalue: auto
+  options:
+  - auto
+  - small
+  - medium
+  - large
+  additionalinfo: >-
+    The capability class of the model behind this server, for information. "auto" (the default) declares nothing: the
+    size a run uses is taken from the model catalogue, looked up by the model name (the Catalogue model name when it is
+    set). Choose "small", "medium" or "large" only to document a model that is not in the catalogue, and set the same
+    value in `guardian_settings.model_tier` (the field itself changes nothing). The size is also shown next to the model
+    name in `Guardian.LLM.Completion` and by `!guardian-model`, and Guardian warns when a declared size differs from
+    the size a run uses; "auto" never does. "small": under 13B parameters. "medium": 13B to 40B. "large": over 40B, or
+    a large mixture-of-experts model.
+- display: Model family
+  name: model_family
+  type: 15
+  required: false
+  defaultvalue: auto
+  options:
+  - auto
+  - standard
+  - reasoning
+  additionalinfo: >-
+    "reasoning" models of the OpenAI kind (o-series, gpt-5 and later) accept only the default temperature and use
+    max_completion_tokens instead of max_tokens. "auto" decides from the Model name (o1, o3, o4-mini, gpt-5...), so
+    every other name, including a gateway alias, is "standard". Open-weight thinking models behind vLLM, SGLang or
+    LiteLLM are normally "standard".
+- display: Reasoning effort
+  name: reasoning_effort
+  type: 15
+  required: false
+  defaultvalue: Not sent (default)
+  options:
+  - Not sent (default)
+  - low
+  - medium
+  - high
+  - xhigh
+  additionalinfo: >-
+    When set, sent as the standard top-level reasoning_effort field on every request. Leave it on "Not sent" unless the
+    model needs it. Qwen3.8 thinking models default to xhigh, which is slow: choose "medium" if calls time out. To turn
+    thinking off entirely on vLLM or SGLang, leave this on "Not sent" and set Extra request body to
+    {"chat_template_kwargs": {"enable_thinking": false}}.
+- display: Parameters to omit
+  name: omit_params
+  type: 0
+  required: false
+  additionalinfo: >-
+    Comma-separated request parameters to never send to this server, for servers that reject them with an HTTP 400
+    (for example: response_format,parallel_tool_calls). The HTTP 400 text names the offending parameter.
+- display: Max output tokens
+  name: max_output_tokens
+  type: 0
+  required: false
+  additionalinfo: >-
+    Optional cap on tokens generated per call (sent as max_completion_tokens for the reasoning family, max_tokens
+    otherwise). Leave empty for the server's default. A thinking model spends output tokens on its thinking before
+    the answer, so give it a generous cap (for example 32768).
+- display: Tool results
+  name: tool_result_format
+  type: 15
+  required: false
+  defaultvalue: native
+  options:
+  - native
+  - text
+  additionalinfo: >-
+    How a tool call and its result are sent back to the model on the turn after Guardian ran the tool. "native"
+    (default) sends them as OpenAI tool_calls and role: tool messages. Choose "text" for a gateway that never answers
+    that turn: Guardian then sends the tool call as a plain assistant line and the result as a plain user message. The
+    tool definitions are still sent, so the model can call the next tool.
+- display: Extra request body
+  name: extra_body
+  type: 12
+  required: false
+  additionalinfo: >-
+    Optional JSON object merged into every request body, for server-specific options. Example, to turn Qwen3 thinking
+    off on vLLM or SGLang: {"chat_template_kwargs": {"enable_thinking": false}}. It cannot set messages, tools, model
+    or stream. Anything that is not a JSON object is refused when you press Test.
+- display: Request timeout (seconds)
+  name: request_timeout
+  type: 0
+  required: false
+  defaultvalue: '200'
+  additionalinfo: >-
+    How long one call may take in all, retries and their waits included (default 200 seconds, at most 600). A timeout
+    is not retried. A thinking model can take minutes on a hard turn; a reasoning turn that runs longer than about three
+    minutes can be cut off by the platform's scheduled-entry limit, so lower the reasoning effort instead of raising this
+    for a model that is only slow.
+- display: Trust any certificate (not secure)
+  name: insecure
+  type: 8
+  required: false
+  additionalinfo: >-
+    Tick it when the server's certificate comes from an internal certificate authority that this server or engine does
+    not trust. It applies to every call of this instance (Test, the chat calls and !guardian-openai-list-models) and needs
+    no restart. It turns certificate checking off, so use it only on a network you trust. Teams that must keep full
+    validation can instead add their authority to the Docker certificate bundle of the server (see docs/MODEL_SETUP.md).
+- display: Use system proxy settings
+  name: proxy
+  type: 8
+  required: false
+script:
+  script: '-'
+  type: python
+  subtype: python3
+  dockerimage: demisto/python3:3.11.10.116949
+  isfetch: false
+  runonce: false
+  commands:
+  - name: guardian-llm-chat
+    description: >-
+      Provider-independent chat completion. Sends OpenAI-Chat-Completions-shaped messages
+      (and optional tool definitions / structured-output schema) through the configured
+      provider adapter, and returns a normalized completion under Guardian.LLM.Completion
+      regardless of which provider served the request.
+    arguments:
+    - name: messages
+      required: false
+      description: >-
+        JSON array of OpenAI Chat-Completions message objects, e.g.
+        [{"role":"system","content":"..."},{"role":"user","content":"..."}]. Supports the
+        full message shape including "name", "tool_call_id", and assistant "tool_calls".
+        Mutually exclusive with system_message/user_message -- provide this OR that pair,
+        never both. Required if user_message is not given.
+    - name: system_message
+      required: false
+      description: >-
+        Convenience alternative to messages, for a single interactive turn (e.g. testing from
+        the Playground) without hand-formatting a JSON array. Optional system-role text.
+        Ignored/rejected if messages is also provided.
+    - name: user_message
+      required: false
+      description: >-
+        Convenience alternative to messages: the user-role text for a single turn. Required
+        if messages is not given; combined with system_message (if set) into a two-message
+        array. Ignored/rejected if messages is also provided.
+    - name: tools
+      required: false
+      description: >-
+        JSON array of OpenAI "tools" (function) definitions to make available for tool/function
+        calling, e.g. [{"type":"function","function":{"name":"...","parameters":{...}}}].
+    - name: tool_choice
+      required: false
+      description: >-
+        Either a plain string ("auto" | "none" | "required") or a JSON object selecting one
+        specific tool, e.g. {"type":"function","function":{"name":"my_tool"}}.
+    - name: response_format
+      required: false
+      description: >-
+        JSON object requesting structured output, e.g. {"type":"json_object"} or
+        {"type":"json_schema","json_schema":{...}}. Only honored if the configured
+        model/provider supports structured outputs; unsupported providers will surface the
+        provider's own error.
+    - name: temperature
+      required: false
+      description: Sampling temperature (provider-dependent range, typically 0-2).
+    - name: reasoning_effort
+      required: false
+      description: 'Reasoning effort hint for reasoning-capable models: low | medium | high.'
+      auto: PREDEFINED
+      predefined:
+      - low
+      - medium
+      - high
+    - name: parallel_tool_calls
+      required: false
+      description: Whether the model may return multiple tool calls in one response (true/false).
+      auto: PREDEFINED
+      predefined:
+      - 'true'
+      - 'false'
+    - name: model
+      required: false
+      description: >-
+        Optional. Run this call on another model than the instance's configured one. Empty (the default) uses the
+        configured model, exactly as before. The model name to send as the request's model, exactly as the server names it. An unknown model gives an error that starts with `MODEL_NOT_AVAILABLE:`.
+    - name: timeout
+      required: false
+      description: Per-call time limit in seconds. A hard bound for this one call (one attempt, no retries), never longer than the instance's request timeout. Leave empty for the default.
+    outputs:
+    - contextPath: Guardian.LLM.Completion.id
+      description: Provider-assigned completion id (null for a request blocked by a content filter before generation).
+      type: String
+    - contextPath: Guardian.LLM.Completion.model
+      description: Model that served the request. The instance's Catalogue model name when it is set, else the model the server reports.
+      type: String
+    - contextPath: Guardian.LLM.Completion.model_tier
+      description: The instance's declared Model size (auto, small, medium or large). Informational.
+      type: String
+    - contextPath: Guardian.LLM.Completion.created
+      description: Unix timestamp of the completion, as reported by the provider.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.choices.index
+      description: Choice index.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.choices.message.role
+      description: Role of the returned message (normally "assistant").
+      type: String
+    - contextPath: Guardian.LLM.Completion.choices.message.content
+      description: Text content of the returned message (may be null when only tool_calls are returned).
+      type: String
+    - contextPath: Guardian.LLM.Completion.choices.message.tool_calls
+      description: Tool/function calls requested by the model, in OpenAI tool_calls shape.
+      type: Unknown
+    - contextPath: Guardian.LLM.Completion.choices.finish_reason
+      description: 'Per-choice normalized finish reason: stop | length | tool_calls | content_filter | other provider-reported values.'
+      type: String
+    - contextPath: Guardian.LLM.Completion.finish_reason
+      description: Normalized finish reason of the first choice, surfaced at the top level for convenience.
+      type: String
+    - contextPath: Guardian.LLM.Completion.content_filter
+      description: True if this request or response was blocked/flagged by the provider's content filter.
+      type: Boolean
+    - contextPath: Guardian.LLM.Completion.content_filter_detail
+      description: Structured detail (message, raw provider error) when content_filter is true and the block happened on the input (pre-generation) side.
+      type: Unknown
+    - contextPath: Guardian.LLM.Completion.usage.prompt_tokens
+      description: Prompt tokens billed for the request.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.usage.completion_tokens
+      description: Completion tokens billed for the request.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.usage.total_tokens
+      description: Total tokens billed for the request.
+      type: Number
+    - contextPath: Guardian.LLM.Completion.usage.cached_tokens
+      description: Cached prompt-token count, when the provider reports one (e.g. OpenAI prompt_tokens_details.cached_tokens); null otherwise.
+      type: Number
+  - name: guardian-openai-list-models
+    description: >-
+      Lists the model names this server offers (GET <Base URL>/models), so the Model field can be checked before it is
+      configured. Read-only. A server without a models route is reported as such; it is not an error.
+    arguments: []
+    outputs:
+    - contextPath: GuardianOpenAI.Model.id
+      description: Model name as the server reports it (the value to enter in the Model field).
+      type: String
+    - contextPath: GuardianOpenAI.Model.owned_by
+      description: The owner the server reports, when it reports one.
+      type: String
+    - contextPath: GuardianOpenAI.Model.context_length
+      description: The context length the server reports (vLLM max_model_len), when it reports one.
+      type: Number
+fromversion: 6.10.0
+marketplaces:
+- xsoar
+tests:
+- No tests (auto formatted)

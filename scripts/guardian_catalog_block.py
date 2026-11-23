@@ -47,7 +47,9 @@ def _guardian_catalog_positive(value):
 
 def guardian_catalog_platform(integration_brand):
     """The cloud platform whose provider limits apply to a Guardian integration: GuardianFoundry ->
-    ``azure-foundry``, GuardianVertex -> ``vertex``; anything else (GuardianCohere is self-hosted) -> ``None``."""
+    ``azure-foundry``, GuardianVertex -> ``vertex``; anything else -> ``None``. GuardianCohere and GuardianOpenAI are
+    deliberately absent: they reach a self-hosted or gateway-fronted model, which has no cloud provider cap, so only the
+    vendor's documented limits apply to it."""
     key = re.sub(r"[^a-z0-9]", "", str(integration_brand or "").lower())
     return GUARDIAN_CATALOG_PLATFORMS.get(key)
 

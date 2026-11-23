@@ -780,3 +780,39 @@ def test_the_yml_declares_the_model_argument_and_the_new_outputs():
     assert doc["args"][0]["predefined"] == ["true", "false"]
     paths = {o["contextPath"] for o in doc["outputs"]}
     assert {"Guardian.Preflight.ModelProfile.model", "Guardian.Preflight.ModelProfile.routed"} <= paths
+
+
+# --- a gateway alias with a "Catalogue model name" ------------------------------------------------------------------------------
+
+def _gateway(alias="gateway-alias", label="gpt-5-mini"):
+    """One OpenAI-compatible instance: it calls `alias` and says the catalogue knows that model as `label`."""
+    data = [{"name": "model_tier", "value": "auto"}, {"name": "model", "value": alias}]
+    if label is not None:
+        data.append({"name": "model_label", "value": label})
+    conf = [{"name": "GuardianOpenAI", "integrationScript": {"commands": [{"name": "guardian-llm-chat"}]}}]
+    return {"instances": [{"name": "lab", "brand": "GuardianOpenAI", "enabled": "true", "data": data}], "configurations": conf}
+
+
+def test_the_catalogue_model_name_sizes_the_alias_and_the_alias_is_the_model_the_instance_calls(monkeypatch):
+    r, _store, _written = _run_shipped(monkeypatch, _gateway(), None, {"model_tier": "small"})
+    assert r["routed"] is False and r["tier"] == "large" and r["tier_source"].startswith("catalogue (gpt-5-mini)")
+    r, _store, _written = _run_shipped(monkeypatch, _gateway(label=None), None, {"model_tier": "small"})
+    assert r["tier"] == "small"  # the alias alone is unknown to the catalogue
+    assert mtc.guardian_tiercheck_enabled_provider(_gateway())["configured_model"] == "gpt-5-mini"
+    assert mtc.guardian_tiercheck_enabled_provider(_gateway())["called_model"] == "gateway-alias"
+    assert mtc.guardian_tiercheck_enabled_provider(_gateway(label=None))["called_model"] == "gateway-alias"
+
+
+def test_a_run_routed_to_the_configured_alias_is_not_a_routed_run(monkeypatch):
+    for same in ("gateway-alias", "GATEWAY-ALIAS", "gpt-5-mini", ""):
+        store = {}
+        _install(monkeypatch, {"model_tier": "small"}, _gateway(), catalog=CATALOG, store=store)
+        r = mtc.guardian_tiercheck_run(same)
+        assert r["routed"] is False, same
+        assert r["catalog_action"] == "written"
+
+
+def test_a_run_routed_to_another_alias_is_still_a_routed_run(monkeypatch):
+    _install(monkeypatch, {"model_tier": "small"}, _gateway(), catalog=CATALOG, store={})
+    r = mtc.guardian_tiercheck_run("another-alias")
+    assert r["routed"] is True and r["model"] == "another-alias"

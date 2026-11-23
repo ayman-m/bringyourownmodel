@@ -497,7 +497,7 @@ inputs:
   description: >-
     The investigation task for this run (e.g. "Investigate whether IP 8.8.8.8
     is malicious -- enrich it, then give a verdict."). Seeds the tick-0
-    transcript; ignored on every later self-rescheduled tick. Defaults to the SOC intake triage sweep (the GuardianIntakeSweep job) so a Job-created incident runs the sweep with no per-incident wiring. Override it with a specific mission (for example a single-indicator or single-incident investigation) by setting this input when you start the playbook.
+    transcript; ignored on every later self-rescheduled tick. Defaults to the SOC intake triage sweep (the scheduled intake Job) so a Job-created incident runs the sweep with no per-incident wiring. Override it with a specific mission (for example a single-indicator or single-incident investigation) by setting this input when you start the playbook.
   playbookInputQuery: null
 - key: skill
   value:

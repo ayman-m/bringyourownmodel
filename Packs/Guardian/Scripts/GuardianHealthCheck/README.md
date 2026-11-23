@@ -80,11 +80,11 @@ A tenant that works, with an extra automation, a routed model that is not in the
 **Overall: WARN** -- 28 PASS, 3 WARN, 0 FAIL, 2 SKIP
 
 ## 1. Package content
-- PASS Automations: all 80 present
+- PASS Automations: all 86 present
 - WARN Automations (extra): 1 not part of this pack: GuardianScratchPad
     - Likely cause: An item named Guardian* is on the server but is not part of this version of the pack (an older version, a copy or your own).
     - Fix: If it is a leftover of an older version, delete it; if it is yours, ignore this line.
-- PASS Playbooks: all 17 present
+- PASS Playbooks: all 28 present
 - PASS Lists: all 20 present
 - PASS Incident fields: all 15 present
 - PASS Incident types: all 2 present
@@ -108,7 +108,7 @@ A tenant that works, with an extra automation, a routed model that is not in the
 - PASS Model provider: lab-model (GuardianFoundry) is the one enabled provider
 - PASS Provider health: no last error on the enabled provider
 - PASS Core REST API: rest is enabled and answers
-- PASS Provider integrations: all 3 provider integrations are uploaded
+- PASS Provider integrations: all 5 provider integrations are uploaded
 
 ## 4. Model
 - PASS Model profile: size large (from catalogue (gpt-5-mini)), input budget 200000 tokens, tool budget 24000 tokens, turn limit 60

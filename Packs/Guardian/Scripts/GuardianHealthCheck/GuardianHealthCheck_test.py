@@ -1211,3 +1211,67 @@ def test_every_problem_key_the_source_names_is_in_the_table():
             keys |= set(strings(node.elts[2]))
     assert keys and keys <= set(hc.GUARDIAN_HC_PROBLEMS), keys - set(hc.GUARDIAN_HC_PROBLEMS)
     assert {"no_rest_api", "no_provider", "check_error", "bridge_not_enforcing"} <= keys
+
+
+
+# --- the OpenAI-compatible provider ------------------------------------------------------------------------------------------------
+
+def _use_the_openai_compatible_provider(tenant):
+    tenant.instances[0] = {"name": "gateway", "brand": "GuardianOpenAI", "enabled": "true",
+                           "data": [{"name": "model", "value": "gpt-5-mini"}, {"name": "model_label", "value": "gpt-5-mini"}]}
+    tenant.health = {"gateway": {"instance": "gateway", "lastError": ""}}
+
+
+def test_the_openai_compatible_integration_is_one_of_the_provider_integrations_the_pack_ships(tenant):
+    assert ("GuardianOpenAI", "Guardian OpenAI-Compatible") in hc.GUARDIAN_HC_INTEGRATIONS
+    assert ("GuardianGLM", "Guardian GLM") in hc.GUARDIAN_HC_INTEGRATIONS
+    assert len(hc.GUARDIAN_HC_INTEGRATIONS) == 5
+    row = by_name(run({})[0])["Provider integrations"]
+    assert row["status"] == "PASS" and "all 5 provider integrations are uploaded" in row["detail"]
+
+
+def test_an_openai_compatible_integration_that_is_not_uploaded_is_named_in_the_warning(tenant):
+    original = tenant.search_response
+
+    def without():
+        response = original()
+        response["configurations"] = [c for c in response["configurations"] if c["name"] != "GuardianOpenAI"]
+        return response
+    tenant.search_response = without
+    row = by_name(run({})[0])["Provider integrations"]
+    assert row["status"] == "WARN" and "GuardianOpenAI" in row["detail"]
+
+
+def test_the_openai_compatible_instance_is_found_as_the_enabled_provider_and_can_be_routed(tenant):
+    """Routing is decided by the provider's answer (MODEL_SELECTION_UNSUPPORTED), never by its brand, so a provider that
+    takes the `model` argument is routed like Foundry and Vertex."""
+    _use_the_openai_compatible_provider(tenant)
+    tenant.lists["guardian_model_routing"] = json.dumps({"triage": "gpt-5", "complexity": {}})
+    rows = by_name(run({})[0])
+    assert rows["Model provider"]["status"] == "PASS" and "GuardianOpenAI" in rows["Model provider"]["detail"]
+    assert rows["Model answers"]["status"] == "PASS"
+    assert rows["Routed model gpt-5"]["status"] == "PASS"
+    assert [c.get("model") for c in tenant.llm_calls if c.get("model")] == ["gpt-5"]
+
+
+def test_a_routed_model_the_gateway_does_not_serve_is_a_fail_with_the_model_cause(tenant):
+    _use_the_openai_compatible_provider(tenant)
+    tenant.lists["guardian_model_routing"] = json.dumps({"triage": "ghost", "complexity": {}})
+    row = by_name(run({})[0])["Routed model ghost"]
+    assert row["status"] == "FAIL" and row["problem"] == "model_not_available"
+
+
+def test_the_provider_problem_texts_name_the_openai_compatible_integration():
+    assert "Guardian OpenAI-Compatible" in hc.GUARDIAN_HC_PROBLEMS["no_provider"][1]
+    assert "OpenAI-Compatible" in hc.GUARDIAN_HC_PROBLEMS["model_selection_unsupported"][1]
+    assert "Guardian GLM" in hc.GUARDIAN_HC_PROBLEMS["no_provider"][1]
+    assert "GLM" in hc.GUARDIAN_HC_PROBLEMS["model_selection_unsupported"][1]
+
+
+def test_the_configured_alias_is_not_called_again_when_it_is_routed_and_the_instance_has_a_catalogue_name(tenant):
+    _use_the_openai_compatible_provider(tenant)
+    tenant.instances[0]["data"] = [{"name": "model", "value": "gateway-alias"}, {"name": "model_label", "value": "gpt-5-mini"}]
+    tenant.lists["guardian_model_routing"] = json.dumps({"triage": "gateway-alias", "complexity": {}})
+    results, _state = run({})
+    assert len(tenant.llm_calls) == 1
+    assert by_name(results)["Routed models"]["status"] == "PASS"

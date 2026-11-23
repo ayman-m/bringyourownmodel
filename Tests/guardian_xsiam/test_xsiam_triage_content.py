@@ -228,6 +228,13 @@ COMMAND_NAMES = set(json.loads((Path(__file__).resolve().parent / "cortex_comman
 #: Automations the platform ships (not pack scripts, not integration commands).
 BUILTIN_SCRIPTS = {"DeleteContext", "Print", "Set", "SetAndHandleEmpty"}
 PARENT = "GuardianTriageAndInvestigateIssue"
+#: Every optional lookup of the type playbooks runs through `GuardianLookup` (never as a `|||` command task): a task for a command
+#: no enabled integration implements stops the playbook, even with continue on error, and the investigation session never runs.
+#: The command is the task's `command` argument.
+LOOKUP_SCRIPT = "GuardianLookup"
+LOOKUP_COMMANDS = {"core-search-assets", "core-get-issues", "asm-list-asset-internet-exposure", "core-get-IP-analytics-prevalence",
+                   "core-get-hash-analytics-prevalence", "core-get-appsec-issues", "core-get-endpoints", "core-get-contributing-event",
+                   "core-get-vulnerabilities", "core-list-risky-hosts", "core-list-risky-users"}
 
 #: Where each command leaves its result in context (from the integration definitions). GuardianXQL leaves it at its
 #: `context_key` argument instead.
@@ -272,8 +279,10 @@ def _script(task):
 
 
 def _command_of(task):
-    """The command or automation a regular task runs, without the `|||` marker."""
-    return _script(task).replace("|||", "")
+    """The command or automation a regular task runs, without the `|||` marker; for a `GuardianLookup` task the lookup it runs
+    (its `command` argument)."""
+    script = _script(task).replace("|||", "")
+    return (_arg(task, "command") or "") if script == LOOKUP_SCRIPT else script
 
 
 def _pack_scripts():
@@ -345,10 +354,15 @@ def test_every_command_a_triage_playbook_uses_exists():
                 continue
             unknown.append((name, command))
     assert not unknown, unknown
-    # integration commands are written with the brandless marker, pack automations without
+    # a lookup runs through GuardianLookup, never as a brandless command task; any other integration command would be written
+    # with the brandless marker and pack automations without
     for name in _all_triage_names():
         for task in _tasks(_playbook(name), "regular"):
             command = _command_of(task)
+            if _script(task) == LOOKUP_SCRIPT:
+                assert command in LOOKUP_COMMANDS and task["task"]["iscommand"] is False, (name, command)
+                continue
+            assert command not in LOOKUP_COMMANDS, (name, command)
             assert _script(task).startswith("|||") == (command not in scripts and command not in BUILTIN_SCRIPTS), (name, command)
             assert task["task"]["iscommand"] == _script(task).startswith("|||")
 
@@ -361,10 +375,12 @@ def test_no_triage_playbook_uses_a_write_command():
             command = _command_of(task)
             assert command not in policy, (name, command)
             assert command != "asm-start-remediation-confirmation-scan"
-            if command in denied:
+            if _script(task) == LOOKUP_SCRIPT:
+                assert command in LOOKUP_COMMANDS  # the operator-owned lookup runs only the fixed read-only set
+            elif command in denied:
                 # the only denylisted automations a triage playbook may run are the parent's own operator steps
                 assert name == PARENT and command in ("GuardianTriageResult", "GuardianTriageApply", "GuardianIssueSummary", "GuardianModelChoice",
-                                                      "GuardianIssueDuplicateCheck"), (name, command)
+                                                      "GuardianIssueDuplicateCheck", "GuardianReportBuild"), (name, command)
             for blocked in ("core-update", "setIncident", "setList", "addToList", "xdr-", "isolate", "quarantine", "delete"):
                 assert blocked not in command.lower() or command == "DeleteContext", (name, command)
 
@@ -407,7 +423,7 @@ def _guards_of(doc, key):
 
 def _enrichment_tasks(doc):
     return [(k, t) for k, t in doc["tasks"].items()
-            if t["type"] == "regular" and (_script(t).startswith("|||") or _command_of(t) == "GuardianXQL")]
+            if t["type"] == "regular" and (_script(t) == LOOKUP_SCRIPT or _script(t).startswith("|||") or _command_of(t) == "GuardianXQL")]
 
 
 def test_every_enrichment_task_is_guarded_by_its_input_and_continues_on_error():
@@ -870,7 +886,7 @@ def test_every_continue_on_error_value_is_continue():
         text = (PLAYBOOKS / "playbook-{}.yml".format(name)).read_text()
         assert 'continueonerrortype: ""' not in text
         total += text.count("continueonerrortype: continue")
-    assert total == 121  # every task that continues on error, in all eleven playbooks (119, and the duplicate check with its note)
+    assert total == 122  # every task that continues on error, in all eleven playbooks (121, and the report task at the end of the parent)
 
 
 def test_the_ten_investigation_sessions_continue_the_run_totals_and_the_other_sessions_do_not():
@@ -925,7 +941,10 @@ def test_the_parent_writes_the_triage_summary_after_apply_and_the_conclusion_bef
     for here, there in zip(chain, chain[1:]):
         assert tasks[by_name[here]]["nexttasks"]["#none#"] == [by_name[there]], here
     done = by_name["Done"]
-    assert tasks[summaries["investigation"]]["nexttasks"]["#none#"] == [done]
+    report = by_name["Build the Guardian report"]  # the last task: after the investigation conclusion, before Done
+    assert tasks[summaries["investigation"]]["nexttasks"]["#none#"] == [report]
+    assert tasks[report]["task"]["script"] == "GuardianReportBuild" and tasks[report]["nexttasks"]["#none#"] == [done]
+    assert tasks[report]["continueonerror"] is True
     for branch in _tasks(doc, "playbook"):
         assert branch["nexttasks"]["#none#"] == [summaries["investigation"]], branch["task"]["name"]
     for key in summaries.values():
@@ -936,7 +955,7 @@ def test_the_parent_writes_the_triage_summary_after_apply_and_the_conclusion_bef
     pred = _predecessors(doc)
     assert {p for p, _l in pred[summaries["triage"]]} == {apply_key}
     assert {p for p, _l in pred[summaries["investigation"]]} == {k for k, t in tasks.items() if t["type"] == "playbook"}
-    assert {p for p, _l in pred[done]} == {summaries["investigation"], by_name["Note - no model session needed"],
+    assert {p for p, _l in pred[done]} == {report, by_name["Note - no model session needed"],
                                            by_name["Note - duplicate of an open issue"]}
     for title in [t for t in tasks.values() if t["type"] == "title" and t["task"]["name"].startswith("Halted")]:
         assert not title.get("nexttasks")

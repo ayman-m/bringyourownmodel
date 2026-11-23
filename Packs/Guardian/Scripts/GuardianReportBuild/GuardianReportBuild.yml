@@ -8,6 +8,9 @@ comment: >-
   matches the incident fields. Every item names the tool calls it rests on; a reference that is not one of the run's
   calls is dropped, an entity found neither in the results nor in the conclusion is dropped, and an item with no
   valid reference is shown as unverified. A reply with no usable JSON gets one repair request per group.
+  Technique ids are checked against MITRE's ATT&CK table before the report is stored (a revoked id is replaced, a name that
+  contradicts its id wins, an unknown id is dropped; every change is listed in `attack_corrections`), and an empty timeline is
+  filled from the alert's own times, marked as taken from the alert.
   `report_enabled` and `report_max_calls` in `guardian_settings` switch it off and cap the calls; the prompt text is
   the deploy-time List `guardian_prompt_report`. With the kill switch on (read again before every later call), the step
   turned off, or a run started by a scheduled Job (guardiantriggersource starts with job:), it makes no model call and
@@ -59,6 +62,15 @@ outputs:
 - contextPath: Guardian.Report.errors
   description: "What went wrong: a failed call, a reply with no usable JSON, entities dropped for lack of evidence. Empty when nothing did."
   type: Unknown
+- contextPath: Guardian.Report.attack_corrections
+  description: "Every change the ATT&CK check made to a technique id of the report: a list of {given, used, reason}. `used` is empty when the id was dropped. Reasons: revoked, name_overrides_id, unknown_id_name_match, unknown_id_removed, retired_id_name_match, retired_id_removed."
+  type: Unknown
+- contextPath: Guardian.Report.verdict_techniques
+  description: "The verdict's own technique lists the step corrected with the same table: {loop: {given, used, status}, field: {given, used, status}}, an entry only for a list that changed. `loop` is Guardian.Loop.verdict.techniques, `field` the issue's ATT&CK techniques field."
+  type: Unknown
+- contextPath: Guardian.Report.timeline_from_alert
+  description: "How many timeline events were taken from the alert's own times because the model returned no timeline (0 when it did)."
+  type: Number
 script: '-'
 system: false
 tags: []

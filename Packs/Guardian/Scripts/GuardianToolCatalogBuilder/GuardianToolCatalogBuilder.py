@@ -1095,6 +1095,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1177,10 +1181,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1194,6 +1199,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1602,7 +1619,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1631,7 +1649,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -2966,8 +2985,8 @@ def guardian_arg_to_property(arg):
 #: of a description. A model reads that key as the whole description and picks the wrong arguments (it called
 #: getIncidents with a search query), so the key is replaced by a plain sentence.
 GUARDIAN_BUILTIN_COMMAND_HINTS = {
-    "getIncidents": "Reads incident (issue) records. To read ONE incident pass its id as `id` (for example id=123); "
-                    "to search by text use SearchIncidentsV2 instead.",
+    "getIncidents": "Reads incident (issue) records. To read ONE incident pass its id as `id` (for example id=123) and "
+                    "nothing else; to search by text use SearchIncidentsV2 instead.",
     "getEntries": "Reads the War Room entries of an incident. Pass the incident id as `id`.",
     "findIndicators": "Finds indicators in the indicator store by a query such as an IP, domain or hash value.",
     "getList": "Reads the contents of one saved list. Pass its name as `listName`.",

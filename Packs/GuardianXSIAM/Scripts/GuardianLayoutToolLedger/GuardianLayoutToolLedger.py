@@ -13,6 +13,14 @@ per status, then a table with a coloured status badge per row; every value is es
 Markdown table below is kept as the fallback: if the HTML builder raises, the section shows the
 Markdown instead of an error.
 
+Size
+----
+A dynamic section over the platform's display limit fails with "Too much data to display in widget" (a 34 KB page was
+shown, a 57 KB one was not). The output, HTML and Markdown alike, is therefore held to `GUARDIAN_LEDGER_MAX_BYTES`
+(30,000), measured in UTF-8 after all escaping. The newest calls are kept and the oldest are dropped first; the page ends
+with one line that says how many earlier calls are not shown and where the full record is (the `guardian_audit` List and the
+War Room). The header counts every call of the run, shown or not.
+
 Data source
 -----------
 `demisto.executeCommand("getList", {"listName": "guardian_audit"})` (via `guardian_execute`,
@@ -1080,6 +1088,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1162,10 +1174,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1179,6 +1192,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1587,7 +1612,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1616,7 +1642,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -2806,6 +2833,11 @@ GUARDIAN_AUDIT_LIST_NOT_FOUND_HINT = "item not found"
 #: to approach this, but the section must stay readable even if one does.
 GUARDIAN_LEDGER_MAX_ROWS = 100
 
+#: The most bytes one rendering may hold, measured as UTF-8 after all escaping. A dynamic section over the platform's
+#: display limit fails with "Too much data to display in widget" (a 34 KB page was shown, a 57 KB one was not), so the
+#: oldest calls are dropped until the output fits.
+GUARDIAN_LEDGER_MAX_BYTES = 30000
+
 #: Status values rendered in bold, so pending/denied/error stand out from a
 #: table otherwise full of plain "ok" rows.
 GUARDIAN_LEDGER_EMPHASIZED_STATUSES = ("pending_approval", "denied", "error", "halted")
@@ -2821,6 +2853,40 @@ def _guardian_ledger_last_contents(entries):
         if isinstance(entry, dict) and entry.get("Contents") is not None:
             contents = entry["Contents"]
     return contents
+
+
+def guardian_ledger_bytes(text):
+    """Size of ``text`` in UTF-8 bytes, which is what the platform's display limit counts."""
+    return len(str(text).encode("utf-8"))
+
+
+def guardian_ledger_not_shown_text(count):
+    """The closing line that says how many earlier calls were dropped and where the whole record is."""
+    return "{} earlier call{} not shown. The full record is in the guardian_audit List (the rows with this run id) and in the War Room.".format(
+        count, "" if count == 1 else "s"
+    )
+
+
+def guardian_ledger_fit(build, available):
+    """The rendering of the newest calls that fits :data:`GUARDIAN_LEDGER_MAX_BYTES`, as many as fit.
+
+    :param build: ``build(kept)`` returns the finished output (text or markup) for the newest ``kept`` calls; it must
+        itself say how many calls are not shown.
+    :param available: The most calls that may be shown (the calls of this run, within the row cap).
+    :return: The output for the largest ``kept`` that fits; with nothing but the closing line when no call fits.
+    """
+    full = build(available)
+    if available <= 0 or guardian_ledger_bytes(full) <= GUARDIAN_LEDGER_MAX_BYTES:
+        return full
+    best, low, high = build(0), 1, available - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = build(middle)
+        if guardian_ledger_bytes(candidate) <= GUARDIAN_LEDGER_MAX_BYTES:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return best
 
 
 def guardian_ledger_load_rows():
@@ -2902,15 +2968,15 @@ def guardian_ledger_status_cell(status):
 
 def guardian_ledger_note_for_row(row):
     """Pull a short, human-useful note out of a row's `detail` dict, if any
-    (the first non-null of `kill_switch_note` / `args_warning` /
-    `truncation_note` -- the three free-text hints Guardian's own audit
-    writers populate). Never raises -- a missing/malformed `detail` yields
+    (the first non-null of `error` / `kill_switch_note` /
+    `args_warning` / `truncation_note` -- the free-text hints Guardian's own audit
+    writers populate; `error` is what the platform said when a call failed). Never raises -- a missing/malformed `detail` yields
     an empty note.
     """
     detail = row.get("detail")
     if not isinstance(detail, dict):
         return ""
-    for key in ("kill_switch_note", "args_warning", "truncation_note"):
+    for key in ("error", "kill_switch_note", "args_warning", "truncation_note"):
         value = detail.get(key)
         if value:
             return str(value)
@@ -2986,24 +3052,25 @@ def guardian_ledger_render(incident_id, load_rows_fn=guardian_ledger_load_rows):
     if not run_rows:
         return title + "\n\n_No tool calls recorded yet for this incident (run_id=`{}`)._".format(incident_id)
 
-    dropped_note = ""
-    if len(run_rows) > GUARDIAN_LEDGER_MAX_ROWS:
-        dropped = len(run_rows) - GUARDIAN_LEDGER_MAX_ROWS
-        run_rows = run_rows[-GUARDIAN_LEDGER_MAX_ROWS:]
-        dropped_note = "\n\n_({} earlier row(s) not shown -- showing the most recent {}.)_".format(
-            dropped, GUARDIAN_LEDGER_MAX_ROWS
-        )
-
+    total = len(run_rows)
     counts = {}
     for row in run_rows:
         status = row.get("status") or "unknown"
         counts[status] = counts.get(status, 0) + 1
     summary = "**{} tool call(s):** {}".format(
-        len(run_rows), ", ".join("{} {}".format(count, status) for status, count in sorted(counts.items()))
+        total, ", ".join("{} {}".format(count, status) for status, count in sorted(counts.items()))
     )
 
-    table = guardian_ledger_build_table(run_rows)
-    return "{}\n\n{}\n\n{}{}".format(title, summary, table, dropped_note)
+    def build(kept):
+        shown = run_rows[total - kept:] if kept else []
+        parts = [title, summary]
+        if shown:
+            parts.append(guardian_ledger_build_table(shown))
+        if total - kept:
+            parts.append("_{}_".format(guardian_ledger_not_shown_text(total - kept)))
+        return "\n\n".join(parts)
+
+    return guardian_ledger_fit(build, min(total, GUARDIAN_LEDGER_MAX_ROWS))
 
 
 # --- HTML rendering (the section's normal output; the Markdown above is its fallback) ----
@@ -3011,7 +3078,7 @@ def guardian_ledger_render(incident_id, load_rows_fn=guardian_ledger_load_rows):
 
 #: Cap on the target / note text in the HTML table (chars).
 GUARDIAN_LEDGER_HTML_TARGET_CHARS = 90
-GUARDIAN_LEDGER_HTML_NOTE_CHARS = 90
+GUARDIAN_LEDGER_HTML_NOTE_CHARS = 160
 
 #: Status order for the header counts (anything else follows alphabetically).
 GUARDIAN_LEDGER_STATUS_ORDER = ("ok", "pending_approval", "denied", "error", "halted")
@@ -3104,26 +3171,25 @@ def guardian_ledger_render_html(incident_id, load_result):
             ]
         )
 
-    dropped = max(0, len(run_rows) - GUARDIAN_LEDGER_MAX_ROWS)
-    if dropped:
-        run_rows = run_rows[-GUARDIAN_LEDGER_MAX_ROWS:]
-
+    total = len(run_rows)
     counts = {}
     for row in run_rows:
         status = str(row.get("status") or "unknown")
         counts[status] = counts.get(status, 0) + 1
     order = [s for s in GUARDIAN_LEDGER_STATUS_ORDER if s in counts] + sorted(s for s in counts if s not in GUARDIAN_LEDGER_STATUS_ORDER)
     badges = [guardian_html_status_badge(status, label="{} {}".format(counts[status], status.replace("_", " "))) for status in order]
-    header = guardian_html_header(title, badges=badges, facts=[("Calls", len(run_rows)), ("Run", incident_id)])
+    # The header counts every call of the run, so a dropped denied or failed call still shows in the summary.
+    header = guardian_html_header(title, badges=badges, facts=[("Calls", total), ("Run", incident_id)])
 
-    parts = [header, guardian_ledger_build_html_table(run_rows)]
-    if dropped:
-        parts.append(
-            guardian_html_note(
-                "{} earlier row(s) not shown -- showing the most recent {}.".format(dropped, GUARDIAN_LEDGER_MAX_ROWS)
-            )
-        )
-    return guardian_html_page(parts)
+    def build(kept):
+        parts = [header]
+        if kept:
+            parts.append(guardian_ledger_build_html_table(run_rows[total - kept:]))
+        if total - kept:
+            parts.append(guardian_html_note(guardian_ledger_not_shown_text(total - kept)))
+        return guardian_html_page(parts)
+
+    return guardian_ledger_fit(build, min(total, GUARDIAN_LEDGER_MAX_ROWS))
 
 
 def main():

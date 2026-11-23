@@ -1,0 +1,183 @@
+args:
+- name: command
+  description: "The lookup to run: core-search-assets, core-get-issues, asm-list-asset-internet-exposure, core-get-IP-analytics-prevalence, core-get-hash-analytics-prevalence, core-get-appsec-issues, core-get-endpoints, core-get-contributing-event, core-get-vulnerabilities, core-list-risky-hosts or core-list-risky-users. Anything else is refused with a note."
+  required: true
+  isArray: false
+  default: false
+  secret: false
+  auto: PREDEFINED
+  predefined:
+  - core-search-assets
+  - core-get-issues
+  - asm-list-asset-internet-exposure
+  - core-get-IP-analytics-prevalence
+  - core-get-hash-analytics-prevalence
+  - core-get-appsec-issues
+  - core-get-endpoints
+  - core-get-contributing-event
+  - core-get-vulnerabilities
+  - core-list-risky-hosts
+  - core-list-risky-users
+- name: asset_ids
+  description: "Comma-separated Cortex asset ids (commands core-search-assets and core-get-issues). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: asset_names
+  description: "Comma-separated asset names (command core-search-assets). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: rule_id
+  description: "The detection rule id the issues were raised by (command core-get-issues). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: status
+  description: "Comma-separated issue statuses, for example \"New,In Progress\" (commands core-get-issues and core-get-appsec-issues). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: page_size
+  description: "The maximum number of results to return (commands core-search-assets and core-get-issues). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: output_keys
+  description: "Comma-separated issue fields to return (command core-get-issues). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: name
+  description: "The asset name to look up (command asm-list-asset-internet-exposure). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: ip_address
+  description: "The IP address (commands asm-list-asset-internet-exposure and core-get-IP-analytics-prevalence). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: sha256
+  description: "The SHA-256 hash of the file (command core-get-hash-analytics-prevalence). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: issue_name
+  description: "The application-security issue name (command core-get-appsec-issues). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: limit
+  description: "The maximum number of results to return (commands core-get-appsec-issues, core-get-endpoints, core-get-contributing-event and core-get-vulnerabilities). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: hostname
+  description: "The host name of the endpoint (command core-get-endpoints). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: alert_ids
+  description: "Comma-separated alert ids (command core-get-contributing-event). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: issue_id
+  description: "The id of the issue whose vulnerability record to read (command core-get-vulnerabilities). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: cve_id
+  description: "The CVE id (command core-get-vulnerabilities). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: host_id
+  description: "The host to read the risk record of (command core-list-risky-hosts). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: user_id
+  description: "The user to read the risk record of (command core-list-risky-users). Empty values are dropped, and an argument that does not belong to the command is ignored."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+comment: >-
+  Runs one optional lookup of a triage playbook (asset inventory, issues, risk records, address and hash prevalence,
+  vulnerability records, internet exposure and the events behind a detection) without ever stopping the playbook. A
+  playbook task that runs a generic command no enabled integration implements stops the whole playbook, even with
+  continue on error, and a task skipped as unavailable takes every task after it with it, so the investigation session
+  never runs. This script calls the command itself, which runs it on every enabled integration that implements it,
+  records error entries (no modules, unsupported, a failing integration) instead of raising them, and re-emits the
+  successful entries' context (Core.Asset, Core.Issue, Core.Endpoint, Core.RiskyHost, Core.RiskyUser,
+  Core.AnalyticsPrevalence, Core.ContributingEvent, Core.VulnerabilityIssue, Core.AppsecIssue,
+  ASM.AssetInternetExposure) so that the evidence step finds it where it always did. It writes Guardian.Lookup.<command>
+  with ok, error and seconds and one line of text. The command must be in the fixed set above. Read-only.
+  Operator-owned and denylisted for the model.
+commonfields:
+  id: GuardianLookup
+  version: -1
+enabled: true
+name: GuardianLookup
+outputs:
+- contextPath: Guardian.Lookup.core-get-issues
+  description: "Result of the lookup of that command (here core-get-issues): ok (an entry that is not an error came back), error (the error entries' text) and seconds. The same for each command of the fixed set."
+  type: Unknown
+- contextPath: Core.Asset
+  description: "The assets the integrations returned (command core-search-assets)."
+  type: Unknown
+- contextPath: Core.Issue
+  description: "The issues the integrations returned (command core-get-issues)."
+  type: Unknown
+- contextPath: ASM.AssetInternetExposure
+  description: "The internet exposure the integrations returned (command asm-list-asset-internet-exposure)."
+  type: Unknown
+- contextPath: Core.AnalyticsPrevalence
+  description: "The address and hash prevalence the integrations returned (commands core-get-IP-analytics-prevalence and core-get-hash-analytics-prevalence)."
+  type: Unknown
+- contextPath: Core.AppsecIssue
+  description: "The application-security issues the integrations returned (command core-get-appsec-issues)."
+  type: Unknown
+- contextPath: Core.Endpoint
+  description: "The endpoints the integrations returned (command core-get-endpoints)."
+  type: Unknown
+- contextPath: Core.ContributingEvent
+  description: "The events behind a detection the integrations returned (command core-get-contributing-event)."
+  type: Unknown
+- contextPath: Core.VulnerabilityIssue
+  description: "The vulnerability records the integrations returned (command core-get-vulnerabilities)."
+  type: Unknown
+- contextPath: Core.RiskyHost
+  description: "The host risk records the integrations returned (command core-list-risky-hosts)."
+  type: Unknown
+- contextPath: Core.RiskyUser
+  description: "The user risk records the integrations returned (command core-list-risky-users)."
+  type: Unknown
+script: '-'
+system: false
+tags: []
+timeout: '0'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.11.10.116949
+fromversion: 6.10.0
+marketplaces:
+- marketplacev2

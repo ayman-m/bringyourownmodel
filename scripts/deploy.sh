@@ -10,7 +10,8 @@
 # every consuming Guardian script (see scripts/inject_common.py and the
 # comment header in Packs/Guardian/Scripts/GuardianCommon/GuardianCommon.py
 # for why: XSOAR 6 scripts can't `import` each other) so the uploaded pack
-# always reflects the latest GuardianCommon.py source.
+# always reflects the latest GuardianCommon.py source. The same goes for the generated GuardianReasoningTurn and the "(no scheduling)"
+# playbooks (scripts/generate_turn.py, scripts/generate_session_playbooks.py).
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -35,6 +36,10 @@ if [ -x .venv/bin/demisto-sdk ]; then
 fi
 
 python3 scripts/inject_common.py
+# GuardianReasoningTurn and the "(no scheduling)" playbooks are generated from the tick and from the pack's playbooks. Generate them
+# after the injector (they carry the tick's copy of the shared block) so the uploaded pack never holds a stale copy.
+python3 scripts/generate_turn.py
+python3 scripts/generate_session_playbooks.py
 
 # TLS verification follows DEMISTO_VERIFY_SSL rather than being hardcoded off.
 # deploy_jobs.py already defaults it to true; passing --insecure unconditionally
@@ -50,4 +55,5 @@ esac
 
 # Jobs are NOT created by the pack-zip upload above on XSOAR 6.14.0 (skill
 # gotcha #23) — deliver them via the REST API (idempotent upsert-by-name).
-python3 scripts/deploy_jobs.py
+# (deploy_jobs.py creates Jobs disabled unless told otherwise; a development deploy keeps them scheduled)
+python3 scripts/deploy_jobs.py --enable --enable-intake-sweep

@@ -1,0 +1,193 @@
+id: Guardian Session Turn (no scheduling)
+version: -1
+name: Guardian Session Turn (no scheduling)
+description: 'One pass of a Guardian model session, without any scheduling: a task runs GuardianReasoningTurn (the reasoning
+  script made for sub-playbooks), which makes one model turn, runs the tools the model asks for through the security gate,
+  saves the session state in Guardian.Loop and reports in Guardian.Step whether another turn is wanted. It is the body that
+  ''Guardian Session (no scheduling)'' repeats.'
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: 8427188e-2ed8-4a4e-8a5b-3487459ce072
+    type: start
+    task:
+      id: 8427188e-2ed8-4a4e-8a5b-3487459ce072
+      version: -1
+      name: ''
+      iscommand: false
+      brand: ''
+      description: ''
+    nexttasks:
+      '#none#':
+      - '10'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+  '10':
+    id: '10'
+    taskid: c1f4a7d2-8b3e-4d19-a5c6-2e9b0f7d3a10
+    type: regular
+    task:
+      id: c1f4a7d2-8b3e-4d19-a5c6-2e9b0f7d3a10
+      version: -1
+      name: Check that the turn script loads
+      description: Runs the turn script with session_action=ping, which does nothing else. If the script cannot run at all
+        (an import error, a missing script) this task fails and, because errors are not tolerated here, the loop stops at
+        once instead of repeating a pass that cannot work.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      session_action:
+        simple: ping
+    nexttasks:
+      '#none#':
+      - '1'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 225
+        }
+      }
+  '1':
+    id: '1'
+    taskid: 5e642141-3df2-4110-8a9c-8c599c7ecc27
+    type: regular
+    task:
+      id: 5e642141-3df2-4110-8a9c-8c599c7ecc27
+      version: -1
+      name: Run one Guardian model turn
+      description: Runs one model turn and saves Guardian.Loop and Guardian.Step. A failure here is tolerated so the loop
+        above can read Guardian.Loop and decide.
+      script: GuardianReasoningTurn
+      type: regular
+      iscommand: false
+      brand: ''
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${inputs.skill}
+      scope_to_incident:
+        simple: ${inputs.scope_to_incident}
+      use_prebuilt:
+        simple: ${inputs.use_prebuilt}
+      assessment_mode:
+        simple: ${inputs.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: ${inputs.continue_run_totals}
+    nexttasks:
+      '#none#':
+      - '2'
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 400
+        }
+      }
+    continueonerror: true
+    continueonerrortype: continue
+  '2':
+    id: '2'
+    taskid: 227be847-c109-4be1-9a97-5c45f4f0efbd
+    type: title
+    task:
+      id: 227be847-c109-4be1-9a97-5c45f4f0efbd
+      version: -1
+      name: Done
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 575
+        }
+      }
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 385,
+        "width": 380,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: prompt
+  value:
+    simple: 'You are the SOC intake triage agent. Load the xsoar_case_triage skill first. Find the most urgent OPEN incidents
+      (active status, approaching or breaching SLA, high/critical severity) using SearchIncidentsV2 / getIncidents -- ALWAYS
+      pass a small page size (10-20) and a narrowing filter (severity/status/query); never fetch the entire open-incident
+      queue in one call, a busy tenant can hold hundreds of open incidents and an unbounded query is slow and wastes budget.
+      For the top few, read the War Room (getEntries), enrich any indicators (ip/domain/url/file/whois) -- prefer these manual
+      reputation commands over relying on stale auto-extraction enrichment, since they bypass the ~3-day indicator-enrichment
+      cache and give a fresher verdict -- and produce a concise triage assessment per incident (severity justification, suspected
+      verdict, recommended next action). This is READ-ONLY triage: recommend, do not mutate or close anything. Narrate a ranked
+      triage summary to the War Room.'
+  required: false
+  description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
+    stored session.
+  playbookInputQuery: null
+- key: skill
+  value:
+    simple: xsoar_case_triage
+  required: false
+  description: Optional skill name for the session (see guardian_skills_index).
+  playbookInputQuery: null
+- key: scope_to_incident
+  value:
+    simple: 'false'
+  required: false
+  description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
+    refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
+  playbookInputQuery: null
+- key: assessment_mode
+  value: {}
+  required: false
+  description: 'Optional: triage or verdict. Passed to the reasoning script as it is.'
+  playbookInputQuery: null
+- key: max_ticks
+  value: {}
+  required: false
+  description: 'Optional: the turn limit of the session. Empty uses the model size''s default.'
+  playbookInputQuery: null
+- key: continue_run_totals
+  value: {}
+  required: false
+  description: 'true: the session continues the incident''s run totals (ticks, cost, tool activity) instead of starting them
+    at zero. Used for an investigation session that follows a triage session on the same incident.'
+  playbookInputQuery: null
+- key: use_prebuilt
+  value:
+    simple: 'false'
+  required: false
+  description: GuardianAgentLoop sets this to true because its earlier tasks build the system prompt and the tool list. These
+    playbooks have no such tasks, so the first turn builds them itself (false). Leave it false.
+  playbookInputQuery: null
+outputs:
+- contextPath: Guardian.Step
+  description: 'The last pass''s result: run_id, status (running, done, stopped, error, unknown), turns_run, continue, reason
+    and elapsed_seconds.'
+  type: unknown
+fromversion: 6.10.0
+marketplaces:
+- xsoar

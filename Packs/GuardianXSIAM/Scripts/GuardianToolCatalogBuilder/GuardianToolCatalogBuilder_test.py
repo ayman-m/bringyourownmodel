@@ -979,3 +979,36 @@ def test_an_unreadable_policy_only_loses_the_label_not_the_catalogue(monkeypatch
     result = tcb.guardian_build_tool_catalog()
     assert result["ok"] is True
     assert result["data"]["on_box"] is not None
+
+
+def test_build_tool_catalog_without_a_runtime_allowlist_offers_only_the_static_one(monkeypatch):
+    """The Cortex platform has no SOC Agent layout, so the runtime list is never created: the pack's static allowlist decides,
+    and a missing runtime list never means "everything"."""
+    monkeypatch.setattr(
+        tcb.demisto,
+        "getAllSupportedCommands",
+        _all_supported_stub({"IPInfo": [IP_COMMAND], "Whois": [WHOIS_COMMAND]}),
+    )
+    data_by_name = {
+        "guardian_tool_allowlist": {"commands": ["ip"]},
+        "guardian_tool_denylist": DEFAULT_DENYLIST,
+        "guardian_settings": DEFAULT_SETTINGS,
+    }
+    monkeypatch.setattr(tcb.demisto, "executeCommand", _lists_stub(data_by_name, missing={"guardian_tool_allowlist_runtime"}))
+
+    result = tcb.guardian_build_tool_catalog()
+
+    assert result["ok"] is True
+    assert result["data"]["allowlist_source"] == "baseline_fallback"
+    assert [tool["function"]["name"] for tool in result["data"]["catalog"]] == ["ip"]
+
+
+def test_build_tool_catalog_without_either_allowlist_offers_nothing(monkeypatch):
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"IPInfo": [IP_COMMAND]}))
+    data_by_name = {"guardian_tool_denylist": DEFAULT_DENYLIST, "guardian_settings": DEFAULT_SETTINGS}
+    monkeypatch.setattr(tcb.demisto, "executeCommand", _lists_stub(data_by_name))
+
+    result = tcb.guardian_build_tool_catalog()
+
+    assert result["ok"] is False and "guardian_tool_allowlist" in result["error"]  # no tools at all, never every tool
+

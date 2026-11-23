@@ -109,14 +109,16 @@ tasks:
       name: "Risky user record"
       description: >-
         Reads the platform's risk score and reasons for this identity (Core.RiskyUser). Read-only.
-      script: '|||core-list-risky-users'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "4"
     scriptarguments:
+      command:
+        simple: "core-list-risky-users"
       user_id:
         simple: "${Guardian.Triage.inputs.identity}"
     separatecontext: false
@@ -214,14 +216,16 @@ tasks:
       description: >-
         Reads how many endpoints and users across the tenant have seen this address
         (Core.AnalyticsPrevalence.Ip). Read-only.
-      script: '|||core-get-IP-analytics-prevalence'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "7"
     scriptarguments:
+      command:
+        simple: "core-get-IP-analytics-prevalence"
       ip_address:
         simple: "${Guardian.Triage.inputs.ip}"
     separatecontext: false

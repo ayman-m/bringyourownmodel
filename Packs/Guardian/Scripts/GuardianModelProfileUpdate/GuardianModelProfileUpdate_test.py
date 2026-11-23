@@ -473,3 +473,33 @@ def test_a_confirmed_budget_is_limited_to_the_measured_window_when_the_server_se
     assert rec["max_input_tokens"] <= recommended
     # real tokens at the measured ratio stay under the served window
     assert rec["max_input_tokens"] * 4 / 3.6 <= 101601
+
+
+# --- a gateway alias that the catalogue only knows by the name the integration reports --------------------------------------
+
+def test_an_alias_found_in_the_catalogue_by_the_reported_name_is_saved_with_its_catalogue_id_and_later_sized_from_it(monkeypatch):
+    """What Guardian 1.0.4's scripts do with a Guardian OpenAI-Compatible instance that has only the alias as its model: the
+    probe matches the catalogue by the model name the integration reports (its Catalogue model name), this step saves the
+    record with the catalogue id, and the size is then read from it without the instance's own name being in the catalogue."""
+    import sys
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "GuardianProbeModel"))
+    import GuardianProbeModel as probe
+    listing = json.loads((pathlib.Path(__file__).resolve().parents[2] / "Lists" / "list-guardian_model_catalog.json").read_text())
+    catalog = json.loads(listing["data"]) if isinstance(listing["data"], str) else listing["data"]
+    assert mpu.guardian_catalog_lookup(catalog, "gateway-alias") is None
+    assert mpu.guardian_catalog_size_for_run({}, "gateway-alias", catalog) is None
+    entry = probe.guardian_probe_catalog_match(catalog, {"provider": "GuardianOpenAI", "declared_model": "gateway-alias"},
+                                               ["Qwen3.8-Flash-Next"], 4096, 3.0)
+    assert entry["id"] == "Qwen3.8-Flash-Next" and entry["matched_by"] == "reported" and entry["platform"] is None
+    srv = _Server(monkeypatch)
+    ctx = _ctx(provider="GuardianOpenAI", instance_name="gw", model="Qwen3.8-Flash-Next", model_source="observed",
+               latency_bounded_window=200000, recommended_max_input_tokens=100000, catalog=entry,
+               chars_per_token=3.0, chars_per_token_measured=True, window_search_skipped=False)
+    result = mpu.guardian_profile_update_run({}, ctx)
+    assert result["ok"] and result["updated"] and result["key"] == "GuardianOpenAI:gw"
+    plist = json.loads(srv.stored)
+    assert plist["active"] == "GuardianOpenAI:gw" and plist["profiles"]["GuardianOpenAI:gw"]["catalog_id"] == "Qwen3.8-Flash-Next"
+    size = mpu.guardian_catalog_size_for_run(plist, "gateway-alias", catalog)
+    assert (size["model_id"], size["size_class"]) == ("Qwen3.8-Flash-Next", "large")
+    # before the probe there is no record: the alias alone gives no size from the catalogue
+    assert mpu.guardian_catalog_size_for_run({}, "gateway-alias", catalog) is None

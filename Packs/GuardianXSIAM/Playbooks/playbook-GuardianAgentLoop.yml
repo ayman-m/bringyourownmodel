@@ -9,7 +9,8 @@ description: >-
   model, and approvals and the verdict are handled in the same session. It re-schedules itself once per turn until the
   model concludes, the kill switch is thrown or the turn limit is reached (25 for a small model, 40 for a medium one, 60 for a large one; MAX_TICKS in guardian_settings overrides), so do not wrap
   it in GenericPolling. The kill switch and job guard are also re-checked inside the session on every turn: the early
-  checks give visibility and an early exit, they are not the only gates.
+  checks give visibility and an early exit, they are not the only gates. A last task builds the structured Guardian
+  report of the run (GuardianReportBuild); it never fails the run.
 starttaskid: "0"
 tasks:
   "0":
@@ -356,13 +357,45 @@ tasks:
         simple: "true"
     nexttasks:
       '#none#':
-      - "9"
+      - "12"
     separatecontext: false
     view: |-
       {
         "position": {
           "x": 50,
           "y": 1885
+        }
+      }
+  "12":
+    id: "12"
+    taskid: 57c7b15c-af2c-48d7-9272-f85f498a807a
+    type: regular
+    task:
+      id: 57c7b15c-af2c-48d7-9272-f85f498a807a
+      version: -1
+      name: "Build the Guardian report"
+      description: >-
+        Asks the run's model for the structured report of the run (headline, entities and relationships,
+        attack chain, timeline, process tree, findings, recommended actions and gaps) in three calls over the
+        run's tool results and conclusion, checks every item against them and saves the result as Guardian.Report and posts it as a War Room note. The
+        verdict, confidence and severity stay the run's own. It leaves the investigation as it is, never fails the
+        playbook (without a report the Guardian layout, where installed, shows its assessment card), and does nothing when report_enabled is false in
+        guardian_settings or the kill switch is on. Operator-owned and denylisted for the model.
+      script: 'GuardianReportBuild'
+      type: regular
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#none#':
+      - "9"
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 350,
+          "y": 1977
         }
       }
   "9":
@@ -465,7 +498,7 @@ inputs:
   description: >-
     The investigation task for this run (e.g. "Investigate whether IP 8.8.8.8
     is malicious -- enrich it, then give a verdict."). Seeds the tick-0
-    transcript; ignored on every later self-rescheduled tick. Defaults to the SOC intake triage sweep (the GuardianIntakeSweep job) so a Job-created incident runs the sweep with no per-incident wiring. Override it with a specific mission (for example a single-indicator or single-issue investigation) by setting this input when you start the playbook.
+    transcript; ignored on every later self-rescheduled tick. Defaults to the SOC intake triage sweep (the scheduled intake Job) so a Job-created incident runs the sweep with no per-incident wiring. Override it with a specific mission (for example a single-indicator or single-issue investigation) by setting this input when you start the playbook.
   playbookInputQuery: null
 - key: skill
   value:

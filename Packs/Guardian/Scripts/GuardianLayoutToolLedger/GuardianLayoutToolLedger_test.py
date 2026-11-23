@@ -254,7 +254,7 @@ def test_render_caps_rows_to_most_recent_n(monkeypatch):
     monkeypatch.setattr(gll, "GUARDIAN_LEDGER_MAX_ROWS", 2)
     _install(monkeypatch, rows=many_rows)
     markdown = gll.guardian_ledger_render("22486", load_rows_fn=gll.guardian_ledger_load_rows)
-    assert "3 earlier row(s) not shown" in markdown
+    assert gll.guardian_ledger_not_shown_text(3) in markdown
     assert "a4" in markdown  # most recent kept
     assert "a0" not in markdown  # oldest dropped
 
@@ -336,7 +336,7 @@ def test_html_render_caps_rows(monkeypatch):
         {"ts": "2026-07-05T12:0{}:00Z".format(i), "action": "a{}".format(i), "status": "ok", "run_id": "1"} for i in range(5)
     ]
     html = gll.guardian_ledger_render_html("1", _ok(many))
-    assert "3 earlier row(s) not shown" in html and "a4" in html and "a0" not in html
+    assert gll.guardian_ledger_not_shown_text(3) in html and "a4" in html and "a0" not in html
 
 
 def test_duration_text():
@@ -401,3 +401,174 @@ def test_main_falls_back_to_markdown_without_rereading_when_the_html_builder_rai
     readable = csp.RESULTS[0].readable_output
     assert "Guardian Tool-Call Ledger" in readable and "GuardianSkillRead" in readable
     assert reads == ["getList"]  # one read, shared by the failed HTML build and the fallback
+
+
+# --- the size cap ---------------------------------------------------------------------------
+
+
+def _bulky_rows(count, run_id="1", status="ok", target=None):
+    """Rows whose target escapes to a lot of markup: quotes become entities and the text is multi-byte."""
+    text = target if target is not None else '"quoted" <b>\u00e9\u4e2d\u6587</b> & more ' * 6
+    return [
+        {
+            "ts": "2026-07-05T12:{:02d}:{:02d}Z".format(i // 60, i % 60),
+            "action": "call-{:03d}".format(i),
+            "status": status,
+            "target": text,
+            "duration_ms": 12,
+            "tick_id": i,
+            "run_id": run_id,
+            "detail": {"kill_switch_note": text},
+        }
+        for i in range(count)
+    ]
+
+
+def _shown_calls(markup):
+    return markup.count("<tr>") - 1  # the header row
+
+
+def test_html_render_is_capped_in_bytes_after_escaping():
+    rows = _bulky_rows(100)
+    uncapped = gll.guardian_ledger_build_html_table(rows)
+    assert gll.guardian_ledger_bytes(uncapped) > gll.GUARDIAN_LEDGER_MAX_BYTES  # the fixture needs the cap
+    html = gll.guardian_ledger_render_html("1", _ok(rows))
+    assert len(html.encode("utf-8")) <= gll.GUARDIAN_LEDGER_MAX_BYTES
+    assert len(html.encode("utf-8")) > len(html)  # multi-byte text: the byte count, not the character count, is what fits
+    assert "&amp;" in html or "&quot;" in html  # measured after escaping
+
+
+def test_html_render_keeps_the_newest_calls_and_drops_the_oldest():
+    html = gll.guardian_ledger_render_html("1", _ok(_bulky_rows(100)))
+    shown = _shown_calls(html)
+    assert 0 < shown < 100
+    assert "call-099" in html and "call-{:03d}".format(100 - shown) in html
+    assert "call-{:03d}".format(99 - shown) not in html and "call-000" not in html
+    assert shown == sum(1 for i in range(100) if "call-{:03d}".format(i) in html)
+
+
+def test_html_render_ends_with_the_not_shown_line_and_counts_every_dropped_call():
+    html = gll.guardian_ledger_render_html("1", _ok(_bulky_rows(100)))
+    dropped = 100 - _shown_calls(html)
+    note = gll.guardian_ledger_not_shown_text(dropped)
+    assert note in html
+    assert html.index(note) > html.rindex("</table>")  # the last thing on the page
+    assert html.count("not shown") == 1
+    assert "guardian_audit" in note and "War Room" in note
+
+
+def test_html_render_counts_the_row_cut_and_the_byte_cut_together(monkeypatch):
+    monkeypatch.setattr(gll, "GUARDIAN_LEDGER_MAX_ROWS", 40)
+    html = gll.guardian_ledger_render_html("1", _ok(_bulky_rows(100)))
+    shown = _shown_calls(html)
+    assert shown <= 40
+    assert gll.guardian_ledger_not_shown_text(100 - shown) in html
+
+
+def test_html_render_row_cap_alone_still_reports_the_dropped_calls(monkeypatch):
+    monkeypatch.setattr(gll, "GUARDIAN_LEDGER_MAX_ROWS", 3)
+    rows = _bulky_rows(5, target="x")
+    html = gll.guardian_ledger_render_html("1", _ok(rows))
+    assert _shown_calls(html) == 3 and gll.guardian_ledger_not_shown_text(2) in html
+
+
+def test_html_render_header_counts_every_call_even_when_some_are_dropped():
+    rows = _bulky_rows(60) + _bulky_rows(2, target="x")
+    rows[-1]["action"], rows[-2]["action"] = "late-b", "late-a"
+    rows[0]["status"] = "denied"  # the oldest call, the first to be dropped
+    html = gll.guardian_ledger_render_html("1", _ok(rows))
+    assert "call-000" not in html
+    assert "1 denied" in html and "<b>Calls</b> 62" in html
+
+
+def test_html_render_with_a_tiny_cap_shows_only_the_closing_line(monkeypatch):
+    monkeypatch.setattr(gll, "GUARDIAN_LEDGER_MAX_BYTES", 1200)
+    html = gll.guardian_ledger_render_html("1", _ok(_bulky_rows(10)))
+    assert "<table" not in html
+    assert gll.guardian_ledger_not_shown_text(10) in html
+
+
+def test_html_render_below_the_cap_is_not_shortened():
+    rows = _bulky_rows(4, target="short")
+    html = gll.guardian_ledger_render_html("1", _ok(rows))
+    assert _shown_calls(html) == 4 and "not shown" not in html
+
+
+def test_html_render_cap_holds_for_any_row_count():
+    for count in (1, 2, 17, 50, 99, 100, 101, 250):
+        html = gll.guardian_ledger_render_html("1", _ok(_bulky_rows(count)))
+        assert len(html.encode("utf-8")) <= gll.GUARDIAN_LEDGER_MAX_BYTES
+        shown = _shown_calls(html)
+        assert shown >= 1
+        if shown < count:
+            assert gll.guardian_ledger_not_shown_text(count - shown) in html
+
+
+def test_the_largest_fitting_count_is_chosen():
+    rows = _bulky_rows(100)
+    shown = _shown_calls(gll.guardian_ledger_render_html("1", _ok(rows)))
+    one_more = gll.guardian_html_page(
+        [
+            gll.guardian_html_header("Tool-call ledger"),
+            gll.guardian_ledger_build_html_table(rows[100 - shown - 1:]),
+            gll.guardian_html_note(gll.guardian_ledger_not_shown_text(100 - shown - 1)),
+        ]
+    )
+    assert gll.guardian_ledger_bytes(one_more) > gll.GUARDIAN_LEDGER_MAX_BYTES - 400  # one more call is within a call's size of the cap
+
+
+def test_markdown_fallback_is_capped_in_bytes_too(monkeypatch):
+    monkeypatch.setattr(gll, "GUARDIAN_LEDGER_MAX_BYTES", 6000)  # the markdown rows are short: a lower cap exercises the cut
+    rows = _bulky_rows(100)
+    markdown = gll.guardian_ledger_render("1", load_rows_fn=lambda: gll.guardian_envelope(True, data=rows))
+    assert len(markdown.encode("utf-8")) <= gll.GUARDIAN_LEDGER_MAX_BYTES
+    shown = markdown.count("| call-")
+    assert 0 < shown < 100 and "call-099" in markdown and "call-000" not in markdown
+    assert gll.guardian_ledger_not_shown_text(100 - shown) in markdown
+    assert markdown.rstrip().endswith("_")  # the closing line is the last line
+    assert "**100 tool call(s):**" in markdown  # the summary counts every call
+
+
+def test_main_output_is_under_the_cap_for_a_long_run(monkeypatch):
+    _install(monkeypatch, rows=_bulky_rows(100, run_id="22486"))
+
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    gll.main()
+
+    entry = csp.RESULTS[0]
+    assert entry["ContentsFormat"] == "html"
+    assert len(entry["Contents"].encode("utf-8")) <= gll.GUARDIAN_LEDGER_MAX_BYTES
+    assert "earlier calls not shown" in entry["Contents"]
+
+
+def test_fit_keeps_the_largest_count_that_fits(monkeypatch):
+    monkeypatch.setattr(gll, "GUARDIAN_LEDGER_MAX_BYTES", 1000)
+
+    def build(kept):  # 100 bytes of frame and 50 per call
+        return "f" * 100 + "c" * 50 * kept
+
+    assert gll.guardian_ledger_fit(build, 40) == build(18)  # 100 + 18 * 50 = 1000 fits; 19 calls do not
+    assert gll.guardian_ledger_fit(build, 18) == build(18)
+    assert gll.guardian_ledger_fit(build, 5) == build(5)  # everything fits: nothing is dropped
+    assert gll.guardian_ledger_fit(build, 0) == build(0)
+
+
+def test_fit_falls_back_to_the_frame_alone_when_not_even_one_call_fits(monkeypatch):
+    monkeypatch.setattr(gll, "GUARDIAN_LEDGER_MAX_BYTES", 120)
+    assert gll.guardian_ledger_fit(lambda kept: "f" * 100 + "c" * 50 * kept, 10) == "f" * 100
+
+
+def test_a_failed_call_shows_the_error_in_the_note_column():
+    rows = [{"ts": "2026-07-05T12:00:00Z", "action": "getEntries", "status": "error", "run_id": "1",
+             "detail": {"error": "Investigation not found <b>x</b>", "truncation_note": "cut"}}]
+    html = gll.guardian_ledger_render_html("1", _ok(rows))
+    assert "Investigation not found &lt;b&gt;x&lt;/b&gt;" in html and "cut" not in html
+    assert "Investigation not found" in gll.guardian_ledger_render("1", load_rows_fn=lambda: gll.guardian_envelope(True, data=rows))
+
+
+def test_the_error_note_stays_inside_the_size_cap():
+    rows = [dict(r, status="error", detail={"error": "e" * 300}) for r in _bulky_rows(100)]
+    html = gll.guardian_ledger_render_html("1", _ok(rows))
+    assert len(html.encode("utf-8")) <= gll.GUARDIAN_LEDGER_MAX_BYTES and "e" * 100 in html

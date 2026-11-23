@@ -627,3 +627,35 @@ def test_the_effective_numbers_show_the_turn_limit_for_the_models_size(monkeypat
     data, text, _calls = _preview_text(monkeypatch, _foundry_dropdown_instance(), catalog=SHIPPED_CATALOG,
                                        settings={"model_tier": "auto", "max_input_tokens": 28258, "MAX_TICKS": 33})
     assert "- Turn limit (MAX_TICKS): 33 (guardian_settings)." in text
+
+
+# --- the OpenAI-compatible integration's "Catalogue model name" -------------------------------------------------------------
+
+def _gateway_instance(label=None):
+    data = [{"name": "model", "value": "gateway-alias"}, {"name": "model_tier", "value": "auto"}]
+    if label is not None:
+        data.append({"name": "model_label", "value": label})
+    return {"name": "guardian_openai_1", "brand": "GuardianOpenAI", "enabled": "true", "data": data}
+
+
+def test_param_values_carry_the_catalogue_model_name_only_when_the_instance_sets_one():
+    values = model_cmd.guardian_model_cmd_param_values(_gateway_instance("Qwen3.8-Flash-Next"))
+    assert values["model"] == "gateway-alias" and values["catalog_name"] == "Qwen3.8-Flash-Next"
+    assert "catalog_name" not in model_cmd.guardian_model_cmd_param_values(_gateway_instance())
+    assert "catalog_name" not in model_cmd.guardian_model_cmd_param_values(_gateway_instance("  "))
+
+
+def test_the_model_cell_shows_the_alias_and_its_catalogue_name():
+    assert model_cmd.guardian_model_cmd_model_text({"model": "gateway-alias", "catalog_name": "Public-Name"}) == "gateway-alias (catalogue: Public-Name)"
+    assert model_cmd.guardian_model_cmd_model_text({"model": "gateway-alias"}) == "gateway-alias"
+    assert model_cmd.guardian_model_cmd_model_text({"model": None}) == "(not set)"
+
+
+def test_the_catalogue_preview_looks_the_catalogue_model_name_up_not_the_alias():
+    catalog = {"checked": "2026-10-09", "models": [{"id": "Public-Name", "aliases": [], "context_window": 262144, "max_output_tokens": 8192,
+                                                  "size_class": "large", "probe": "confirm", "open_weight": True}]}
+    alias_only = model_cmd.guardian_model_cmd_catalog_preview({}, {"model": "gateway-alias", "brand": "GuardianOpenAI"}, catalog)
+    assert alias_only["state"] == "unlisted"
+    labelled = model_cmd.guardian_model_cmd_catalog_preview(
+        {}, {"model": "gateway-alias", "catalog_name": "Public-Name", "brand": "GuardianOpenAI"}, catalog)
+    assert labelled["state"] != "unlisted" and labelled["model_id"] == "Public-Name" and labelled["size_class"] == "large"

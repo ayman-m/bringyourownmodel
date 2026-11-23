@@ -222,14 +222,16 @@ tasks:
       description: >-
         Lists up to 10 other open issues on the same asset (Core.Issue), including attack paths through it.
         Read-only.
-      script: '|||core-get-issues'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "7"
     scriptarguments:
+      command:
+        simple: "core-get-issues"
       asset_ids:
         simple: "${Guardian.Triage.inputs.asset_id}"
       status:

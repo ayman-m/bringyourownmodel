@@ -1121,6 +1121,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1203,10 +1207,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1220,6 +1225,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1628,7 +1645,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1657,7 +1675,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -2840,17 +2859,21 @@ GUARDIAN_REPORT_RELS = ("logged_on", "ran", "spawned", "wrote", "connected", "re
 GUARDIAN_REPORT_FLAGS = ("malicious", "suspicious")
 GUARDIAN_REPORT_VERDICTS = ("malicious", "suspicious", "benign", "inconclusive")
 GUARDIAN_REPORT_SEVERITIES = ("informational", "low", "medium", "high", "critical")
+#: The `src` of a timeline event taken from the alert's own times. Only this script sets it (a model's `src` of that name is
+#: cleared), and the page counts such an event as verified.
+GUARDIAN_REPORT_ALERT_SOURCE = "alert"
 GUARDIAN_REPORT_OWNERS = ("guardian", "analyst")
 GUARDIAN_REPORT_TACTICS = ("Reconnaissance", "Resource Development", "Initial Access", "Execution", "Persistence",
-                           "Privilege Escalation", "Defense Evasion", "Credential Access", "Discovery", "Lateral Movement",
+                           "Privilege Escalation", "Stealth", "Defense Impairment", "Credential Access", "Discovery", "Lateral Movement",
                            "Collection", "Command and Control", "Exfiltration", "Impact")
 GUARDIAN_REPORT_TACTIC_ALIAS = {
     "reconnaissance": 0, "recon": 0, "ta0043": 0, "resourcedevelopment": 1, "resourcedev": 1, "ta0042": 1,
     "initialaccess": 2, "ta0001": 2, "execution": 3, "ta0002": 3, "persistence": 4, "ta0003": 4,
-    "privilegeescalation": 5, "privesc": 5, "ta0004": 5, "defenseevasion": 6, "defenceevasion": 6, "ta0005": 6,
-    "credentialaccess": 7, "credaccess": 7, "ta0006": 7, "discovery": 8, "ta0007": 8, "lateralmovement": 9,
-    "lateralmvmt": 9, "ta0008": 9, "collection": 10, "ta0009": 10, "commandandcontrol": 11, "commandcontrol": 11,
-    "c2": 11, "ta0011": 11, "exfiltration": 12, "exfil": 12, "ta0010": 12, "impact": 13, "ta0040": 13,
+    "privilegeescalation": 5, "privesc": 5, "ta0004": 5, "stealth": 6, "ta0005": 6, "defenseevasion": 6, "defenceevasion": 6,
+    "defenseimpairment": 7, "defenceimpairment": 7, "impairdefenses": 7, "ta0112": 7,
+    "credentialaccess": 8, "credaccess": 8, "ta0006": 8, "discovery": 9, "ta0007": 9, "lateralmovement": 10,
+    "lateralmvmt": 10, "ta0008": 10, "collection": 11, "ta0009": 11, "commandandcontrol": 12, "commandcontrol": 12,
+    "c2": 12, "ta0011": 12, "exfiltration": 13, "exfil": 13, "ta0010": 13, "impact": 14, "ta0040": 14,
 }
 GUARDIAN_REPORT_LIMITS = {"headline": 140, "reason": 160, "value": 120, "tactic": 40, "tech": 16, "name": 60, "evidence": 160,
                           "event": 160, "src": 24, "cmd": 160, "pid": 10, "time": 30, "finding": 200, "action": 160,
@@ -2937,6 +2960,942 @@ GUARDIAN_REPORT_DEFAULT_PROMPTS = {
 }
 
 
+# --- the ATT&CK reference table ---------------------------------------------------------------------------------------
+
+# <ATTACK_TABLE>
+# MITRE ATT&CK(R) Enterprise v20.0 (2026-10-13). Generated by scripts/build_attack_table.py from MITRE's STIX data: do not edit by hand.
+# Copyright 2015-2026, The MITRE Corporation. MITRE ATT&CK and ATT&CK are registered trademarks of The MITRE Corporation.
+# (c) 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation.
+# License: The MITRE Corporation (MITRE) hereby grants you a non-exclusive, royalty-free license to use ATT&CK(R) for research, development, and commercial purposes. Any copy you make for such purposes is authorized provided that you reproduce MITRE's copyright designation and this license in any such copy.
+# Full licence and disclaimers: https://github.com/mitre-attack/attack-stix-data/blob/master/LICENSE.txt
+GUARDIAN_ATTACK_VERSION = "20.0"
+#: `id|official name`, one current technique or sub-technique per line.
+GUARDIAN_ATTACK_CURRENT_TEXT = """\
+T1001|Data Obfuscation
+T1001.001|Junk Data
+T1001.002|Steganography
+T1001.003|Protocol or Service Impersonation
+T1003|OS Credential Dumping
+T1003.001|LSASS Memory
+T1003.002|Security Account Manager
+T1003.003|NTDS
+T1003.004|LSA Secrets
+T1003.005|Cached Domain Credentials
+T1003.006|DCSync
+T1003.007|Proc Filesystem
+T1003.008|/etc/passwd and /etc/shadow
+T1005|Data from Local System
+T1006|Direct Volume Access
+T1007|System Service Discovery
+T1008|Fallback Channels
+T1010|Application Window Discovery
+T1011|Exfiltration Over Other Network Medium
+T1011.001|Exfiltration Over Bluetooth
+T1012|Query Registry
+T1014|Rootkit
+T1016|System Network Configuration Discovery
+T1016.001|Internet Connection Discovery
+T1016.002|Wi-Fi Discovery
+T1018|Remote System Discovery
+T1020|Automated Exfiltration
+T1020.001|Traffic Duplication
+T1021|Remote Services
+T1021.001|Remote Desktop Protocol
+T1021.002|SMB/Windows Admin Shares
+T1021.003|Distributed Component Object Model
+T1021.004|SSH
+T1021.005|VNC
+T1021.006|Windows Remote Management
+T1021.007|Cloud Services
+T1021.008|Direct Cloud VM Connections
+T1025|Data from Removable Media
+T1027|Obfuscated Files or Information
+T1027.001|Binary Padding
+T1027.002|Software Packing
+T1027.003|Steganography
+T1027.004|Compile After Delivery
+T1027.005|Indicator Removal from Tools
+T1027.006|HTML Smuggling
+T1027.007|Dynamic API Resolution
+T1027.008|Stripped Payloads
+T1027.009|Embedded Payloads
+T1027.010|Command Obfuscation
+T1027.011|Fileless Storage
+T1027.012|LNK Icon Smuggling
+T1027.013|Encrypted/Encoded File
+T1027.014|Polymorphic Code
+T1027.015|Compression
+T1027.016|Junk Code Insertion
+T1027.017|SVG Smuggling
+T1027.018|Invisible Unicode
+T1029|Scheduled Transfer
+T1030|Data Transfer Size Limits
+T1033|System Owner/User Discovery
+T1036|Masquerading
+T1036.001|Invalid Code Signature
+T1036.002|Right-to-Left Override
+T1036.003|Rename Legitimate Utilities
+T1036.004|Masquerade Task or Service
+T1036.005|Match Legitimate Resource Name or Location
+T1036.006|Space after Filename
+T1036.007|Double File Extension
+T1036.008|Masquerade File Type
+T1036.009|Break Process Trees
+T1036.010|Masquerade Account Name
+T1036.011|Overwrite Process Arguments
+T1036.012|Browser Fingerprint
+T1037|Boot or Logon Initialization Scripts
+T1037.001|Logon Script (Windows)
+T1037.002|Login Hook
+T1037.003|Network Logon Script
+T1037.004|RC Scripts
+T1037.005|Startup Items
+T1039|Data from Network Shared Drive
+T1040|Network Sniffing
+T1041|Exfiltration Over C2 Channel
+T1046|Network Service Discovery
+T1047|Windows Management Instrumentation
+T1048|Exfiltration Over Alternative Protocol
+T1048.001|Exfiltration Over Symmetric Encrypted Non-C2 Protocol
+T1048.002|Exfiltration Over Asymmetric Encrypted Non-C2 Protocol
+T1048.003|Exfiltration Over Unencrypted Non-C2 Protocol
+T1049|System Network Connections Discovery
+T1052|Exfiltration Over Physical Medium
+T1052.001|Exfiltration over USB
+T1053|Scheduled Task/Job
+T1053.002|At
+T1053.003|Cron
+T1053.005|Scheduled Task
+T1053.006|Systemd Timers
+T1053.007|Container Orchestration Job
+T1055|Process Injection
+T1055.001|Dynamic-link Library Injection
+T1055.002|Portable Executable Injection
+T1055.003|Thread Execution Hijacking
+T1055.004|Asynchronous Procedure Call
+T1055.005|Thread Local Storage
+T1055.008|Ptrace System Calls
+T1055.009|Proc Memory
+T1055.011|Extra Window Memory Injection
+T1055.012|Process Hollowing
+T1055.013|Process Doppelg\u00e4nging
+T1055.014|VDSO Hijacking
+T1055.015|ListPlanting
+T1056|Input Capture
+T1056.001|Keylogging
+T1056.002|GUI Input Capture
+T1056.003|Web Portal Capture
+T1056.004|Credential API Hooking
+T1057|Process Discovery
+T1059|Command and Scripting Interpreter
+T1059.001|PowerShell
+T1059.002|AppleScript
+T1059.003|Windows Command Shell
+T1059.004|Unix Shell
+T1059.005|Visual Basic
+T1059.006|Python
+T1059.007|JavaScript
+T1059.008|Network Device CLI
+T1059.009|Cloud API
+T1059.010|AutoHotKey & AutoIT
+T1059.011|Lua
+T1059.012|Hypervisor CLI
+T1059.013|Container CLI/API
+T1068|Exploitation for Privilege Escalation
+T1069|Permission Groups Discovery
+T1069.001|Local Groups
+T1069.002|Domain Groups
+T1069.003|Cloud Groups
+T1070|Indicator Removal
+T1070.003|Clear Command History
+T1070.004|File Deletion
+T1070.005|Network Share Connection Removal
+T1070.006|Timestomp
+T1070.007|Clear Network Connection History and Configurations
+T1070.008|Clear Mailbox Data
+T1070.009|Clear Persistence
+T1070.010|Relocate Malware
+T1071|Application Layer Protocol
+T1071.001|Web Protocols
+T1071.002|File Transfer Protocols
+T1071.003|Mail Protocols
+T1071.004|DNS
+T1071.005|Publish/Subscribe Protocols
+T1072|Software Deployment Tools
+T1074|Data Staged
+T1074.001|Local Data Staging
+T1074.002|Remote Data Staging
+T1078|Valid Accounts
+T1078.001|Default Accounts
+T1078.002|Domain Accounts
+T1078.003|Local Accounts
+T1078.004|Cloud Accounts
+T1080|Taint Shared Content
+T1082|System Information Discovery
+T1083|File and Directory Discovery
+T1087|Account Discovery
+T1087.001|Local Account
+T1087.002|Domain Account
+T1087.003|Email Account
+T1087.004|Cloud Account
+T1090|Proxy
+T1090.001|Internal Proxy
+T1090.002|External Proxy
+T1090.003|Multi-hop Proxy
+T1090.004|Domain Fronting
+T1091|Replication Through Removable Media
+T1092|Communication Through Removable Media
+T1095|Non-Application Layer Protocol
+T1098|Account Manipulation
+T1098.001|Additional Cloud Credentials
+T1098.002|Additional Email Delegate Permissions
+T1098.003|Additional Cloud Roles
+T1098.004|SSH Authorized Keys
+T1098.005|Device Registration
+T1098.006|Additional Container Cluster Roles
+T1098.007|Additional Local or Domain Groups
+T1102|Web Service
+T1102.001|Dead Drop Resolver
+T1102.002|Bidirectional Communication
+T1102.003|One-Way Communication
+T1104|Multi-Stage Channels
+T1105|Ingress Tool Transfer
+T1106|Native API
+T1110|Brute Force
+T1110.001|Password Guessing
+T1110.002|Password Cracking
+T1110.003|Password Spraying
+T1110.004|Credential Stuffing
+T1111|Multi-Factor Authentication Interception
+T1112|Modify Registry
+T1113|Screen Capture
+T1114|Email Collection
+T1114.001|Local Email Collection
+T1114.002|Remote Email Collection
+T1114.003|Email Forwarding Rule
+T1115|Clipboard Data
+T1119|Automated Collection
+T1120|Peripheral Device Discovery
+T1123|Audio Capture
+T1124|System Time Discovery
+T1125|Video Capture
+T1127|Trusted Developer Utilities Proxy Execution
+T1127.001|MSBuild
+T1127.002|ClickOnce
+T1127.003|JamPlus
+T1129|Shared Modules
+T1132|Data Encoding
+T1132.001|Standard Encoding
+T1132.002|Non-Standard Encoding
+T1133|External Remote Services
+T1134|Access Token Manipulation
+T1134.001|Token Impersonation/Theft
+T1134.002|Create Process with Token
+T1134.003|Make and Impersonate Token
+T1134.004|Parent PID Spoofing
+T1134.005|SID-History Injection
+T1135|Network Share Discovery
+T1136|Create Account
+T1136.001|Local Account
+T1136.002|Domain Account
+T1136.003|Cloud Account
+T1137|Office Application Startup
+T1137.001|Office Template Macros
+T1137.002|Office Test
+T1137.003|Outlook Forms
+T1137.004|Outlook Home Page
+T1137.005|Outlook Rules
+T1137.006|Add-ins
+T1140|Deobfuscate/Decode Files or Information
+T1176|Software Extensions
+T1176.001|Browser Extensions
+T1176.002|IDE Extensions
+T1185|Browser Session Hijacking
+T1187|Forced Authentication
+T1189|Drive-by Compromise
+T1190|Exploit Public-Facing Application
+T1195|Supply Chain Compromise
+T1195.001|Compromise Software Dependencies and Development Tools
+T1195.002|Compromise Software Supply Chain
+T1195.003|Compromise Hardware Supply Chain
+T1197|BITS Jobs
+T1199|Trusted Relationship
+T1200|Hardware Additions
+T1201|Password Policy Discovery
+T1202|Indirect Command Execution
+T1203|Exploitation for Client Execution
+T1204|User Execution
+T1204.001|Malicious Link
+T1204.002|Malicious File
+T1204.003|Malicious Image
+T1204.004|Malicious Copy and Paste
+T1204.005|Malicious Library
+T1205|Traffic Signaling
+T1205.001|Port Knocking
+T1205.002|Socket Filters
+T1207|Rogue Domain Controller
+T1210|Exploitation of Remote Services
+T1211|Exploitation for Stealth
+T1212|Exploitation for Credential Access
+T1213|Data from Information Repositories
+T1213.001|Confluence
+T1213.002|Sharepoint
+T1213.003|Code Repositories
+T1213.004|Customer Relationship Management Software
+T1213.005|Messaging Applications
+T1213.006|Databases
+T1216|System Script Proxy Execution
+T1216.001|PubPrn
+T1216.002|SyncAppvPublishingServer
+T1217|Browser Information Discovery
+T1218|System Binary Proxy Execution
+T1218.001|Compiled HTML File
+T1218.002|Control Panel
+T1218.003|CMSTP
+T1218.004|InstallUtil
+T1218.005|Mshta
+T1218.007|Msiexec
+T1218.008|Odbcconf
+T1218.009|Regsvcs/Regasm
+T1218.010|Regsvr32
+T1218.011|Rundll32
+T1218.012|Verclsid
+T1218.013|Mavinject
+T1218.014|MMC
+T1218.015|Electron Applications
+T1219|Remote Access Tools
+T1219.001|IDE Tunneling
+T1219.002|Remote Desktop Software
+T1219.003|Remote Access Hardware
+T1220|XSL Script Processing
+T1221|Template Injection
+T1222|File and Directory Permissions Modification
+T1222.001|Windows Permissions
+T1222.002|Linux and Mac Permissions
+T1480|Execution Guardrails
+T1480.001|Environmental Keying
+T1480.002|Mutual Exclusion
+T1482|Domain Trust Discovery
+T1484|Domain or Tenant Policy Modification
+T1484.001|Group Policy Modification
+T1484.002|Trust Modification
+T1485|Data Destruction
+T1485.001|Lifecycle-Triggered Deletion
+T1486|Data Encrypted for Impact
+T1489|Service Stop
+T1490|Inhibit System Recovery
+T1491|Defacement
+T1491.001|Internal Defacement
+T1491.002|External Defacement
+T1495|Firmware Corruption
+T1496|Resource Hijacking
+T1496.001|Compute Hijacking
+T1496.002|Bandwidth Hijacking
+T1496.003|SMS Pumping
+T1496.004|Cloud Service Hijacking
+T1497|Virtualization/Sandbox Evasion
+T1497.001|System Checks
+T1497.002|User Activity Based Checks
+T1497.003|Time Based Checks
+T1498|Network Denial of Service
+T1498.001|Direct Network Flood
+T1498.002|Reflection Amplification
+T1499|Endpoint Denial of Service
+T1499.001|OS Exhaustion Flood
+T1499.002|Service Exhaustion Flood
+T1499.003|Application Exhaustion Flood
+T1499.004|Application or System Exploitation
+T1505|Server Software Component
+T1505.001|SQL Stored Procedures
+T1505.002|Transport Agent
+T1505.003|Web Shell
+T1505.004|IIS Components
+T1505.005|Terminal Services DLL
+T1505.006|vSphere Installation Bundles
+T1518|Software Discovery
+T1518.001|Security Software Discovery
+T1518.002|Backup Software Discovery
+T1525|Implant Internal Image
+T1526|Cloud Service Discovery
+T1528|Steal Application Access Token
+T1529|System Shutdown/Reboot
+T1530|Data from Cloud Storage
+T1531|Account Access Removal
+T1534|Internal Spearphishing
+T1535|Unused/Unsupported Cloud Regions
+T1537|Transfer Data to Cloud Account
+T1538|Cloud Service Dashboard
+T1539|Steal Web Session Cookie
+T1542|Pre-OS Boot
+T1542.001|System Firmware
+T1542.002|Component Firmware
+T1542.003|Bootkit
+T1542.004|ROMMONkit
+T1542.005|TFTP Boot
+T1543|Create or Modify System Process
+T1543.001|Launch Agent
+T1543.002|Systemd Service
+T1543.003|Windows Service
+T1543.004|Launch Daemon
+T1543.005|Container Service
+T1546|Event Triggered Execution
+T1546.001|Change Default File Association
+T1546.002|Screensaver
+T1546.003|Windows Management Instrumentation Event Subscription
+T1546.004|Unix Shell Configuration Modification
+T1546.005|Trap
+T1546.006|LC_LOAD_DYLIB Addition
+T1546.007|Netsh Helper DLL
+T1546.008|Accessibility Features
+T1546.009|AppCert DLLs
+T1546.010|AppInit DLLs
+T1546.011|Application Shimming
+T1546.012|Image File Execution Options Injection
+T1546.013|PowerShell Profile
+T1546.014|Emond
+T1546.015|Component Object Model Hijacking
+T1546.016|Installer Packages
+T1546.017|Udev Rules
+T1546.018|Python Startup Hooks
+T1547|Boot or Logon Autostart Execution
+T1547.001|Registry Run Keys / Startup Folder
+T1547.002|Authentication Package
+T1547.003|Time Providers
+T1547.004|Winlogon Helper DLL
+T1547.005|Security Support Provider
+T1547.006|Kernel Modules and Extensions
+T1547.007|Re-opened Applications
+T1547.008|LSASS Driver
+T1547.009|Shortcut Modification
+T1547.010|Port Monitors
+T1547.012|Print Processors
+T1547.013|XDG Autostart Entries
+T1547.014|Active Setup
+T1547.015|Login Items
+T1548|Abuse Elevation Control Mechanism
+T1548.001|Setuid and Setgid
+T1548.002|Bypass User Account Control
+T1548.003|Sudo and Sudo Caching
+T1548.004|Elevated Execution with Prompt
+T1548.005|Temporary Elevated Cloud Access
+T1548.006|TCC Manipulation
+T1550|Use Alternate Authentication Material
+T1550.001|Application Access Token
+T1550.002|Pass the Hash
+T1550.003|Pass the Ticket
+T1550.004|Web Session Cookie
+T1552|Unsecured Credentials
+T1552.001|Credentials In Files
+T1552.002|Credentials in Registry
+T1552.003|Shell History
+T1552.004|Private Keys
+T1552.005|Cloud Instance Metadata API
+T1552.006|Group Policy Preferences
+T1552.007|Container API
+T1552.008|Chat Messages
+T1553|Subvert Trust Controls
+T1553.001|Gatekeeper Bypass
+T1553.002|Code Signing
+T1553.003|SIP and Trust Provider Hijacking
+T1553.004|Install Root Certificate
+T1553.005|Mark-of-the-Web Bypass
+T1553.006|Code Signing Policy Modification
+T1554|Compromise Host Software Binary
+T1555|Credentials from Password Stores
+T1555.001|Keychain
+T1555.002|Securityd Memory
+T1555.003|Credentials from Web Browsers
+T1555.004|Windows Credential Manager
+T1555.005|Password Managers
+T1555.006|Cloud Secrets Management Stores
+T1556|Modify Authentication Process
+T1556.001|Domain Controller Authentication
+T1556.002|Password Filter DLL
+T1556.003|Pluggable Authentication Modules
+T1556.004|Network Device Authentication
+T1556.005|Reversible Encryption
+T1556.006|Multi-Factor Authentication
+T1556.007|Hybrid Identity
+T1556.008|Network Provider DLL
+T1556.009|Conditional Access Policies
+T1557|Adversary-in-the-Middle
+T1557.001|Name Resolution Poisoning and SMB Relay
+T1557.002|ARP Cache Poisoning
+T1557.003|DHCP Spoofing
+T1557.004|Evil Twin
+T1558|Steal or Forge Kerberos Tickets
+T1558.001|Golden Ticket
+T1558.002|Silver Ticket
+T1558.003|Kerberoasting
+T1558.004|AS-REP Roasting
+T1558.005|Ccache Files
+T1559|Inter-Process Communication
+T1559.001|Component Object Model
+T1559.002|Dynamic Data Exchange
+T1559.003|XPC Services
+T1560|Archive Collected Data
+T1560.001|Archive via Utility
+T1560.002|Archive via Library
+T1560.003|Archive via Custom Method
+T1561|Disk Wipe
+T1561.001|Disk Content Wipe
+T1561.002|Disk Structure Wipe
+T1563|Remote Service Session Hijacking
+T1563.001|SSH Hijacking
+T1563.002|RDP Hijacking
+T1564|Hide Artifacts
+T1564.001|Hidden Files and Directories
+T1564.002|Hidden Users
+T1564.003|Hidden Window
+T1564.004|NTFS File Attributes
+T1564.005|Hidden File System
+T1564.006|Run Virtual Instance
+T1564.007|VBA Stomping
+T1564.008|Email Hiding Rules
+T1564.009|Resource Forking
+T1564.010|Process Argument Spoofing
+T1564.011|Ignore Process Interrupts
+T1564.012|File/Path Exclusions
+T1564.013|Bind Mounts
+T1564.014|Extended Attributes
+T1565|Data Manipulation
+T1565.001|Stored Data Manipulation
+T1565.002|Transmitted Data Manipulation
+T1565.003|Runtime Data Manipulation
+T1566|Phishing
+T1566.001|Spearphishing Attachment
+T1566.002|Spearphishing Link
+T1566.003|Spearphishing via Service
+T1566.004|Spearphishing Voice
+T1567|Exfiltration Over Web Service
+T1567.001|Exfiltration to Code Repository
+T1567.002|Exfiltration to Cloud Storage
+T1567.003|Exfiltration to Text Storage Sites
+T1567.004|Exfiltration Over Webhook
+T1568|Dynamic Resolution
+T1568.001|Fast Flux DNS
+T1568.002|Domain Generation Algorithms
+T1568.003|DNS Calculation
+T1569|System Services
+T1569.001|Launchctl
+T1569.002|Service Execution
+T1569.003|Systemctl
+T1570|Lateral Tool Transfer
+T1571|Non-Standard Port
+T1572|Protocol Tunneling
+T1573|Encrypted Channel
+T1573.001|Symmetric Cryptography
+T1573.002|Asymmetric Cryptography
+T1574|Hijack Execution Flow
+T1574.001|DLL
+T1574.004|Dylib Hijacking
+T1574.005|Executable Installer File Permissions Weakness
+T1574.006|Dynamic Linker Hijacking
+T1574.007|Path Interception by PATH Environment Variable
+T1574.008|Path Interception by Search Order Hijacking
+T1574.009|Path Interception by Unquoted Path
+T1574.010|Services File Permissions Weakness
+T1574.011|Services Registry Permissions Weakness
+T1574.012|COR_PROFILER
+T1574.013|KernelCallbackTable
+T1574.014|AppDomainManager
+T1578|Modify Cloud Compute Infrastructure
+T1578.001|Create Snapshot
+T1578.002|Create Cloud Instance
+T1578.003|Delete Cloud Instance
+T1578.004|Revert Cloud Instance
+T1578.005|Modify Cloud Compute Configurations
+T1580|Cloud Infrastructure Discovery
+T1583|Acquire Infrastructure
+T1583.001|Domains
+T1583.002|DNS Server
+T1583.003|Virtual Private Server
+T1583.004|Server
+T1583.005|Botnet
+T1583.006|Web Services
+T1583.007|Serverless
+T1583.008|Malvertising
+T1584|Compromise Infrastructure
+T1584.001|Domains
+T1584.002|DNS Server
+T1584.003|Virtual Private Server
+T1584.004|Server
+T1584.005|Botnet
+T1584.006|Web Services
+T1584.007|Serverless
+T1584.008|Network Devices
+T1585|Establish Accounts
+T1585.001|Social Media Accounts
+T1585.002|Email Accounts
+T1585.003|Cloud Accounts
+T1586|Compromise Accounts
+T1586.001|Social Media Accounts
+T1586.002|Email Accounts
+T1586.003|Cloud Accounts
+T1587|Develop Capabilities
+T1587.001|Malware
+T1587.002|Code Signing Certificates
+T1587.003|Digital Certificates
+T1587.004|Exploits
+T1588|Obtain Capabilities
+T1588.001|Malware
+T1588.002|Tool
+T1588.003|Code Signing Certificates
+T1588.004|Digital Certificates
+T1588.005|Exploits
+T1588.006|Vulnerabilities
+T1588.007|Artificial Intelligence
+T1589|Gather Victim Identity Information
+T1589.001|Credentials
+T1589.002|Email Addresses
+T1589.003|Employee Names
+T1590|Gather Victim Network Information
+T1590.001|Domain Properties
+T1590.002|DNS
+T1590.003|Network Trust Dependencies
+T1590.004|Network Topology
+T1590.005|IP Addresses
+T1590.006|Network Security Appliances
+T1591|Gather Victim Org Information
+T1591.001|Determine Physical Locations
+T1591.002|Business Relationships
+T1591.003|Identify Business Tempo
+T1591.004|Identify Roles
+T1592|Gather Victim Host Information
+T1592.001|Hardware
+T1592.002|Software
+T1592.003|Firmware
+T1592.004|Client Configurations
+T1593|Search Open Websites/Domains
+T1593.001|Social Media
+T1593.002|Search Engines
+T1593.003|Code Repositories
+T1594|Search Victim-Owned Websites
+T1595|Active Scanning
+T1595.001|Scanning IP Blocks
+T1595.002|Vulnerability Scanning
+T1595.003|Wordlist Scanning
+T1596|Search Open Technical Databases
+T1596.001|DNS/Passive DNS
+T1596.002|WHOIS
+T1596.003|Digital Certificates
+T1596.004|CDNs
+T1596.005|Scan Databases
+T1597|Search Closed Sources
+T1597.001|Threat Intel Vendors
+T1597.002|Purchase Technical Data
+T1598|Phishing for Information
+T1598.001|Spearphishing Service
+T1598.002|Spearphishing Attachment
+T1598.003|Spearphishing Link
+T1598.004|Spearphishing Voice
+T1599|Network Boundary Bridging
+T1599.001|Network Address Translation Traversal
+T1600|Weaken Encryption
+T1600.001|Reduce Key Space
+T1600.002|Disable Crypto Hardware
+T1601|Modify System Image
+T1601.001|Patch System Image
+T1601.002|Downgrade System Image
+T1602|Data from Configuration Repository
+T1602.001|SNMP (MIB Dump)
+T1602.002|Network Device Configuration Dump
+T1606|Forge Web Credentials
+T1606.001|Web Cookies
+T1606.002|SAML Tokens
+T1608|Stage Capabilities
+T1608.001|Upload Malware
+T1608.002|Upload Tool
+T1608.003|Install Digital Certificate
+T1608.004|Drive-by Target
+T1608.005|Link Target
+T1608.006|SEO Poisoning
+T1608.007|AI Result Poisoning
+T1609|Container Administration Command
+T1610|Deploy Container
+T1611|Escape to Host
+T1612|Build Image on Host
+T1613|Container and Resource Discovery
+T1614|System Location Discovery
+T1614.001|System Language Discovery
+T1615|Group Policy Discovery
+T1619|Cloud Storage Object Discovery
+T1620|Reflective Code Loading
+T1621|Multi-Factor Authentication Request Generation
+T1622|Debugger Evasion
+T1647|Plist File Modification
+T1648|Serverless Execution
+T1649|Steal or Forge Authentication Certificates
+T1650|Acquire Access
+T1651|Cloud Administration Command
+T1652|Device Driver Discovery
+T1653|Power Settings
+T1654|Log Enumeration
+T1657|Financial Theft
+T1659|Content Injection
+T1665|Hide Infrastructure
+T1666|Modify Cloud Resource Hierarchy
+T1667|Email Bombing
+T1668|Exclusive Control
+T1669|Wi-Fi Networks
+T1671|Cloud Application Integration
+T1673|Virtual Machine Discovery
+T1674|Input Injection
+T1675|ESXi Administration Command
+T1677|Poisoned Pipeline Execution
+T1678|Delay Execution
+T1679|Selective Exclusion
+T1680|Local Storage Discovery
+T1681|Search Threat Vendor Data
+T1682|Query Public AI Services
+T1683|Generate Content
+T1683.001|Written Content
+T1683.002|Audio-Visual Content
+T1684|Social Engineering
+T1684.001|Impersonation
+T1684.002|Email Spoofing
+T1685|Disable or Modify Tools
+T1685.001|Disable or Modify Windows Event Log
+T1685.002|Disable or Modify Cloud Log
+T1685.003|Modify or Spoof Tool UI
+T1685.004|Disable or Modify Linux Audit System Log
+T1685.005|Clear Windows Event Logs
+T1685.006|Clear Linux or Mac System Logs
+T1685.007|Impair Autonomous Defenses
+T1686|Disable or Modify System Firewall
+T1686.001|Cloud Firewall
+T1686.002|Network Device Firewall
+T1686.003|Windows Host Firewall
+T1687|Exploitation for Defense Impairment
+T1688|Safe Mode Boot
+T1689|Downgrade Attack
+T1690|Prevent Command History Logging
+T1696|Anti-Automation Evasion
+T1696.001|Automate CAPTCHA Completion
+T1696.002|Avoid CAPTCHA
+T1697|Steal Application Specific Passwords
+T1698|Indirect Prompt Injection
+T1699|Direct Prompt Injection
+T1700|AI-Enabled Exfiltration
+"""
+#: `id|replacing id (empty when none)|last official name`, one revoked or deprecated id per line.
+GUARDIAN_ATTACK_RETIRED_TEXT = """\
+T1002|T1560|Data Compressed
+T1004|T1547.004|Winlogon Helper DLL
+T1009|T1027.001|Binary Padding
+T1013|T1547.010|Port Monitors
+T1015|T1546.008|Accessibility Features
+T1017|T1072|Application Deployment Software
+T1019|T1542.001|System Firmware
+T1022|T1560|Data Encrypted
+T1023|T1547.009|Shortcut Modification
+T1024|T1573|Custom Cryptographic Protocol
+T1026||Multiband Communication
+T1028|T1021.006|Windows Remote Management
+T1031|T1543.003|Modify Existing Service
+T1032|T1573|Standard Cryptographic Protocol
+T1034||Path Interception
+T1035|T1569.002|Service Execution
+T1038|T1574.001|DLL Search Order Hijacking
+T1042|T1546.001|Change Default File Association
+T1043||Commonly Used Port
+T1044|T1574.010|File System Permissions Weakness
+T1045|T1027.002|Software Packing
+T1050|T1543.003|New Service
+T1051||Shared Webroot
+T1053.001|T1053.002|At (Linux)
+T1053.004||Launchd
+T1054|T1685|Indicator Blocking
+T1058|T1574.011|Service Registry Permissions Weakness
+T1060|T1547.001|Registry Run Keys / Startup Folder
+T1061||Graphical User Interface
+T1062||Hypervisor
+T1063|T1518.001|Security Software Discovery
+T1064||Scripting
+T1065|T1571|Uncommonly Used Port
+T1066|T1027.005|Indicator Removal from Tools
+T1067|T1542.003|Bootkit
+T1070.001|T1685.005|Clear Windows Event Logs
+T1070.002|T1685.006|Clear Linux or Mac System Logs
+T1073|T1574.001|DLL Side-Loading
+T1075|T1550.002|Pass the Hash
+T1076|T1021.001|Remote Desktop Protocol
+T1077|T1021.002|Windows Admin Shares
+T1079|T1573|Multilayer Encryption
+T1081|T1552.001|Credentials in Files
+T1084|T1546.003|Windows Management Instrumentation Event Subscription
+T1085|T1218.011|Rundll32
+T1086|T1059.001|PowerShell
+T1088|T1548.002|Bypass User Account Control
+T1089|T1685|Disabling Security Tools
+T1093|T1055.012|Process Hollowing
+T1094|T1095|Custom Command and Control Protocol
+T1096|T1564.004|NTFS File Attributes
+T1097|T1550.003|Pass the Ticket
+T1099|T1070.006|Timestomp
+T1100|T1505.003|Web Shell
+T1101|T1547.005|Security Support Provider
+T1103|T1546.010|AppInit DLLs
+T1107|T1070.004|File Deletion
+T1108||Redundant Access
+T1109|T1542.002|Component Firmware
+T1116|T1553.002|Code Signing
+T1117|T1218.010|Regsvr32
+T1118|T1218.004|InstallUtil
+T1121|T1218.009|Regsvcs/Regasm
+T1122|T1546.015|Component Object Model Hijacking
+T1126|T1070.005|Network Share Connection Removal
+T1128|T1546.007|Netsh Helper DLL
+T1130|T1553.004|Install Root Certificate
+T1131|T1547.002|Authentication Package
+T1138|T1546.011|Application Shimming
+T1139|T1552.003|Bash History
+T1141|T1056.002|Input Prompt
+T1142|T1555.001|Keychain
+T1143|T1564.003|Hidden Window
+T1144|T1553.001|Gatekeeper Bypass
+T1145|T1552.004|Private Keys
+T1146|T1070.003|Clear Command History
+T1147|T1564.002|Hidden Users
+T1148|T1690|HISTCONTROL
+T1149||LC_MAIN Hijacking
+T1150|T1647|Plist Modification
+T1151|T1036.006|Space after Filename
+T1152|T1569.001|Launchctl
+T1153||Source
+T1154|T1546.005|Trap
+T1155|T1059.002|AppleScript
+T1156|T1546.004|Malicious Shell Modification
+T1157|T1574.004|Dylib Hijacking
+T1158|T1564.001|Hidden Files and Directories
+T1159|T1543.001|Launch Agent
+T1160|T1543.004|Launch Daemon
+T1161|T1546.006|LC_LOAD_DYLIB Addition
+T1162|T1647|Login Item
+T1163|T1037.004|Rc.common
+T1164|T1547.007|Re-opened Applications
+T1165|T1037.005|Startup Items
+T1166|T1548.001|Setuid and Setgid
+T1167|T1555.002|Securityd Memory
+T1168|T1053|Local Job Scheduling
+T1169|T1548.003|Sudo
+T1170|T1218.005|Mshta
+T1171|T1557.001|LLMNR/NBT-NS Poisoning and Relay
+T1172|T1090.004|Domain Fronting
+T1173|T1559.002|Dynamic Data Exchange
+T1174|T1556.002|Password Filter DLL
+T1175||Component Object Model and Distributed COM
+T1177|T1547.008|LSASS Driver
+T1178|T1134.005|SID-History Injection
+T1179|T1056.004|Hooking
+T1180|T1546.002|Screensaver
+T1181|T1055.011|Extra Window Memory Injection
+T1182|T1546.009|AppCert DLLs
+T1183|T1546.012|Image File Execution Options Injection
+T1184|T1563.001|SSH Hijacking
+T1186|T1055.013|Process Doppelg\u00e4nging
+T1188|T1090.003|Multi-hop Proxy
+T1191|T1218.003|CMSTP
+T1192|T1566.002|Spearphishing Link
+T1193|T1566.001|Spearphishing Attachment
+T1194|T1566.003|Spearphishing via Service
+T1196|T1218.002|Control Panel Items
+T1198|T1553.003|SIP and Trust Provider Hijacking
+T1206|T1548.003|Sudo Caching
+T1208|T1558.003|Kerberoasting
+T1209|T1547.003|Time Providers
+T1214|T1552.002|Credentials in Registry
+T1215|T1547.006|Kernel Modules and Extensions
+T1223|T1218.001|Compiled HTML File
+T1483|T1568.002|Domain Generation Algorithms
+T1487|T1561.002|Disk Structure Wipe
+T1488|T1561.001|Disk Content Wipe
+T1492|T1565.001|Stored Data Manipulation
+T1493|T1565.002|Transmitted Data Manipulation
+T1494|T1565.003|Runtime Data Manipulation
+T1500|T1027.004|Compile After Delivery
+T1501|T1543.002|Systemd Service
+T1502|T1134.004|Parent PID Spoofing
+T1503|T1555.003|Credentials from Web Browsers
+T1504|T1546.013|PowerShell Profile
+T1506|T1550.004|Web Session Cookie
+T1514|T1548.004|Elevated Execution with Prompt
+T1519|T1546.014|Emond
+T1522|T1552.005|Cloud Instance Metadata API
+T1527|T1550.001|Application Access Token
+T1536|T1578.004|Revert Cloud Instance
+T1547.011|T1647|Plist Modification
+T1562|T1685|Impair Defenses
+T1562.001|T1685|Disable or Modify Tools
+T1562.002|T1685.001|Disable Windows Event Logging
+T1562.003|T1690|Impair Command History Logging
+T1562.004|T1686|Disable or Modify System Firewall
+T1562.006|T1685|Indicator Blocking
+T1562.007|T1686.001|Disable or Modify Cloud Firewall
+T1562.008|T1685.002|Disable or Modify Cloud Logs
+T1562.009|T1688|Safe Mode Boot
+T1562.010|T1689|Downgrade Attack
+T1562.011|T1685.003|Spoof Security Alerting
+T1562.012|T1685.004|Disable or Modify Linux Audit System
+T1562.013|T1686.002|Disable or Modify Network Device Firewall
+T1574.002|T1574.001|DLL Side-Loading
+T1656|T1684.001|Impersonation
+T1672|T1684.002|Email Spoofing
+"""
+#: `id|tactics` for each current technique whose name another current technique also carries.
+GUARDIAN_ATTACK_SHARED_NAME_TACTICS_TEXT = """\
+T1001.002|command-and-control
+T1027.003|stealth
+T1071.004|command-and-control
+T1078.004|initial-access,persistence,privilege-escalation,stealth
+T1087.001|discovery
+T1087.002|discovery
+T1087.004|discovery
+T1136.001|persistence
+T1136.002|persistence
+T1136.003|persistence
+T1213.003|collection
+T1566.001|initial-access
+T1566.002|initial-access
+T1566.004|initial-access
+T1583.001|resource-development
+T1583.002|resource-development
+T1583.003|resource-development
+T1583.004|resource-development
+T1583.005|resource-development
+T1583.006|resource-development
+T1583.007|resource-development
+T1584.001|resource-development
+T1584.002|resource-development
+T1584.003|resource-development
+T1584.004|resource-development
+T1584.005|resource-development
+T1584.006|resource-development
+T1584.007|resource-development
+T1585.001|resource-development
+T1585.002|resource-development
+T1585.003|resource-development
+T1586.001|resource-development
+T1586.002|resource-development
+T1586.003|resource-development
+T1587.001|resource-development
+T1587.002|resource-development
+T1587.003|resource-development
+T1587.004|resource-development
+T1588.001|resource-development
+T1588.003|resource-development
+T1588.004|resource-development
+T1588.005|resource-development
+T1590.002|reconnaissance
+T1593.003|reconnaissance
+T1596.003|reconnaissance
+T1598.002|reconnaissance
+T1598.003|reconnaissance
+T1598.004|reconnaissance
+"""
+# </ATTACK_TABLE>
+
+
 # --- small helpers -----------------------------------------------------------------------------------------------
 
 def guardian_report_clip(value, limit):
@@ -2945,6 +3904,31 @@ def guardian_report_clip(value, limit):
         return ""
     text = " ".join(str(value).split())
     return text if len(text) <= limit else text[:max(limit - 1, 0)] + "…"
+
+
+#: Text that tool results and the model supply, shown in a War Room note: a bare URL, a `www.` host or an email address would be
+#: made clickable, so each is defanged (`hxxp`, `[.]` in the host, `[@]`) before it is shown.
+GUARDIAN_REPORT_URL_PATTERN = re.compile(r"(?i)\b(?:https?|ftps?|sftp)://[^\s<>\"']+")
+GUARDIAN_REPORT_WWW_PATTERN = re.compile(r"(?i)(?<![\w.@])www\.[^\s<>\"']+")
+GUARDIAN_REPORT_EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+
+def guardian_report_defang(text):
+    """``text`` with every URL, `www.` host and email address made unclickable. Pure."""
+    text = str(text if text is not None else "")
+
+    def url(match):
+        value = re.sub(r"(?i)^(h)tt(ps?)://", lambda m: m.group(1) + "xx" + m.group(2) + "://", match.group(0))
+        value = re.sub(r"(?i)^(f|sf)t(p)s?://", lambda m: m.group(0).replace("t", "x", 1).replace("T", "x", 1), value)
+        return value.replace(".", "[.]")
+
+    def mail(match):
+        local, _at, host = match.group(0).partition("@")
+        return local + "[@]" + host.replace(".", "[.]")
+
+    text = GUARDIAN_REPORT_URL_PATTERN.sub(url, text)
+    text = GUARDIAN_REPORT_WWW_PATTERN.sub(lambda m: m.group(0).replace(".", "[.]"), text)
+    return GUARDIAN_REPORT_EMAIL_PATTERN.sub(mail, text)
 
 
 def guardian_report_enum(value, allowed, default):
@@ -2993,6 +3977,359 @@ def guardian_report_technique(value):
 
 def guardian_report_iso_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- ATT&CK validation ---------------------------------------------------------------------------------------------
+#
+# The model names techniques from memory, and its memory is of an older matrix: it still writes T1086 for PowerShell
+# (retired, now T1059.001) and pairs a sub-technique number with the wrong name. The report is checked against MITRE's own
+# table (above) before it is stored. The rules, for each technique id the report holds:
+#
+# - a current id whose name matches (ignoring case and punctuation) is kept, with the official name;
+# - a revoked id is replaced by the technique that replaced it;
+# - an id and a name that disagree: when the name is exactly the official name of another technique, the name wins (a
+#   name shared by several techniques is told apart by the id's parent technique, then by the tactic);
+# - an unknown or retired id takes the id of a matching name, else loses the id and keeps its text;
+# - anything else is left alone: a defensible but weaker choice (T1020 where T1567.002 fits better) is not second-guessed.
+#
+# Only the attack chain carries a name beside the id. The timeline and the process tree carry ids alone, so they follow the
+# attack chain's corrections and then the table; free text (headline, evidence, events, findings, actions, gaps) only has
+# a replaced id swapped in place. Every change goes into `attack_corrections` as `{given, used, reason}`.
+
+GUARDIAN_ATTACK_ID_IN_TEXT = re.compile(r"(?<![A-Za-z0-9.])T\d{4}(?:\.\d{3})?(?![A-Za-z0-9]|\.\d)")
+GUARDIAN_ATTACK_TEXT_PATHS = (("headline",), ("attack", "evidence"), ("timeline", "event"), ("findings", "text"),
+                              ("actions", "action"), ("gaps",))
+
+
+def guardian_attack_rows(text, width):
+    return [line.split("|", width - 1) for line in text.splitlines() if line.strip()]
+
+
+GUARDIAN_ATTACK_TECHNIQUES = {row[0]: row[1] for row in guardian_attack_rows(GUARDIAN_ATTACK_CURRENT_TEXT, 2)}
+#: Revoked or deprecated id -> (id that replaced it or "", its last official name).
+GUARDIAN_ATTACK_RETIRED = {row[0]: (row[1], row[2]) for row in guardian_attack_rows(GUARDIAN_ATTACK_RETIRED_TEXT, 3)}
+GUARDIAN_ATTACK_SHARED_TACTICS = {row[0]: frozenset(row[1].split(",")) for row in
+                                  guardian_attack_rows(GUARDIAN_ATTACK_SHARED_NAME_TACTICS_TEXT, 2)}
+
+
+def guardian_attack_name_key(text):
+    """A name as compared: accents, case, punctuation and any technique id inside it removed."""
+    import unicodedata
+    plain = unicodedata.normalize("NFKD", GUARDIAN_ATTACK_ID_IN_TEXT.sub(" ", str(text or ""))).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", plain.lower()).strip()
+
+
+def guardian_attack_build_index():
+    """Name key -> the current ids with that name. A sub-technique answers to its own name ("PowerShell") and to the long
+    form ("Command and Scripting Interpreter: PowerShell")."""
+    index = {}
+    for attack_id, name in GUARDIAN_ATTACK_TECHNIQUES.items():
+        keys = {guardian_attack_name_key(name)}
+        parent = GUARDIAN_ATTACK_TECHNIQUES.get(attack_id.split(".")[0]) if "." in attack_id else None
+        if parent:
+            keys.add(guardian_attack_name_key(parent + " " + name))
+        for key in keys:
+            index.setdefault(key, []).append(attack_id)
+    return index
+
+
+GUARDIAN_ATTACK_NAME_INDEX = guardian_attack_build_index()
+
+
+def guardian_attack_pick(candidates, given, tactic):
+    """The one candidate that fits, or ``None`` when the name is shared and nothing tells the candidates apart: the id's
+    own parent technique first, then the tactic."""
+    if len(candidates) == 1:
+        return candidates[0]
+    parent = given.split(".")[0] if given else ""
+    same = [attack_id for attack_id in candidates if parent and attack_id.split(".")[0] == parent]
+    if len(same) == 1:
+        return same[0]
+    slug = re.sub(r"[^a-z]+", "-", str(tactic or "").lower()).strip("-")
+    fitting = [attack_id for attack_id in (same or candidates) if slug and slug in GUARDIAN_ATTACK_SHARED_TACTICS.get(attack_id, ())]
+    return fitting[0] if len(fitting) == 1 else None
+
+
+def guardian_attack_resolve(given, name="", tactic=""):
+    """``(id, name, reason)`` for a technique id and the name written beside it (``""`` when there is none). ``reason`` is
+    empty when nothing needed changing; an empty ``id`` means the id was dropped. Pure: it reads the table above."""
+    given = given.strip().upper() if isinstance(given, str) else ""
+    name = name if isinstance(name, str) else ""
+    if not given:
+        return "", name, ""
+    key = guardian_attack_name_key(name)
+    matches = GUARDIAN_ATTACK_NAME_INDEX.get(key, []) if key else []
+    official = GUARDIAN_ATTACK_TECHNIQUES
+
+    def other_by_name():
+        return guardian_attack_pick(matches, given, tactic) if matches else None
+
+    if given in official:
+        parent = given.split(".")[0]
+        if not key or given in matches or (parent != given and parent in matches):
+            # an id with no name, an id that agrees, or a sub-technique under the technique the name gives
+            return given, official[given] if given in matches else name, ""
+        other = other_by_name()
+        return (other, official[other], "name_overrides_id") if other else (given, name, "")
+    if given in GUARDIAN_ATTACK_RETIRED:
+        replacement, old_name = GUARDIAN_ATTACK_RETIRED[given]
+        if replacement:
+            if not key or replacement in matches or key in (guardian_attack_name_key(old_name), guardian_attack_name_key(official[replacement])):
+                return replacement, official[replacement] if key else name, "revoked"
+            other = other_by_name()
+            return (other, official[other], "name_overrides_id") if other else (replacement, name, "revoked")
+        other = other_by_name()
+        return (other, official[other], "retired_id_name_match") if other else ("", name, "retired_id_removed")
+    other = other_by_name()
+    return (other, official[other], "unknown_id_name_match") if other else ("", name, "unknown_id_removed")
+
+
+def guardian_report_tech_fields(value):
+    """The cleaned id of a ``tech`` value, plus the text as given when it is not an id at all (``tech_given``, consumed by
+    `guardian_report_validate_attack`)."""
+    raw = guardian_report_clip(value, GUARDIAN_REPORT_LIMITS["tech"])
+    tech = guardian_report_technique(raw)
+    return {"tech": tech, "tech_given": raw} if raw and not tech else {"tech": tech}
+
+
+def guardian_report_validate_attack(report):
+    """Check every technique id of the merged report against the ATT&CK table, in place.
+
+    :return: The corrections, ``[{"given", "used", "reason"}]`` in the order found, each once; ``used`` is empty when the
+        id was dropped.
+    """
+    corrections = []
+
+    def note(given, used, reason):
+        entry = {"given": given, "used": used, "reason": reason}
+        if entry not in corrections:
+            corrections.append(entry)
+
+    kept, replaced = set(), {}
+    attack = []
+    for step in guardian_report_items(report.get("attack"), 100):
+        given = step.pop("tech_given", "") or step.get("tech") or ""
+        tech, name, reason = guardian_attack_resolve(given, step.get("name"), step.get("tactic"))
+        if given:
+            step["tech"], step["name"] = tech, guardian_report_clip(name, GUARDIAN_REPORT_LIMITS["name"])
+            if reason:
+                note(given, tech, reason)
+                if tech:
+                    replaced.setdefault(given.upper(), (tech, reason))
+            else:
+                kept.add(given.upper())
+        if step.get("name") or step.get("tech") or step.get("evidence"):
+            attack.append(step)
+    if "attack" in report:
+        report["attack"] = attack
+    follow = {given: used for given, used in replaced.items() if given not in kept}
+
+    for key in ("timeline", "tree"):
+        for item in guardian_report_items(report.get(key), 100):
+            given = item.pop("tech_given", "") or item.get("tech") or ""
+            if not given:
+                continue
+            if given.upper() in follow:
+                tech, reason = follow[given.upper()]
+            else:
+                tech, _name, reason = guardian_attack_resolve(given)
+            item["tech"] = tech
+            if reason:
+                note(given, tech, reason)
+
+    def swap(match):
+        token = match.group(0)
+        if token in follow:
+            used, reason = follow[token]
+        else:
+            used, reason = GUARDIAN_ATTACK_RETIRED.get(token, ("", ""))[0], "revoked"
+        if not used:
+            return token
+        note(token, used, reason)
+        return used
+
+    def walk(node, path):
+        if isinstance(node, list):
+            return [walk(item, path) for item in node]
+        if not path:
+            return GUARDIAN_ATTACK_ID_IN_TEXT.sub(swap, node) if isinstance(node, str) else node
+        if isinstance(node, dict) and path[0] in node:
+            node[path[0]] = walk(node[path[0]], path[1:])
+        return node
+
+    for path in GUARDIAN_ATTACK_TEXT_PATHS:
+        if path[0] in report:
+            walk(report, path)
+    return corrections
+
+
+# --- the verdict's own technique list ------------------------------------------------------------------------------------
+#
+# The investigation's verdict block names techniques too (`Guardian.Loop.verdict.techniques`, and the issue field
+# `guardianattacktechniques` that is written from it), and the page draws them as chips. They are the model's memory as
+# well, so the same table corrects them, with the same rules for an id on its own. The verdict keeps its own convention
+# (a technique, never a sub-technique), so a replaced id is collapsed to its technique; an id that is already valid is left as written.
+
+def guardian_report_technique_list(value):
+    """A verdict's technique ids as a clean list: a list or a comma/space separated string; non-text items are dropped."""
+    items = re.split(r"[,\s]+", value) if isinstance(value, str) else value if isinstance(value, list) else []
+    return [str(item).strip().upper() for item in items if isinstance(item, (str, int)) and str(item).strip()]
+
+
+def guardian_report_fix_technique_list(values, follow):
+    """``(new list, corrections)`` for a verdict's technique ids. `follow` maps an id the attack chain already corrected to
+    ``(id, reason)``. Pure."""
+    corrections, out = [], []
+    for given in guardian_report_technique_list(values):
+        if given in follow:
+            used, reason = follow[given]
+        else:
+            used, _name, reason = guardian_attack_resolve(given)
+        if reason:
+            used = used.split(".")[0] if used else ""
+            corrections.append({"given": given, "used": used, "reason": reason})
+            given = used
+        if given and given not in out:
+            out.append(given)
+    return sorted(out), corrections
+
+
+def guardian_report_follow_map(corrections):
+    """The attack chain's corrections as ``{given: (used, reason)}``, the ones that gave an id a new value."""
+    return {c["given"]: (c["used"], c["reason"]) for c in corrections if c.get("used")}
+
+
+def guardian_report_fix_verdict_techniques(loop, incident, corrections):
+    """What to change in the verdict's technique lists: ``{"loop": {"given", "used"}, "field": {"given", "used"}}`` with an
+    entry only for a list that changes, and the new corrections appended to `corrections`. Pure."""
+    follow = guardian_report_follow_map(corrections)
+    fields = guardian_report_dict(incident.get("CustomFields"))
+    sources = {"loop": guardian_report_dict(loop.get("verdict")).get("techniques"), "field": fields.get("guardianattacktechniques")}
+    change = {}
+    for name, value in sources.items():
+        used, found = guardian_report_fix_technique_list(value, follow)
+        if found:
+            change[name] = {"given": guardian_report_technique_list(value), "used": used}
+            for entry in found:
+                if entry not in corrections:
+                    corrections.append(entry)
+    return change
+
+
+def guardian_report_write_verdict_techniques(change, loop, incident_id):
+    """Write the corrected lists back. ``{name: "written" | "skipped: reason" | "failed: reason"}``. Never raises. The field
+    is not written when the run has issue field writes off (`incident_fields_enabled` false)."""
+    status = {}
+    if "loop" in change:
+        try:
+            guardian_ctx_write("Loop.verdict.techniques", change["loop"]["used"])
+            status["loop"] = "written"
+        except Exception as exc:
+            status["loop"] = "failed: {}".format(guardian_scrub_secrets(str(exc))[:GUARDIAN_REPORT_ERROR_MAX_CHARS])
+    if "field" in change:
+        if loop.get("incident_fields_enabled") is False:
+            status["field"] = "skipped: issue field writes are off for this run"
+        elif not incident_id:
+            status["field"] = "skipped: no incident"
+        else:
+            try:
+                written = guardian_set_incident_fields(incident_id, {"guardianattacktechniques": change["field"]["used"]})
+                failed = isinstance(written, dict) and written.get("ok") is False
+                status["field"] = "failed: {}".format(guardian_scrub_secrets(str(written.get("error")))[:GUARDIAN_REPORT_ERROR_MAX_CHARS]) \
+                    if failed else "written"
+            except Exception as exc:
+                status["field"] = "failed: {}".format(guardian_scrub_secrets(str(exc))[:GUARDIAN_REPORT_ERROR_MAX_CHARS])
+    return status
+
+
+# --- the alert's own times (the timeline's last resort) ----------------------------------------------------------------
+
+GUARDIAN_REPORT_ISO_WITH_ZONE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?\s*(?:Z|[+-]\d{2}(?::?\d{2})?)$", re.I)
+#: A field or label whose name says it holds a time, minus the ones that are about the record, not the alert.
+GUARDIAN_REPORT_ALERT_TIME_KEY = re.compile(
+    r"time|date|occurr|detect|seen|start|begin|first|last|when|logon|login|observed|created|timestamp", re.I)
+GUARDIAN_REPORT_ALERT_TIME_SKIP = re.compile(
+    r"sla|due|modif|updat|clos|remind|next|expir|retention|ttl|queue|schedul|mirror|dbot|guardian", re.I)
+GUARDIAN_REPORT_ALERT_DAYS_BEFORE = 30
+GUARDIAN_REPORT_ALERT_DAYS_AFTER = 1
+GUARDIAN_REPORT_ALERT_MARK = "(taken from the alert)"
+
+
+def guardian_report_strict_time(value):
+    """An aware UTC ``datetime``, or ``None``. Only a time that can be read without guessing: ISO-8601 with a date, a time
+    and a zone, or epoch seconds or milliseconds of 10 or 13 digits. A date alone, a time with no zone, the zero value of
+    an unset field (before the year 2000) and every other number are not times."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, int):
+        value = str(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.isdigit():
+        if len(text) not in (10, 13):
+            return None
+        parsed = guardian_ts_parse_any(text)
+    elif GUARDIAN_REPORT_ISO_WITH_ZONE.match(text):
+        parsed = guardian_ts_parse(text)
+    else:
+        return None
+    return parsed if parsed is not None and 2000 <= parsed.year <= 2100 else None
+
+
+def guardian_report_alert_pairs(incident, packet):
+    """``(event, name, value, own)`` for each field or label of the alert that could hold a time, in a fixed order: the
+    alert's own `occurred` and `created` first (``own``), then its custom fields and labels, then the evidence packet's copy."""
+    pairs = [("Alert occurred", "occurred", incident.get("occurred"), True),
+             ("Incident created", "created", incident.get("created"), True)]
+
+    def add(fields, labels):
+        for key, value in (fields.items() if isinstance(fields, dict) else []):
+            name = guardian_report_clip(key, 60)
+            pairs.append(("Alert field {}".format(name), name, value, False))
+        for label in labels if isinstance(labels, list) else []:
+            if isinstance(label, dict):
+                name = guardian_report_clip(label.get("type"), 60)
+                pairs.append(("Alert label {}".format(name), name, label.get("value"), False))
+
+    add(incident.get("CustomFields"), incident.get("labels"))
+    for item in (packet.get("items") if isinstance(packet, dict) else None) or []:
+        data = item.get("data") if isinstance(item, dict) and item.get("name") == "incident_fields" else None
+        if isinstance(data, dict):
+            pairs.append(("Alert occurred", "occurred", data.get("occurred"), True))
+            add({key: value for key, value in data.items() if key not in ("labels", "details", "occurred")}, data.get("labels"))
+    return pairs
+
+
+def guardian_report_alert_times(incident, packet=None):
+    """The times the alert itself carries, as ``[{"t": ISO UTC, "event": text}]`` oldest first and each time once.
+
+    Only values that read as a full time (see `guardian_report_strict_time`) and, apart from `occurred` and `created`, whose
+    field name says it is a time, is not about the record (SLA, due, modified, closed, ...) and that lie within a month
+    before and a day after the incident was created. Nothing is computed or assumed."""
+    created, occurred = guardian_report_strict_time(incident.get("created")), guardian_report_strict_time(incident.get("occurred"))
+    reference = created or occurred
+    found, seen = [], set()
+    for event, name, value, own in guardian_report_alert_pairs(incident, packet):
+        parsed = guardian_report_strict_time(value)
+        if parsed is None:
+            continue
+        if not own:
+            if (reference is None or GUARDIAN_REPORT_ALERT_TIME_SKIP.search(name) or not GUARDIAN_REPORT_ALERT_TIME_KEY.search(name)
+                    or not -GUARDIAN_REPORT_ALERT_DAYS_BEFORE * 86400 <= (parsed - reference).total_seconds()
+                    <= GUARDIAN_REPORT_ALERT_DAYS_AFTER * 86400):
+                continue
+        stamp = parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if stamp in seen:
+            continue
+        seen.add(stamp)
+        found.append({"t": stamp, "event": guardian_report_clip("{} {}".format(event, GUARDIAN_REPORT_ALERT_MARK),
+                                                                 GUARDIAN_REPORT_LIMITS["event"])})
+    found.sort(key=lambda row: row["t"])
+    return found[:GUARDIAN_REPORT_CAPS["timeline"]]
 
 
 # --- reading the Lists -------------------------------------------------------------------------------------------
@@ -3294,8 +4631,9 @@ def guardian_report_budget_chars(model_params):
     return max(tokens - GUARDIAN_REPORT_REPLY_RESERVE_TOKENS, 1000) * GUARDIAN_CHARS_PER_ESTIMATED_TOKEN
 
 
-def guardian_report_inputs(incident, loop, triage, apply_record, tool_names, archive_rows, prompts):
-    """Everything the three prompts are made of, and the grounding texts. Pure."""
+def guardian_report_inputs(incident, loop, triage, apply_record, tool_names, archive_rows, prompts, evidence_packet=None):
+    """Everything the three prompts are made of, and the grounding texts. Pure. `evidence_packet` is the pre-fetched
+    `Guardian.Evidence`, read only for the times the alert itself carries (`alert_times`)."""
     messages = []
     for row in archive_rows:
         messages += [m for m in row.get("dropped_messages") or [] if isinstance(m, dict)]
@@ -3321,6 +4659,7 @@ def guardian_report_inputs(incident, loop, triage, apply_record, tool_names, arc
         "grounding": "\n".join(ev["grounding"] for ev in shown_evidence).lower(),
         "conclusion_lower": conclusion.lower(),
         "recorded_severity": guardian_report_recorded_severity(incident, apply_record),
+        "alert_times": guardian_report_alert_times(incident, evidence_packet),
         "fixed_chars": fixed, "fits": budget >= fixed,
     })
     return inp
@@ -3453,21 +4792,22 @@ def guardian_report_normalize_story(obj, inp, entities):
     known = {e["id"]: e for e in entities}
     attack = []
     for item in guardian_report_items(obj.get("attack"), 40):
-        step = {"tactic": guardian_report_tactic(item.get("tactic")), "tech": guardian_report_technique(item.get("tech")),
+        step = {"tactic": guardian_report_tactic(item.get("tactic")), **guardian_report_tech_fields(item.get("tech")),
                 "name": guardian_report_clip(item.get("name"), limits["name"]),
                 "time": guardian_report_clip(item.get("time"), limits["time"]),
                 "evidence": guardian_report_clip(item.get("evidence"), limits["evidence"]),
                 "ents": guardian_report_ent_ids(item, known), "ref": guardian_report_refs(item, valid)}
-        if step["name"] or step["tech"] or step["evidence"]:
+        if step["name"] or step["tech"] or step["evidence"] or step.get("tech_given"):
             attack.append(step)
     timeline = []
     for item in guardian_report_items(obj.get("timeline"), 60):
         event = guardian_report_clip(item.get("event"), limits["event"])
         if event:
             timeline.append({"t": guardian_report_clip(item.get("t"), limits["time"]), "event": event,
-                             "src": guardian_report_clip(item.get("src"), limits["src"]),
+                             "src": "" if guardian_report_clip(item.get("src"), limits["src"]).lower() == GUARDIAN_REPORT_ALERT_SOURCE
+                             else guardian_report_clip(item.get("src"), limits["src"]),
                              "ents": guardian_report_ent_ids(item, known),
-                             "tech": guardian_report_technique(item.get("tech")), "ref": guardian_report_refs(item, valid)})
+                             **guardian_report_tech_fields(item.get("tech")), "ref": guardian_report_refs(item, valid)})
     tree, seen = [], set()
     for item in guardian_report_items(obj.get("tree"), 60):
         node_id = item.get("id")
@@ -3482,7 +4822,7 @@ def guardian_report_normalize_story(obj, inp, entities):
                      "ent": entity, "name": name, "cmd": guardian_report_clip(item.get("cmd"), limits["cmd"]),
                      "pid": guardian_report_clip(item.get("pid"), limits["pid"]),
                      "flag": guardian_report_enum(item.get("flag"), GUARDIAN_REPORT_FLAGS, ""),
-                     "tech": guardian_report_technique(item.get("tech")), "ref": guardian_report_refs(item, valid)})
+                     **guardian_report_tech_fields(item.get("tech")), "ref": guardian_report_refs(item, valid)})
     tree = tree[:GUARDIAN_REPORT_CAPS["tree"]]
     ids = {node["id"] for node in tree}
     for node in tree:
@@ -3542,8 +4882,9 @@ def guardian_report_cited(report):
 
 
 def guardian_report_unverified(report):
+    """Items with no reference. A timeline event taken from the alert's own times counts as verified: the alert is its source."""
     return sum(1 for key in ("entities", "edges", "attack", "timeline", "tree", "findings")
-               for item in report.get(key) or [] if not item.get("ref"))
+               for item in report.get(key) or [] if not item.get("ref") and item.get("src") != GUARDIAN_REPORT_ALERT_SOURCE)
 
 
 # --- the run -----------------------------------------------------------------------------------------------------
@@ -3558,6 +4899,7 @@ def guardian_report_generate(inp, prompts, max_calls, call_llm, charge, run_id="
     started = clock()
     errors, calls, tokens, cost, model = [], 0, 0, 0.0, ""
     report, entities, stopped = {}, [], False
+    corrections, seeded = [], 0
     if not inp.get("fits", True):
         errors.append("the fixed text of the prompts ({:,} characters) does not fit the run's input budget ({:,} characters); "
                       "no model call was made".format(inp.get("fixed_chars", 0), inp.get("budget_chars", 0)))
@@ -3617,6 +4959,19 @@ def guardian_report_generate(inp, prompts, max_calls, call_llm, charge, run_id="
         built.update(inp["verdict"])
         built["severity"] = inp["recorded_severity"]
         built.update(report)
+        try:
+            corrections = guardian_report_validate_attack(built)
+        except Exception as exc:  # the check must never cost the report
+            errors.append("the ATT&CK check failed, ids are as the model wrote them: {}".format(
+                guardian_scrub_secrets(str(exc))[:GUARDIAN_REPORT_ERROR_MAX_CHARS]))
+            corrections = []
+            for key in ("attack", "timeline", "tree"):
+                for item in guardian_report_items(built.get(key), 100):
+                    item.pop("tech_given", None)
+        if not built.get("timeline") and inp.get("alert_times"):
+            built["timeline"] = [{"t": row["t"], "event": row["event"], "src": GUARDIAN_REPORT_ALERT_SOURCE, "ents": [],
+                                  "tech": "", "ref": []} for row in inp["alert_times"]]
+            seeded = len(built["timeline"])
         built = guardian_report_scrub(built)
     refs = {}
     if built:
@@ -3628,14 +4983,16 @@ def guardian_report_generate(inp, prompts, max_calls, call_llm, charge, run_id="
     return {"v": GUARDIAN_REPORT_VERSION, "run_id": str(run_id), "tick": tick, "fingerprint": fingerprint,
             "generated_at": now or guardian_report_iso_now(),
             "model": model, "calls": calls, "tokens": tokens, "cost_usd": round(cost, 6),
-            "seconds": round(clock() - started, 1), "report": built, "refs": refs, "errors": errors}
+            "seconds": round(clock() - started, 1), "report": built, "refs": refs, "errors": errors,
+            "attack_corrections": corrections, "timeline_from_alert": seeded, "verdict_techniques": {}}
 
 
 def guardian_report_failure_record(run_id, tick, error, fingerprint=None):
     return {"v": GUARDIAN_REPORT_VERSION, "run_id": str(run_id or ""), "tick": tick, "fingerprint": fingerprint,
             "generated_at": guardian_report_iso_now(),
             "model": "", "calls": 0, "tokens": 0, "cost_usd": 0.0, "seconds": 0.0, "report": None, "refs": {},
-            "errors": [guardian_scrub_secrets(str(error))[:GUARDIAN_REPORT_ERROR_MAX_CHARS]]}
+            "errors": [guardian_scrub_secrets(str(error))[:GUARDIAN_REPORT_ERROR_MAX_CHARS]],
+            "attack_corrections": [], "timeline_from_alert": 0, "verdict_techniques": {}}
 
 
 def guardian_report_tool_names():
@@ -3662,7 +5019,10 @@ def guardian_report_audit(record, summary):
             "detail": json.dumps({
                 "calls": record["calls"], "tokens": record["tokens"], "cost_usd": record["cost_usd"],
                 "seconds": record["seconds"], "model": record["model"], "entities": summary["entities"],
-                "techniques": summary["techniques"], "unverified": summary["unverified"], "errors": record["errors"][:6]})})
+                "techniques": summary["techniques"], "unverified": summary["unverified"],
+                "attack_corrections": len(record.get("attack_corrections") or []),
+                "verdict_techniques_fixed": sorted((record.get("verdict_techniques") or {})),
+                "timeline_from_alert": record.get("timeline_from_alert") or 0, "errors": record["errors"][:6]})})
     except Exception as exc:  # the audit row must never stop the run
         demisto.error("GuardianReportBuild: audit write failed: {}".format(exc))
 
@@ -3677,10 +5037,25 @@ def guardian_report_summary(record):
 def guardian_report_readable(record, summary):
     row = {"Calls": record["calls"], "Seconds": record["seconds"], "Entities": summary["entities"],
            "Techniques": summary["techniques"], "Unverified items": summary["unverified"],
-           "Errors": "; ".join(record["errors"]) if record["errors"] else "none"}
+           "Errors": guardian_report_defang("; ".join(record["errors"])) if record["errors"] else "none"}
     if not record["report"]:
         return tableToMarkdown("Guardian report: not built (the page shows the assessment card)", [row], headers=list(row))
-    return tableToMarkdown("Guardian report", [row], headers=list(row))
+    text = tableToMarkdown("Guardian report", [row], headers=list(row))
+    if record.get("timeline_from_alert"):
+        text += "\nThe model returned no timeline: {} event(s) were taken from the alert's own times.\n".format(record["timeline_from_alert"])
+    for name, label in (("loop", "the verdict in the run state"), ("field", "the issue's ATT&CK techniques field")):
+        change = (record.get("verdict_techniques") or {}).get(name)
+        if change:
+            text += "\nCorrected {}: {} -> {} ({}).\n".format(
+                label, guardian_report_defang(", ".join(change["given"])) or "none", ", ".join(change["used"]) or "none",
+                guardian_report_defang(change.get("status")) or "not written")
+    corrections = record.get("attack_corrections") or []
+    if corrections:
+        text += "\n" + tableToMarkdown(
+            "ATT&CK corrections (ATT&CK v{})".format(GUARDIAN_ATTACK_VERSION),
+            [{"Given": guardian_report_defang(c["given"]), "Used": c["used"] or "(id dropped)", "Reason": c["reason"]} for c in corrections],
+            headers=["Given", "Used", "Reason"])
+    return text
 
 
 def guardian_report_clear():
@@ -3730,7 +5105,7 @@ def guardian_report_run_all():
         archive = guardian_report_load_archive(run_id, tick, guardian_report_compacted(loop), loop.get("session_id"))
         inp = guardian_report_inputs(incident, loop, guardian_report_dict(guardian_ctx_read("Triage")),
                                      guardian_report_dict(guardian_ctx_read("TriageApply")), guardian_report_tool_names(),
-                                     archive, prompts)
+                                     archive, prompts, guardian_report_dict(guardian_ctx_read("Evidence")))
         params = guardian_report_dict(loop.get("model_params"))
         routed = params.get("model") if params.get("routed") is True and not loop.get("model_route_dropped") else None
         routed = routed.strip() if isinstance(routed, str) and routed.strip() else None
@@ -3738,6 +5113,19 @@ def guardian_report_run_all():
             inp, prompts, settings["max_calls"], lambda messages: guardian_report_call_llm(messages, routed),
             lambda turn: guardian_report_charge(turn, run_id), run_id=run_id, tick=tick,
             fingerprint=fingerprint, halted=guardian_report_kill_switch_on)
+    # The kill switch is read again here, after the model calls: one thrown while they ran also stops the writes below.
+    halted = bool(loop) and guardian_report_kill_switch_on()
+    if halted:
+        record["errors"].append("the kill switch is on, so the verdict's technique lists were not corrected")
+    if loop and not halted:
+        try:
+            change = guardian_report_fix_verdict_techniques(loop, incident, record["attack_corrections"])
+            if change:
+                record["verdict_techniques"] = {name: dict(entry) for name, entry in change.items()}
+                for name, status in guardian_report_write_verdict_techniques(change, loop, incident.get("id")).items():
+                    record["verdict_techniques"][name]["status"] = status
+        except Exception as exc:  # the report is already built; this is a correction on top of it
+            demisto.error("GuardianReportBuild: could not correct the verdict's techniques: {}".format(exc))
     demisto.setContext("{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_REPORT_CONTEXT_KEY), record)
     summary = guardian_report_summary(record)
     guardian_report_audit(record, summary)

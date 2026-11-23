@@ -1,17 +1,17 @@
 # Setting up the model provider
 
-Guardian needs **one** model provider. It supports three: **Microsoft Foundry** (Azure), **Google Vertex AI** (Gemini) and **Cohere North** (a private, usually on-premises, deployment).
+Guardian needs **one** model provider. It supports five: **Microsoft Foundry** (Azure), **Google Vertex AI** (Gemini), **any OpenAI-compatible server or gateway** (LiteLLM, vLLM, SGLang, Ollama, OpenAI; usually an open-weight model on your own network), **the GLM API** (Z.ai or BigModel) and **Cohere North** (a private, usually on-premises, deployment).
 The steps are the same on Cortex XSOAR 6 and Cortex platform except where this page says otherwise (the main difference is where the integration runs: see "Where the integration runs").
 
-| | Microsoft Foundry | Google Vertex AI | Cohere North |
-|---|---|---|---|
-| Integration | Guardian Foundry | Guardian Vertex (`provider = vertex`) | Guardian Cohere |
-| Where the model is | Azure, in your Foundry resource | Google Cloud | Your own network |
-| Sign-in | Resource key, **or** Microsoft Entra ID | Service-account JSON key | Bearer token |
-| Needs an engine? | No (cloud endpoint) | No (cloud endpoint) | **Cortex platform: yes. XSOAR 6: only if the server cannot reach North** |
-| Tested | Live, with a resource key, on both platforms | Used for the benchmark on XSOAR 6 | Against a middleware that reproduces North's wire contract, with a real open-weights model; not yet against a production North |
+| | Microsoft Foundry | Google Vertex AI | OpenAI-compatible gateway | GLM API | Cohere North |
+|---|---|---|---|---|---|
+| Integration | Guardian Foundry | Guardian Vertex (`provider = vertex`) | Guardian OpenAI-Compatible | Guardian GLM | Guardian Cohere |
+| Where the model is | Azure, in your Foundry resource | Google Cloud | Your own network (or OpenAI) | Z.ai (international) or BigModel (mainland China) | Your own network |
+| Sign-in | Resource key, **or** Microsoft Entra ID | Service-account JSON key | API key as a bearer token (default), a key in a named header, or none | Standard GLM API key as a bearer token | Bearer token |
+| Needs an engine? | No (cloud endpoint) | No (cloud endpoint) | **Cortex platform: yes, for a private gateway. XSOAR 6: only if the server cannot reach it** | No (cloud endpoint) | **Cortex platform: yes. XSOAR 6: only if the server cannot reach North** |
+| Tested | Live, with a resource key, on both platforms | Used for the benchmark on XSOAR 6 | Unit-tested against mocked OpenAI-style answers; the first run against your gateway is the live test (see "Check it") | Live against the Z.ai API with `glm-5.3`, off-platform (plain chat, tool calls, a 71 KB tool result, effort levels, JSON mode) | Against a middleware that reproduces North's wire contract, with a real open-weights model; not yet against a production North |
 
-**Rules that apply to all three**
+**Rules that apply to all five**
 - Enable **exactly one** Guardian provider instance and disable the others. `!guardian-model` shows the one that is live.
 - Add the instance at **Settings > Integrations** (XSOAR 6) or **Settings > Configurations > Integrations** (Cortex platform): search the integration name, **Add instance**, fill the fields below, press **Test**.
 - The **Test** button proves the endpoint, the credentials and the model name. It does not prove your quota or the model's quality: run `!guardian-llm-chat user_message="Reply with the single word OK"` too.
@@ -21,11 +21,13 @@ The steps are the same on Cortex XSOAR 6 and Cortex platform except where this p
 
 ## Where the integration runs, and engines
 
-The three integrations are Python integrations, so they run in Docker, either on the server (XSOAR 6) / tenant (Cortex platform) or on an **engine**. You choose with the instance's **Run on** field.
+The four integrations are Python integrations, so they run in Docker, either on the server (XSOAR 6) / tenant (Cortex platform) or on an **engine**. You choose with the instance's **Run on** field.
 
 | Situation | What to do |
 |---|---|
 | Foundry or Vertex (public cloud endpoints), XSOAR 6 or Cortex platform | **No engine.** The server or tenant needs outbound HTTPS to the cloud endpoint. |
+| OpenAI-compatible gateway on a private network, **XSOAR 6** | If the XSOAR server can reach the gateway, **no engine**. If a firewall or proxy blocks it, use an engine on a host that can, and set **Run on** to it. |
+| OpenAI-compatible gateway on a private network, **Cortex platform** | **An engine is required**, as for North. A cloud tenant cannot reach your private network. |
 | Cohere North on a private network, **XSOAR 6** | If the XSOAR server can reach the North URL, **no engine**. If a firewall or proxy blocks it, put an engine on a host that can, and set **Run on** to it. |
 | Cohere North on a private network, **Cortex platform** | **An engine is required.** A cloud tenant cannot reach your private network; run the instance on an engine inside it. (A Broker VM is not an integration runner; use an engine.) |
 
@@ -82,7 +84,7 @@ The three integrations are Python integrations, so they run in Docker, either on
 |---|---|
 | Name | for example `GuardianFoundry` |
 | Endpoint | the resource endpoint from step 4 |
-| Deployment name | the deployment name from step 2 |
+| Deployment name | the deployment name from step 2. `!guardian-foundry-list-models` lists the deployments of the resource (a resource without that route says so; the names are then under Models + endpoints in the Foundry portal) |
 | Authentication | **`api-key`** (recommended for a resource key; the key is sent in an `api-key` header), `bearer-key` (the same key sent as `Authorization: Bearer`; Microsoft's documentation does not say that every resource accepts it), **`entra-client-credentials`** (a service principal with a client secret), or **`entra-client-certificate`** (a service principal with a certificate) |
 | API key | the resource key (`api-key` and `bearer-key` only) |
 | Tenant ID, Client ID | the Entra values (both Entra types) |
@@ -101,12 +103,12 @@ The three integrations are Python integrations, so they run in Docker, either on
 - The Entra service principal has a role on the resource and a custom subdomain exists.
 
 ### 4. Check it
-**Test** shows *Success*; then `!guardian-llm-chat user_message="Reply with the single word OK"` returns `OK` with the model name and token counts.
+**Test** shows *Success*; then `!guardian-foundry-list-models` shows the deployment names (use them in the Model field and in `guardian_model_routing`; the one in use is marked), and `!guardian-llm-chat user_message="Reply with the single word OK"` returns `OK` with the model name and token counts.
 
 | Symptom | Likely cause |
 |---|---|
 | HTTP 401 or 403 | Wrong key; or Entra: missing role assignment (wait five minutes), wrong tenant or client id, no custom subdomain |
-| HTTP 404 | Wrong deployment name, or the project endpoint was used |
+| HTTP 404 | Wrong deployment name (run `!guardian-foundry-list-models`), or the project endpoint was used |
 | HTTP 429 | Quota too low for the deployment (raise TPM), or temporary capacity throttling |
 | HTTP 400 `content_filter` | The provider blocked the prompt (see above) |
 | HTTP 400 on a parameter | Add it to **Parameters to omit** |
@@ -154,6 +156,109 @@ Google now brands Vertex AI as the *Gemini Enterprise Agent Platform*; the API h
 | 404 model not found | The model id is wrong, retired, or not offered in that region (try `global`) |
 | `invalid_grant` / token error | Malformed JSON key, a deleted key, or the server clock is wrong |
 | 429 | Vertex quota for that model and region |
+
+---
+
+## OpenAI-compatible server or gateway (Guardian OpenAI-Compatible)
+
+Use this for any server that answers `POST <base>/chat/completions` in the OpenAI Chat Completions format: a LiteLLM or other gateway in front of your own models, vLLM, SGLang, Ollama, or OpenAI. The model is usually an open-weight one served on your own network, so the integration has to reach it from where it runs (see "Where the integration runs, and engines").
+
+### 1. What to get from the gateway owner
+| Item | Where it goes |
+|---|---|
+| The base URL, and whether it ends in `/v1` (for example `https://llm.example.internal/v1`, or `https://llm.example.internal` when the server has no `/v1`) | Base URL. The integration adds `/chat/completions` |
+| An API key, and how it is sent. Standard OpenAI is `Authorization: Bearer <key>` | API key; Authentication `bearer` (default). A gateway that wants the bare key in a header such as `api-key` or `x-api-key` is `header` (name the header). A server with no key is `none` |
+| The model name to put in the request. On a gateway it is an **alias**, which is often not the model's public name | Model |
+| The public name of the model behind that alias (for example the name on its Hugging Face page) | Catalogue model name |
+| Confirmation that **tool calling is enabled** on the server (for vLLM this needs the tool-call parser for the model; LiteLLM passes tools through) | nothing to enter: Guardian cannot work without it |
+| The model's size, served context window, and whether it thinks | Model size, the probe, Max output tokens, Request timeout |
+
+### 2. In Cortex
+| Field | Value |
+|---|---|
+| Base URL | the base URL. Include `/v1` only if the server needs it. A URL that already ends with `/chat/completions` is used as given |
+| Authentication | `bearer` (default), `header` or `none`. For `header`, fill in **Header name** (default `api-key`) |
+| API key | the key. Stored encrypted |
+| Model | the name the server expects. `!guardian-openai-list-models` lists what the server offers (a server with no models route says so; ask the owner) |
+| **Catalogue model name** | the public model the alias serves, when the alias is not a name Guardian's model catalogue knows. Guardian then finds the model's size and documented limits by this name, shows it as the model that answered (`!guardian-model`, the cost ledger), and still sends the alias to the server. Leave empty when the Model field already holds a catalogue name |
+| Model size | `auto` (default): the size comes from the catalogue. Choose `small`, `medium` or `large` only to document a model that is not in the catalogue, and set the same value in `guardian_settings.model_tier` |
+| Model family | `auto`. Only OpenAI-style reasoning models (o-series, gpt-5) are "reasoning" (default temperature only, `max_completion_tokens`); every other name, including a gateway alias, is "standard", which is right for open-weight models |
+| Reasoning effort | `Not sent` (default), `low`, `medium`, `high` or `xhigh`: sent as the top-level `reasoning_effort` field on every call. Qwen3.8 thinking models default to `xhigh`, which is slow: choose `medium` if calls time out |
+| Parameters to omit | request parameters the server rejects with an HTTP 400 (the error text names them), for example `response_format,parallel_tool_calls` |
+| Max output tokens | a cap per call. A thinking model spends output tokens on its thinking before the answer, so give it a generous cap (see the example below) |
+| Tool results | `native` (default). `text` when the turn after a tool call never gets an answer: Guardian then sends the tool call as an assistant line and its result as a user message |
+| Extra request body | a JSON object merged into every request. `{"chat_template_kwargs": {"enable_thinking": false}}` turns Qwen3 thinking off on vLLM and SGLang. It cannot set `messages`, `tools`, `model` or `stream`; a value that is not a JSON object is refused when you press **Test** |
+| Request timeout | how long one call may take in all, retries and their waits included: 200 seconds by default, at most 600. A timeout is never retried. A reasoning turn that runs longer than about three minutes can be cut off by the platform's scheduled-entry limit (seen on XSOAR 6.14, not documented by the vendor), so lower **Reasoning effort** for a model that is only slow instead of raising this |
+| Trust any certificate (not secure) | tick it when the server's certificate comes from an internal certificate authority; no restart is needed (see below) |
+| **Run on** | **Cortex platform: the engine. XSOAR 6: no engine if the server can reach the URL, otherwise the engine** |
+
+### 3. What must be true for it to work
+- A **network path** from wherever the instance runs (the server, or the engine host) to the gateway, and DNS that resolves its name there.
+- The server's certificate is trusted by the runtime, or **Trust any certificate (not secure)** is ticked. For a certificate from an internal authority, tick the box on the instance: it applies to **Test**, the chat calls and `!guardian-openai-list-models`, and nothing needs a restart. Teams whose policy requires full validation can instead append the authority's PEM to `/var/lib/demisto/python-ssl-certs.pem`, add the server configuration `python.docker.use_custom_certs` = `true` and restart (Cortex XSOAR 6 administrator guide, "Configure Python Docker Integrations to Trust Custom Certificates"); then leave the box unticked.
+- **Tool calling works on the server.** Check it before anything else, with one tool definition (a `tool_calls` reply proves function calling):
+
+```
+curl -sS <base>/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{"model":"<model>","stream":false,"max_tokens":200,"messages":[{"role":"user","content":"What is the weather in Paris? Use the tool."}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}'
+```
+
+  The reply should hold a `tool_calls` entry for `get_weather`. If the call comes back as text (`<tool_call>{...}</tool_call>`), Guardian recovers it, but ask the owner to enable the server's tool-call parser anyway.
+- The served **context window** is large enough: Guardian's fixed prompt is about 17,000 to 23,000 tokens before any conversation (see "After the provider works").
+- The model is a capable one. Models in the large class give much better investigations than small ones.
+
+### 4. Open-weight models behind a gateway: what the integration does for you
+- **Thinking.** `<think>...</think>` in the answer is removed (also a closing tag with no opening one, and a thinking block cut off before it closed), and `reasoning_content` and `reasoning` fields are ignored; neither becomes part of the reply Guardian reads. If nothing is left, the call counts as empty, or as `length` when the model ran out of tokens while thinking: raise **Max output tokens**.
+- **Tool calls written as text.** When the server returns no `tool_calls`, Hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` blocks (one or several) and the gpt-oss "harmony" form are turned into real tool calls.
+- **Retries.** HTTP 429, 500, 502 and 503 are retried up to three times with backoff (the server's `Retry-After` is honoured). A timeout and an HTTP 504 are not: the gateway already waited a full upstream timeout.
+
+### 5. Worked example: a thinking open-weight model behind a gateway
+A gateway at `https://llm.example.internal` (no `/v1`), bearer key, serving a Qwen3.8 thinking model under an alias the owner chose:
+
+| Field | Value |
+|---|---|
+| Base URL | `https://llm.example.internal` |
+| Authentication / API key | `bearer` / the key |
+| Model | the alias the gateway owner gave (`!guardian-openai-list-models` shows it) |
+| Catalogue model name | `Qwen3.8-Flash-Next` (the public name; the catalogue lists it as a large model with a 262,144-token window) |
+| Model size | `large` |
+| Reasoning effort | `medium`. Without it the model thinks at its own default (`xhigh` for Qwen3.8), which is slow, and Guardian's probe caps one call at 130 seconds and a whole run at 240. The field is also what lets the probe's own low-effort request reach the server (see "Check it"). `Not sent` is the choice for a model that does not think |
+| Max output tokens | generous, for example `32768`: thinking is paid for in output tokens before the answer starts. This is a starting figure, not a measured one; Foundry's reasoning models set no default either and say only "generous". Raise it if replies end with `length` and no content, and never lower it to save cost |
+| Request timeout | `180`: it covers retries too, and a reasoning turn that outlasts about three minutes can be cut off by the platform. Raise it (to 600 at most) only to test a very slow model by hand, with `!guardian-llm-chat` and `timeout`, outside the reasoning loop |
+| Tool results | `native`; change to `text` only if the turn after a tool call never gets an answer |
+| Trust any certificate (not secure) | ticked, if the gateway's certificate comes from an internal authority |
+
+To make a thinking model faster still, turn thinking off with **Extra request body** `{"chat_template_kwargs": {"enable_thinking": false}}` (vLLM and SGLang); the answers are quicker and usually weaker. Press **Test**, then run `!guardian-llm-chat user_message="Reply with the single word OK"`, `!guardian-model`, `!guardian-probe-model` and the `GuardianModelAdaptation` job.
+
+### 6. Check it
+**Test** sends a 1-token-class completion (16 tokens; a thinking model may use all of it and still pass). Then `!guardian-openai-list-models`, `!guardian-llm-chat user_message="Reply with the single word OK"`, `!guardian-probe-model`, and the `GuardianModelAdaptation` job.
+
+- **Model not in the catalogue.** With **Catalogue model name** set to a model the catalogue lists, `!guardian-model` shows its size and documented limits. An open-weight model's served window still depends on the runtime, so it is confirmed by `!guardian-probe-model` and `!GuardianModelProfileUpdate` (the `GuardianModelAdaptation` job does both daily). A model the catalogue does not know at all is probed from scratch; set its size in `guardian_settings.model_tier`.
+- **The probe asks for the lowest reasoning effort.** The integration passes that request to the server only when **Reasoning effort** is set on the instance (a server that does not think may reject the field). For a thinking model, set **Reasoning effort** (for example `medium`) before you run `!guardian-probe-model`, or its calls run at the model's default effort and can exceed the probe's per-call limit.
+- **Before the first probe a model behind an alias has no size from the catalogue** unless **Catalogue model name** is set: the run then takes the size from `guardian_settings.model_tier`, and `auto` means `small`. To force the size at once without reinstalling, set it in the profile list: ``!setList listName=guardian_model_profile listData=`{"overrides":{"model_tier":"large"}}` `` (the same command as in "After the provider works").
+- **Cost shows USD 0.00** until the `guardian_pricing` list has a row for the model (named like the model the integration reports: the **Catalogue model name** when it is set, else the server's own model name). Tokens are counted correctly.
+
+| Symptom | Likely cause |
+|---|---|
+| Timeout | No network path; a thinking model needs a longer **Request timeout**, a lower **Reasoning effort**, or thinking off through **Extra request body** |
+| Certificate error | The gateway's certificate is not trusted: tick **Trust any certificate (not secure)** |
+| 401 or 403 | Wrong key, wrong **Authentication** type (bearer or header), or the key may not use that model |
+| 404 | Wrong **Base URL** (does the server need `/v1`?) or wrong **Model**; run `!guardian-openai-list-models` |
+| 400 naming a parameter | List it in **Parameters to omit** |
+| Replies end with `length` and no content | The model spent **Max output tokens** thinking: raise it |
+| The turn after a tool call gets no answer | Set **Tool results** to `text` |
+| `Guardian.LLM.Completion.model` is the alias, and the size is "small" | Set **Catalogue model name**, or run the probe and the adaptation job |
+
+---
+
+## GLM API (Guardian GLM)
+
+Use this for GLM models served by Z.ai (`https://api.z.ai/api/paas/v4`, the default) or by BigModel in mainland China (`https://open.bigmodel.cn/api/paas/v4`).
+
+1. Get a **standard GLM API key** on the platform of that URL, with balance or a resource package on the account. A GLM Coding Plan key is a different product: Z.ai limits it to its supported coding tools, and on the standard endpoint it answers `1113 Insufficient balance`.
+2. Add a **Guardian GLM** instance: API key; Base URL (leave the default for Z.ai); Model `glm-5.3` (cheaper: `glm-5.3-flashx`, `glm-5.3-flash`; `!guardian-glm-list-models` lists the ids the key may use). Leave **Thinking** on `Not sent`: GLM-5.3 always thinks and refuses `disabled`.
+3. **Reasoning effort**: `Not sent` uses the server default, `max`. In a live check an agent turn (about 6,800 prompt tokens, ten tools) took 3.4 s at `low`, 4.2 s at `high` and 5.9 s at `max`, and only `max` did real thinking (189 reasoning tokens against 0 and 5). Keep `max` unless turns come near the platform's script time limit.
+4. Press **Test**, then run `!guardian-llm-chat user_message="Reply with the single word OK"` and `!guardian-probe-model`. `glm-5.3` is in the model catalogue and the pricing list.
+
+The integration turns the GLM differences into the normal shape: `tool_choice` `none` is sent without tool definitions and `required` as `auto`; the contract's reasoning effort `low`, `medium`, `high` is sent as `low`, `high`, `max`; balance and plan limits (codes 1113, 1308 to 1321) are not retried. See the integration's README.
 
 ---
 
@@ -222,12 +327,12 @@ Cohere North is a private deployment, usually on your own network, so the integr
 - **The probe confirms open-weight and self-hosted models.** The window such a model is served with depends on the runtime (the Ollama context setting, the vLLM maximum length), so it never gets an automatic profile: run `!guardian-probe-model`, then `!GuardianModelProfileUpdate` (the `GuardianModelAdaptation` job does both daily). The probe searches up to the documented usable input limit and applies the 20% rule. A measured window of at least 80% of the documented limit is **confirmed** and the documented limit is used. A window more than 20% below it is **measured**: the measured figure is used and the report gives the evidence, for example "past 60000 tokens the first response took 41.2 s, above the acceptable 30 s". If the probe stops on a quota error (HTTP 429, tokens per minute), the documented limit is kept and the report says the window was not reached. A first response counts as too slow only when it takes longer than the model's own small-prompt time plus the latency budget, so a reasoning model's fixed thinking delay is not counted as slowness. The probe asks for a one-word answer at the lowest reasoning effort.
 - **A model that is not in the catalogue** is probed from scratch, as before, up to 131,072 tokens; if the report says "at ceiling", raise it with `max_probe_tokens`. The catalogue is pack data: to add or change a model, edit `docs/reference/model-catalog/model_catalog.json`, run `python3 scripts/build_model_catalog.py` (it regenerates `Lists/list-guardian_model_catalog.json` in both packs; do not hand-edit that file) and install the pack again.
 - **Optional cap.** There is no default cap on a very large window. If one makes runs too slow or too costly, add `max_input_tokens_cap` to `guardian_settings` (edit `Lists/list-guardian_settings.json` and install the pack again): no saved input budget will exceed it. It is unset by default.
-- The rest is measured: for an unlisted or open-weight model run `!guardian-probe-model`, then run the `GuardianModelAdaptation` job once (it then refreshes daily). `!guardian-model` shows the live provider, deployment, size and the budgets in force.
-- Foundry cost shows USD 0.00 until a row for your deployment is added to the `guardian_pricing` list; tokens are counted correctly.
+- The rest is measured: for an unlisted or open-weight model run `!guardian-probe-model`, then run the `GuardianModelAdaptation` job once (it then refreshes daily). An edition without Jobs has no daily run: run `!guardian-probe-model` then `!GuardianModelProfileUpdate` by hand, after the first install, after changing the model or the provider instance, and monthly. `!guardian-model` shows the live provider, deployment, size and the budgets in force.
+- Foundry and OpenAI-compatible cost shows USD 0.00 until a row for your deployment or model is added to the `guardian_pricing` list; tokens are counted correctly. The list ships rows for `glm-5.3`, `glm-5.3-flashx`, `glm-5.3-flash` and the free `glm-4.7-flash`.
 - Provider test commands (plain chat, tool-call request, structured output, timeout) are in the guide (`GUARDIAN_GUIDE.md`, section 10).
 
 ## Sources
 
 Checked against: Microsoft Learn (Foundry resource and deployment, the OpenAI v1 API and its key and Entra authentication, role-based access, quota, private link, content filter); Microsoft Entra
 (register an app, add a client secret, the client-credentials flow); Google Cloud (enable the API, the Vertex AI User role, service-account keys and the key-creation organization policy, the
-OAuth service-account flow, Gemini model lifecycle); and the Cortex XSOAR 6 and Cortex XSIAM administrator guides (engines: install, requirements, networking). Menu names can differ between versions.
+OAuth service-account flow, Gemini model lifecycle); Z.ai (the GLM chat-completion API, error codes, GLM-5.3, pricing and the Coding Plan usage policy); and the Cortex XSOAR 6 and Cortex XSIAM administrator guides (engines: install, requirements, networking). Menu names can differ between versions.

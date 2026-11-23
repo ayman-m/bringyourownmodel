@@ -15,14 +15,14 @@ swapping which integration instance is enabled.
 
 - Cortex XSOAR 6.10.0 or later.
 - One enabled LLM provider integration: **Guardian Foundry** (Microsoft Foundry), **Guardian Vertex**
-  (Google Vertex AI) or **Guardian Cohere** (a Cohere "North" endpoint). All three expose the same `guardian-llm-chat` command, so the
+  (Google Vertex AI), **Guardian OpenAI-Compatible** (any OpenAI-style server or gateway) or **Guardian Cohere** (a Cohere "North" endpoint). All four expose the same `guardian-llm-chat` command, so the
   rest of the pack works identically regardless of which one you configure.
 - An LLM endpoint Guardian can reach from the XSOAR server or engine (see `docs/MODEL_SETUP.md` in the download).
 
 ## Setup
 
 1. **Install this pack**, then configure and enable a Guardian LLM provider integration instance
-   (**Guardian Foundry**, **Guardian Vertex** or **Guardian Cohere**) with your endpoint's URL and credentials.
+   (**Guardian Foundry**, **Guardian Vertex**, **Guardian OpenAI-Compatible** or **Guardian Cohere**) with your endpoint's URL and credentials.
 2. **Set the instance's "Model size" dropdown** (`small` / `medium` / `large`) to roughly match the
    model actually serving your endpoint. This is a *display* value for cost/telemetry attribution —
    it does not by itself change agent behavior (see "Model-size tiers" below).
@@ -72,7 +72,12 @@ swapping which integration instance is enabled.
   `false`; `true` links the duplicate to the original and closes it as a duplicate, never the original). It fails open and
   complements XSOAR's native deduplication (pre-process rules, `FindSimilarIncidentsV2`); it does not replace it. The answer
   is at `Guardian.Duplicate`.
-- **Core scripts**: `GuardianReasoningTick` (the loop itself), `GuardianToolBridge` (policy-gated tool
+- **Run without scheduled commands** (additive, for a server where the tick's scheduled follow-up does not work): the automation
+  `GuardianReasoningTurn` (one model turn, generated from the tick) and eleven `(no scheduling)` playbooks that loop it:
+  `Guardian Session Turn`, `Guardian Session`, `Guardian Investigate This Incident`, `GuardianTriageAndInvestigateIncident` and the seven
+  `GuardianTriage<Type>` copies. The original playbooks are unchanged; to use the mode, attach
+  `GuardianTriageAndInvestigateIncident (no scheduling)` to the incident type. See "Running a session without scheduled commands" in the operator runbook.
+- **Core scripts**: `GuardianReasoningTick` (the loop itself; `GuardianReasoningTurn` is its one-turn form), `GuardianToolBridge` (policy-gated tool
   dispatch), `GuardianToolCatalogBuilder` / `GuardianPromptBuilder` (assemble what the model sees each
   tick), `GuardianCompact` (transcript summarization when a run runs long), `GuardianMemory` /
   `GuardianKBSearch` (cross-incident memory and a curated investigation knowledge base),

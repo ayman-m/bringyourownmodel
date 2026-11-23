@@ -18,6 +18,8 @@ from GuardianFoundry import (
     Client,
     FoundryAdapter,
     build_adapter,
+    deployments_url_of,
+    guardian_foundry_list_models_command,
     guardian_llm_chat_command,
     normalize_endpoint,
     test_module as run_test_module_command,
@@ -974,3 +976,193 @@ def test_the_yml_declares_the_model_argument():
     doc = yaml.safe_load((pathlib.Path(__file__).parent / "GuardianFoundry.yml").read_text())
     args = {a["name"]: a for a in doc["script"]["commands"][0]["arguments"]}
     assert args["model"]["required"] is False and "MODEL_NOT_AVAILABLE:" in args["model"]["description"]
+
+
+""" ------------------------- guardian-foundry-list-models ------------------------- """
+
+DEPLOYMENTS_BODY = {
+    "data": [
+        {
+            "id": "gpt-5-mini",
+            "model": "gpt-5-mini",
+            "status": "succeeded",
+            "owner": "organization-owner",
+            "object": "deployment",
+            "scale_settings": {"scale_type": "standard"},
+            "created_at": 1700000000,
+            "updated_at": 1700000001,
+        },
+        {
+            "id": "gpt-oss-120b",
+            "model": "gpt-oss-120b",
+            "status": "succeeded",
+            "object": "deployment",
+            "scale_settings": {"scale_type": "standard"},
+        },
+        "not a deployment",
+        {"model": "no-id-here", "status": "succeeded"},
+    ],
+    "object": "list",
+}
+
+
+def test_list_models_returns_the_deployments_and_flags_the_configured_one(mocker):
+    client, mock_http = _client(mocker, model="gpt-5-mini", return_value=DEPLOYMENTS_BODY)
+    result = guardian_foundry_list_models_command(client, {})
+    assert result.outputs_prefix == "GuardianFoundry.Deployment"
+    assert result.outputs_key_field == "name"
+    assert result.outputs == [
+        {"name": "gpt-5-mini", "model": "gpt-5-mini", "status": "succeeded", "scale_type": "standard", "configured": True},
+        {"name": "gpt-oss-120b", "model": "gpt-oss-120b", "status": "succeeded", "scale_type": "standard", "configured": False},
+    ]
+    text = result.readable_output
+    assert f"Deployments in this Foundry resource ({RESOURCE})" in text
+    assert "|Deployment|Model|Status|Scale|In use|" in text
+    assert "| gpt-5-mini | gpt-5-mini | succeeded | standard | yes |" in text
+    assert "guardian_model_routing" in text
+    assert "Warning" not in text and "DeploymentNotFound" not in text
+    kwargs = mock_http.call_args.kwargs
+    assert kwargs["method"] == "GET"
+    assert kwargs["full_url"] == f"{RESOURCE}/openai/deployments"
+    assert kwargs["retries"] == 0
+
+
+@pytest.mark.parametrize(
+    "chat_url, expected",
+    [
+        (
+            "https://r.services.ai.azure.com/openai/v1/chat/completions",
+            "https://r.services.ai.azure.com/openai/deployments",
+        ),
+        (
+            "https://r.openai.azure.com/openai/v1/chat/completions",
+            "https://r.openai.azure.com/openai/deployments",
+        ),
+        (
+            "https://apim.example.com/aoai/openai/v1/chat/completions",
+            "https://apim.example.com/aoai/openai/deployments",
+        ),
+        ("https://gw.example.com/v2/chat/completions", "https://gw.example.com/openai/deployments"),
+        ("https://gw.example.com:8443/v2/chat/completions", "https://gw.example.com:8443/openai/deployments"),
+        ("https://r.services.ai.azure.com/OpenAI/v1/chat/completions", "https://r.services.ai.azure.com/openai/deployments"),
+    ],
+)
+def test_deployments_url_of_the_chat_url(chat_url, expected):
+    assert deployments_url_of(chat_url) == expected
+
+
+@pytest.mark.parametrize(
+    "endpoint, expected",
+    [
+        ("https://r.services.ai.azure.com", "https://r.services.ai.azure.com/openai/deployments"),
+        ("https://r.openai.azure.com/", "https://r.openai.azure.com/openai/deployments"),
+        ("https://r.services.ai.azure.com/api/projects/p", "https://r.services.ai.azure.com/openai/deployments"),
+        ("https://r.services.ai.azure.com/openai/v1", "https://r.services.ai.azure.com/openai/deployments"),
+        ("https://gw.example.com/custom/chat/completions", "https://gw.example.com/openai/deployments"),
+        ("https://apim.example.com/aoai/openai/v1", "https://apim.example.com/aoai/openai/deployments"),
+    ],
+)
+def test_deployments_url_of_every_endpoint_form(endpoint, expected):
+    assert deployments_url_of(normalize_endpoint(endpoint)) == expected
+
+
+def test_list_models_pins_its_own_api_version(mocker):
+    client, mock_http = _client(mocker, return_value=DEPLOYMENTS_BODY, api_version="2024-10-21")
+    guardian_foundry_list_models_command(client, {})
+    assert mock_http.call_args.kwargs["params"] == {"api-version": "2022-12-01"}
+
+
+def test_list_models_sends_the_api_key_header(mocker):
+    client, mock_http = _client(mocker, return_value=DEPLOYMENTS_BODY, api_key="k")
+    guardian_foundry_list_models_command(client, {})
+    headers = mock_http.call_args.kwargs["headers"]
+    assert headers["api-key"] == "k" and "Authorization" not in headers
+
+
+def test_list_models_sends_the_key_as_a_bearer_token(mocker):
+    client, mock_http = _client(mocker, return_value=DEPLOYMENTS_BODY, auth_type=gf.AUTH_BEARER_KEY, api_key="k")
+    guardian_foundry_list_models_command(client, {})
+    headers = mock_http.call_args.kwargs["headers"]
+    assert headers["Authorization"] == "Bearer k" and "api-key" not in headers
+
+
+def test_list_models_sends_the_entra_token(mocker):
+    client, mock_http = _client(
+        mocker,
+        return_value=DEPLOYMENTS_BODY,
+        auth_type=gf.AUTH_ENTRA,
+        entra_tenant_id="tenant",
+        entra_client_id="client",
+        entra_client_secret="secret",
+    )
+    mocker.patch.object(client, "_entra_token", return_value="entra-token-1")
+    guardian_foundry_list_models_command(client, {})
+    assert mock_http.call_args.kwargs["headers"]["Authorization"] == "Bearer entra-token-1"
+
+
+@pytest.mark.parametrize("status", [400, 404, 405, 501])
+def test_list_models_without_a_deployments_route_is_reported_not_raised(mocker, status):
+    client, _ = _client(mocker, side_effect=_http_error(status, {"error": {"message": "nope"}}))
+    result = guardian_foundry_list_models_command(client, {})
+    assert result.outputs is None
+    text = result.readable_output
+    assert f"GET {RESOURCE}/openai/deployments answered HTTP {status}" in text
+    assert "no deployments route" in text and "Models + endpoints" in text
+
+
+def test_list_models_authentication_failure_raises_with_the_hint(mocker):
+    client, _ = _client(mocker, side_effect=_http_error(401, {"error": {"message": "bad key"}}, message="denied"))
+    with pytest.raises(DemistoException) as err:
+        guardian_foundry_list_models_command(client, {})
+    assert "Authentication failed (HTTP 401)" in str(err.value) and "denied" in str(err.value)
+
+
+def test_list_models_other_failures_keep_their_message(mocker):
+    client, _ = _client(mocker, side_effect=_http_error(500, None, message="server broke"))
+    with pytest.raises(DemistoException) as err:
+        guardian_foundry_list_models_command(client, {})
+    assert str(err.value) == "server broke"
+
+
+@pytest.mark.parametrize("payload", [{"data": [], "object": "list"}, {"object": "list"}, {"data": ["x", {"model": "m"}]}, []])
+def test_list_models_with_no_deployments_says_so(mocker, payload):
+    client, _ = _client(mocker, return_value=payload)
+    result = guardian_foundry_list_models_command(client, {})
+    assert result.outputs is None
+    assert "lists no deployments" in result.readable_output
+
+
+def test_list_models_warns_when_the_configured_model_is_not_deployed(mocker):
+    client, _ = _client(mocker, model="gpt-4o", return_value=DEPLOYMENTS_BODY)
+    result = guardian_foundry_list_models_command(client, {})
+    assert [r["configured"] for r in result.outputs] == [False, False]
+    assert "`gpt-4o` is not among these deployments" in result.readable_output
+    assert "DeploymentNotFound" in result.readable_output
+
+
+def test_main_runs_the_list_models_command(mocker, monkeypatch):
+    results = []
+    monkeypatch.setattr(gf, "return_results", results.append)
+    monkeypatch.setattr(gf.demisto, "params", lambda: {"endpoint": RESOURCE, "model": "gpt-5-mini", "api_key": "k"})
+    monkeypatch.setattr(gf.demisto, "args", lambda: {})
+    monkeypatch.setattr(gf.demisto, "command", lambda: "guardian-foundry-list-models")
+    monkeypatch.setattr(gf.Client, "_http_request", lambda self, **kwargs: DEPLOYMENTS_BODY)
+    gf.main()
+    assert results and results[0].outputs[0]["name"] == "gpt-5-mini"
+
+
+def test_the_yml_declares_the_list_models_command():
+    import pathlib
+    import yaml
+    doc = yaml.safe_load((pathlib.Path(__file__).parent / "GuardianFoundry.yml").read_text())
+    commands = {c["name"]: c for c in doc["script"]["commands"]}
+    command = commands["guardian-foundry-list-models"]
+    assert command["arguments"] == []
+    types = {o["contextPath"]: o["type"] for o in command["outputs"]}
+    assert types == {
+        "GuardianFoundry.Deployment.name": "String",
+        "GuardianFoundry.Deployment.model": "String",
+        "GuardianFoundry.Deployment.status": "String",
+        "GuardianFoundry.Deployment.scale_type": "String",
+        "GuardianFoundry.Deployment.configured": "Boolean",
+    }

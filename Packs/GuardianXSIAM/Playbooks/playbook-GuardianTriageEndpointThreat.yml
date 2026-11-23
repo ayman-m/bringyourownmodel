@@ -110,14 +110,16 @@ tasks:
       description: >-
         Reads the endpoint by host name (Core.Endpoint): status, isolation, operating system, last seen.
         Read-only.
-      script: '|||core-get-endpoints'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "4"
     scriptarguments:
+      command:
+        simple: "core-get-endpoints"
       hostname:
         simple: "${Guardian.Triage.inputs.host}"
       limit:
@@ -142,14 +144,16 @@ tasks:
       name: "Risky host record"
       description: >-
         Reads the platform's risk score and reasons for this host (Core.RiskyHost). Read-only.
-      script: '|||core-list-risky-hosts'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "5"
     scriptarguments:
+      command:
+        simple: "core-list-risky-hosts"
       host_id:
         simple: "${Guardian.Triage.inputs.host}"
     separatecontext: false
@@ -208,14 +212,16 @@ tasks:
       description: >-
         Reads how many endpoints across the tenant have seen this file (Core.AnalyticsPrevalence.Hash). Needs
         a SHA-256 hash; an MD5 or SHA-1 value leaves the sha256 input empty and skips this step. Read-only.
-      script: '|||core-get-hash-analytics-prevalence'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "14"
     scriptarguments:
+      command:
+        simple: "core-get-hash-analytics-prevalence"
       sha256:
         simple: "${Guardian.Triage.inputs.sha256}"
     separatecontext: false
@@ -278,14 +284,16 @@ tasks:
       name: "Events behind the detection"
       description: >-
         Reads the events that contributed to this detection (Core.ContributingEvent). Read-only.
-      script: '|||core-get-contributing-event'
+      script: 'GuardianLookup'
       type: regular
-      iscommand: true
+      iscommand: false
       brand: ""
     nexttasks:
       '#none#':
       - "8"
     scriptarguments:
+      command:
+        simple: "core-get-contributing-event"
       alert_ids:
         simple: "${incident.id}"
       limit:

@@ -1096,6 +1096,10 @@ GUARDIAN_CATALOG_ALIAS_PREFIXES = ("foundry", "bedrock", "vertex", "hf", "oci", 
 GUARDIAN_CATALOG_CHOICE_PARAM = "model_choice"
 GUARDIAN_CATALOG_CHOICE_CUSTOM = "Custom (use the deployment name below)"
 
+#: The "Catalogue model name" of the OpenAI-compatible integration: the public model that a gateway alias serves. When an
+#: instance has it, the catalogue is searched by this name, because the alias (the `model` param) is not in the catalogue.
+GUARDIAN_CATALOG_LABEL_PARAM = "model_label"
+
 _GUARDIAN_CATALOG_DATE_SUFFIXES = (
     r"[-@](\d{4})-(\d{2})-(\d{2})$",
     r"[-@](\d{4})(\d{2})(\d{2})$",
@@ -1178,10 +1182,11 @@ def guardian_catalog_lookup(catalog, name):
     return None
 
 
-def guardian_catalog_configured_model(params):
-    """The model an integration instance is configured to call, from its parameter list
-    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option,
-    else the free-text model / deployment name. ``None`` when neither is set."""
+def guardian_catalog_called_model(params):
+    """The model name an integration instance SENDS in its requests, from its parameter list
+    (``[{"name", "value"}, ...]``): the Foundry "Model" dropdown choice unless it is the Custom option, else the
+    free-text model / deployment name. ``None`` when neither is set. It ignores the Catalogue model name, so a run that
+    is routed to the instance's own model is recognised as not routed."""
     choice, model = None, None
     for param in params if isinstance(params, list) else []:
         if not isinstance(param, dict):
@@ -1195,6 +1200,18 @@ def guardian_catalog_configured_model(params):
         return choice
     model = model.strip() if isinstance(model, str) else ""
     return model or None
+
+
+def guardian_catalog_configured_model(params):
+    """The model name to look up in the catalogue for an integration instance: the "Catalogue model name"
+    (``model_label``) when the instance has one, else the name the instance sends (:func:`guardian_catalog_called_model`).
+    ``None`` when none is set."""
+    for param in params if isinstance(params, list) else []:
+        if isinstance(param, dict) and param.get("name") == GUARDIAN_CATALOG_LABEL_PARAM:
+            label = param.get("value")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+    return guardian_catalog_called_model(params)
 
 
 def guardian_catalog_parse(contents):
@@ -1603,7 +1620,8 @@ def guardian_search_integrations():
 
 def guardian_enabled_llm_provider(response):
     """The first ENABLED Guardian LLM provider instance (an integration that offers `guardian-llm-chat`) in an
-    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model"}``. Pure."""
+    integration-search response, or ``None``: ``{"brand", "instance_name", "configured_model", "called_model"}``.
+    ``configured_model`` is the name to look up in the catalogue; ``called_model`` is the name the instance sends. Pure."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     brands = set()
@@ -1632,7 +1650,8 @@ def guardian_enabled_llm_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -2809,7 +2828,9 @@ def _guardian_catalog_positive(value):
 
 def guardian_catalog_platform(integration_brand):
     """The cloud platform whose provider limits apply to a Guardian integration: GuardianFoundry ->
-    ``azure-foundry``, GuardianVertex -> ``vertex``; anything else (GuardianCohere is self-hosted) -> ``None``."""
+    ``azure-foundry``, GuardianVertex -> ``vertex``; anything else -> ``None``. GuardianCohere and GuardianOpenAI are
+    deliberately absent: they reach a self-hosted or gateway-fronted model, which has no cloud provider cap, so only the
+    vendor's documented limits apply to it."""
     key = re.sub(r"[^a-z0-9]", "", str(integration_brand or "").lower())
     return GUARDIAN_CATALOG_PLATFORMS.get(key)
 
@@ -3135,8 +3156,9 @@ def guardian_tiercheck_provider_brands(response):
 
 def guardian_tiercheck_enabled_provider(response):
     """The first ENABLED Guardian LLM provider instance in an integration-search response, or ``None``:
-    ``{"brand", "instance_name", "configured_model"}``. ``configured_model`` is the model the instance calls:
-    the Foundry "Model" dropdown choice unless it is the Custom option, else the free-text model."""
+    ``{"brand", "instance_name", "configured_model", "called_model"}``. ``configured_model`` is the name to look up in the
+    catalogue: the instance's Catalogue model name when it has one, else the name it sends. ``called_model`` is the name it
+    sends: the Foundry "Model" dropdown choice unless it is the Custom option, else the free-text model."""
     if not isinstance(response, dict) or not isinstance(response.get("instances"), list):
         return None
     provider_brands = guardian_tiercheck_provider_brands(response)
@@ -3151,7 +3173,8 @@ def guardian_tiercheck_enabled_provider(response):
             continue
         data = inst.get("data") if isinstance(inst.get("data"), list) else []
         return {"brand": inst.get("brand"), "instance_name": inst.get("name"),
-                "configured_model": guardian_catalog_configured_model(data)}
+                "configured_model": guardian_catalog_configured_model(data),
+                "called_model": guardian_catalog_called_model(data)}
     return None
 
 
@@ -3712,7 +3735,10 @@ def guardian_tiercheck_run(model=None, read_only=False):
     response = guardian_tiercheck_search()
     loaded = guardian_tiercheck_profile_read()
     requested = (model or "").strip()
-    if requested and requested.lower() != str((guardian_tiercheck_enabled_provider(response) or {}).get("configured_model") or "").lower():
+    provider_now = guardian_tiercheck_enabled_provider(response) or {}
+    # a model the routing names is "routed" only when it is neither the name the instance sends nor its catalogue name
+    own_names = {str(provider_now.get(k) or "").lower() for k in ("called_model", "configured_model")}
+    if requested and requested.lower() not in own_names:
         return guardian_tiercheck_routed_run(settings, response, loaded, requested)
     sync = guardian_tiercheck_catalog_sync(settings, response, loaded, read_only=read_only)
     configured = sync["configured_model"] or (guardian_tiercheck_enabled_provider(response) or {}).get("configured_model")

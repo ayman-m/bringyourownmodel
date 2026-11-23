@@ -42,7 +42,7 @@ tasks:
       description: >-
         Renders this incident's currently-pending guardian_approvals_ledger
         rows (approval_id, gated action, risk tier, requested time) plus the
-        agent's most recent conclusion, exactly like GuardianAgentRunLayout's
+        agent's most recent conclusion, exactly like the Agent Run layout's
         own Recommended Actions section -- an on-demand snapshot for an
         operator running this playbook manually. Resolve with
         !guardian-approve / !guardian-deny in the War Room; this task itself
