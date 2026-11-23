@@ -2935,6 +2935,72 @@ def guardian_strip_issue_section_deep(value, _depth=0):
     return value
 
 
+# --- The inbox: how anybody outside a running session talks to it -----------------------------------------------------------
+#: `Guardian.Inbox` in the incident context is append-only: a chat message, a stop, a request to compact or a wake-up is one
+#: event, added with `guardian_inbox_results` (the key field `id` makes the server append instead of replace). The session is the only
+#: writer of `Guardian.Loop`; it keeps the ids of the events it has applied in its own state.
+GUARDIAN_INBOX_CONTEXT_KEY = "Inbox"
+GUARDIAN_INBOX_KINDS = ("chat", "stop", "compact", "wake")
+#: The most events one read returns (the newest ones).
+GUARDIAN_INBOX_MAX_EVENTS = 200
+GUARDIAN_INBOX_TEXT_MAX_CHARS = 4000
+
+
+def guardian_inbox_event(kind, text="", by="", args=None):
+    """One inbox event: ``{id, time, kind, text, by, args}``. `id` is 16 hex characters, `time` is ISO-8601 UTC with
+    microseconds (events sort by it), `text` is cut to GUARDIAN_INBOX_TEXT_MAX_CHARS, `args` is a dict (``{}`` when none)."""
+    import uuid
+    from datetime import datetime, timezone
+
+    return {
+        "id": uuid.uuid4().hex[:16],
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "kind": kind,
+        "text": str(text or "")[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+        "by": str(by or ""),
+        "args": dict(args) if isinstance(args, dict) else {},
+    }
+
+
+def guardian_inbox_events(value):
+    """The well-formed events of a `Guardian.Inbox` value, oldest first (by time, then id), at most
+    GUARDIAN_INBOX_MAX_EVENTS (the newest). One append leaves a dict in the context and the second turns it into a list, and the
+    server does not keep the order of a list, so both shapes are read and the order is rebuilt here. Anything that is not an
+    event, an event of an unknown kind, an event without an id and a second event with an id already seen are dropped."""
+    if isinstance(value, dict):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return []
+    events = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        event_id, kind = item.get("id"), item.get("kind")
+        if not isinstance(event_id, str) or not event_id.strip() or kind not in GUARDIAN_INBOX_KINDS or event_id in seen:
+            continue
+        seen.add(event_id)
+        text, by, when = item.get("text"), item.get("by"), item.get("time")
+        events.append({
+            "id": event_id,
+            "time": when if isinstance(when, str) else "",
+            "kind": kind,
+            "text": (text if isinstance(text, str) else "" if text is None else str(text))[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+            "by": by if isinstance(by, str) else "",
+            "args": item["args"] if isinstance(item.get("args"), dict) else {},
+        })
+    events.sort(key=lambda event: (event["time"], event["id"]))
+    return events[-GUARDIAN_INBOX_MAX_EVENTS:]
+
+
+def guardian_inbox_results(event, readable):
+    """The command result that appends `event` to `Guardian.Inbox`."""
+    return CommandResults(outputs_prefix="{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_INBOX_CONTEXT_KEY), outputs_key_field="id",
+                          outputs=event, readable_output=readable, ignore_auto_extract=True)
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 

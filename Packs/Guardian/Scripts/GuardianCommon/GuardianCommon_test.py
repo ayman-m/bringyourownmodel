@@ -2563,3 +2563,179 @@ def test_a_gateway_alias_alone_is_unknown_to_the_catalogue_and_with_the_catalogu
     monkeypatch.setattr(gc, "guardian_search_integrations", lambda: response(None))
     assert gc.guardian_catalog_size_for_run({}, None, catalog) is None
     assert gc.guardian_enabled_llm_provider(response("Qwen3.8-Flash-Next"))["configured_model"] == "Qwen3.8-Flash-Next"
+
+
+# --- the inbox -----------------------------------------------------------------------------------------------------------------
+
+
+def test_an_inbox_event_has_the_documented_shape():
+    event = gc.guardian_inbox_event("chat", "x" * 5000, "alice", {"keep_recent": 3})
+    assert set(event) == {"id", "time", "kind", "text", "by", "args"}
+    assert len(event["id"]) == 16 and int(event["id"], 16) >= 0
+    assert event["time"].endswith("Z") and gc.guardian_ts_parse(event["time"]) is not None
+    assert event["kind"] == "chat" and len(event["text"]) == gc.GUARDIAN_INBOX_TEXT_MAX_CHARS == 4000
+    assert event["by"] == "alice" and event["args"] == {"keep_recent": 3}
+    plain = gc.guardian_inbox_event("wake")
+    assert plain["text"] == "" and plain["by"] == "" and plain["args"] == {} and plain["id"] != event["id"]
+    assert gc.guardian_inbox_event("stop", None, None, "not a dict")["args"] == {}
+
+
+def test_inbox_events_come_back_oldest_first_whatever_order_the_server_kept():
+    # one append leaves a dict, the second turns it into a list, and the list is not in call order
+    late = {"id": "b", "time": "2026-11-23T10:00:02.000000Z", "kind": "stop", "text": "t", "by": "u", "args": {}}
+    early = {"id": "a", "time": "2026-11-23T10:00:01.000000Z", "kind": "chat", "text": "hi", "by": "", "args": {}}
+    assert [e["id"] for e in gc.guardian_inbox_events([late, early])] == ["a", "b"]
+    assert gc.guardian_inbox_events(late) == [late]
+    same_time = [dict(early, id="z"), dict(early, id="m")]
+    assert [e["id"] for e in gc.guardian_inbox_events(same_time)] == ["m", "z"]
+
+
+@pytest.mark.parametrize("value", [None, "text", 7, [], {}, ["a", 1, None], [{"id": "x"}], [{"kind": "chat"}], [{"id": "x", "kind": "shout"}],
+                                   [{"id": "", "kind": "chat"}], [{"id": 5, "kind": "chat"}]])
+def test_a_value_that_holds_no_well_formed_event_gives_no_events(value):
+    assert gc.guardian_inbox_events(value) == []
+
+
+def test_malformed_fields_of_an_event_are_normalised_and_a_repeated_id_is_dropped():
+    events = gc.guardian_inbox_events([
+        {"id": "a", "kind": "chat", "text": 12, "by": ["x"], "args": "no", "time": 5},
+        {"id": "a", "kind": "stop"},
+        {"id": "n", "kind": "wake", "text": None},
+    ])
+    assert [e["id"] for e in events] == ["a", "n"]  # equal times (none given) sort by id
+    first = next(e for e in events if e["id"] == "a")
+    assert first == {"id": "a", "time": "", "kind": "chat", "text": "12", "by": "", "args": {}}
+
+
+def test_a_read_returns_at_most_the_newest_events():
+    items = [{"id": "e{:04d}".format(i), "time": "2026-11-23T10:{:02d}:{:02d}.000000Z".format(i // 60, i % 60), "kind": "wake"} for i in range(250)]
+    events = gc.guardian_inbox_events(items)
+    assert len(events) == gc.GUARDIAN_INBOX_MAX_EVENTS == 200
+    assert events[0]["id"] == "e0050" and events[-1]["id"] == "e0249"
+
+
+def test_the_inbox_result_appends_by_id_without_extracting_indicators():
+    event = gc.guardian_inbox_event("chat", "see 198.51.100.7", "alice")
+    result = gc.guardian_inbox_results(event, "Message queued.")
+    assert result.outputs_prefix == "Guardian.Inbox" and result.outputs == event
+    assert result.outputs_key_field == "id" and result._outputs_key_field == ["id"]
+    assert result.readable_output == "Message queued." and result.ignore_auto_extract is True
+    assert gc.GUARDIAN_INBOX_CONTEXT_KEY == "Inbox" and gc.GUARDIAN_INBOX_KINDS == ("chat", "stop", "compact", "wake")
+
+
+# --- the state of a loop-driven session (XSOAR pack only) ----------------------------------------------------------------------
+
+
+class FakeListServer:
+    """`getList`, `setList` and `createList` for one List, as the server answers them."""
+
+    def __init__(self, monkeypatch, text=None, read_error=None, write_error=None):
+        self.text = text
+        self.read_error = read_error
+        self.write_error = write_error
+        self.calls = []
+        monkeypatch.setattr(gc.demisto, "executeCommand", self.execute)
+        monkeypatch.setattr(gc.demisto, "error", lambda *a, **k: None)
+
+    def execute(self, command, args):
+        self.calls.append(command)
+        if command == "getList":
+            if self.read_error:
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": self.read_error}]
+            if self.text is None:
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": "Item not found (9)"}]
+            return [{"Type": 1, "ContentsFormat": "text", "Contents": self.text}]
+        if self.write_error:
+            return [{"Type": 4, "ContentsFormat": "text", "Contents": self.write_error}]
+        if command == "setList" and self.text is None:
+            return [{"Type": 4, "ContentsFormat": "text", "Contents": "Item not found (9)"}]
+        self.text = args["listData"]
+        return [{"Type": 1, "ContentsFormat": "text", "Contents": "Done"}]
+
+
+def test_a_loop_state_round_trips_with_its_header_and_hides_the_text_the_platform_substitutes():
+    state = {"status": "running", "session_id": "s1", "tick": 4, "heartbeat": "2026-11-23T10:00:00Z", "pass_limit": 45,
+             "messages": [{"role": "tool", "content": "log ${incident.id} " + "z" * 200000}],
+             "pending": {"approval_id": "a-1", "kind": "tool", "since_epoch": 100, "deadline_epoch": 3700}}
+    text = gc.guardian_loopstate_pack(state, {"token": "t", "driver": "loop", "begun_at": "2026-11-23T09:00:00Z", "passes": 6,
+                                              "inflight": {"turn": 4, "attempt": 1}, "stray": "dropped"})
+    record = json.loads(text)
+    assert "${" not in text and len(text) < 3000 and record["v"] == 1 and record["enc"] == "zlib-b64" and "stray" not in record
+    assert (record["token"], record["driver"], record["begun_at"], record["passes"], record["pass_limit"], record["heartbeat"]) == (
+        "t", "loop", "2026-11-23T09:00:00Z", 6, 45, "2026-11-23T10:00:00Z")
+    assert (record["status"], record["session_id"], record["tick"], record["inflight"]) == ("running", "s1", 4, {"turn": 4, "attempt": 1})
+    assert record["waiting"] == {"kind": "approval", "approval_id": "a-1", "since_epoch": 100, "deadline_epoch": 3700}
+    assert gc.guardian_loopstate_unpack(text) == state
+
+
+def test_the_header_says_what_a_session_waits_for_and_a_state_wins_over_the_header():
+    asked = {"status": "running", "awaiting_analyst": {"question": "q", "since_epoch": 5, "deadline_epoch": 1805}}
+    assert json.loads(gc.guardian_loopstate_pack(asked))["waiting"] == {"kind": "analyst", "since_epoch": 5, "deadline_epoch": 1805}
+    assert "waiting" not in json.loads(gc.guardian_loopstate_pack({"status": "running", "pending": None, "awaiting_analyst": None}))
+    record = json.loads(gc.guardian_loopstate_pack({"status": "done", "tick": 9}, {"status": "running", "tick": 1}))
+    assert (record["status"], record["tick"]) == ("done", 9)
+
+
+def test_a_session_that_has_begun_has_a_header_and_no_state():
+    text = gc.guardian_loopstate_pack(None, {"token": "t", "driver": "loop", "status": "running", "passes": 0, "begun_at": "2026-11-23T09:00:00Z"})
+    record = json.loads(text)
+    assert record["token"] == "t" and record["status"] == "running" and record["passes"] == 0 and "state" not in record
+    assert gc.guardian_loopstate_unpack(text) is None
+
+
+@pytest.mark.parametrize("text", [None, "", "{}", "not json", json.dumps({"v": 9, "state": "x"}), json.dumps({"v": 1, "state": "@@@"}), "[1]",
+                                  json.dumps({"v": 1, "stub": True, "status": "done"})])
+def test_a_list_value_that_holds_no_state_unpacks_to_none(text):
+    assert gc.guardian_loopstate_unpack(text) is None
+
+
+def test_the_stub_keeps_the_header_and_drops_the_transcript():
+    stub = json.loads(gc.guardian_loopstate_stub({"status": "done", "session_id": "s1", "tick": 8, "messages": ["x"]},
+                                                 {"token": "t", "driver": "loop", "begun_at": "b", "passes": 9, "inflight": {"turn": 1}}))
+    assert stub["stub"] is True and (stub["token"], stub["driver"], stub["begun_at"], stub["passes"]) == ("t", "loop", "b", 9)
+    assert (stub["status"], stub["session_id"], stub["tick"]) == ("done", "s1", 8) and "inflight" not in stub and "messages" not in stub
+
+
+def test_read_record_gives_the_header_and_the_state_and_tells_a_missing_list_from_a_failed_read(monkeypatch):
+    server = FakeListServer(monkeypatch, gc.guardian_loopstate_pack({"status": "running", "tick": 2}, {"token": "t"}))
+    record, state, ok = gc.guardian_loopstate_read_record("77")
+    assert record["token"] == "t" and state["tick"] == 2 and ok is True
+    assert FakeListServer(monkeypatch).text is None and gc.guardian_loopstate_read_record("77") == (None, None, True)  # no List: a read that worked
+    FakeListServer(monkeypatch, read_error="the server is busy")
+    assert gc.guardian_loopstate_read_record("77") == (None, None, False)  # the read failed: nothing is known
+
+
+def test_write_creates_the_list_on_the_first_write_and_says_when_a_write_failed(monkeypatch):
+    server = FakeListServer(monkeypatch)
+    assert gc.guardian_loopstate_write("77", "v1") is True and server.calls == ["setList", "createList"] and server.text == "v1"
+    assert gc.guardian_loopstate_write("77", "v2") is True and server.calls[-1] == "setList"
+    assert gc.guardian_loopstate_write("77", "v3") is True and server.text == "v3"
+    assert gc.guardian_loopstate_write("77", "v4") is True
+    failing = FakeListServer(monkeypatch, text="x", write_error="disk full")
+    assert gc.guardian_loopstate_write("77", "v") is False and failing.text == "x"
+
+
+def test_a_fenced_write_is_made_only_when_the_list_holds_the_token_the_writer_read(monkeypatch):
+    server = FakeListServer(monkeypatch, gc.guardian_loopstate_pack(None, {"token": "t1", "status": "running"}))
+    assert gc.guardian_loopstate_write_fenced("77", "next", "t1") is True and server.text == "next"
+    server.text = gc.guardian_loopstate_pack(None, {"token": "t2", "status": "running"})
+    before = server.text
+    assert gc.guardian_loopstate_write_fenced("77", "stale", "t1") == "superseded" and server.text == before
+    assert gc.guardian_loopstate_write_fenced("77", "stale", None) == "superseded" and server.text == before
+
+
+def test_an_absent_token_equals_an_absent_token_and_a_missing_list_is_written(monkeypatch):
+    server = FakeListServer(monkeypatch)
+    assert gc.guardian_loopstate_write_fenced("77", "first", None) is True and server.text == "first"
+    assert gc.guardian_loopstate_write_fenced("77", "second", "") is True  # "first" is no record: no token held
+    server.text = json.dumps({"v": 1, "status": "running"})  # an older session: a header with no token
+    assert gc.guardian_loopstate_write_fenced("77", "adopted", None) is True and server.text == "adopted"
+    server.text = "{}"
+    assert gc.guardian_loopstate_write_fenced("77", "after a reset", None) is True
+
+
+def test_a_fenced_write_makes_no_write_when_the_header_cannot_be_read_or_the_write_fails(monkeypatch):
+    server = FakeListServer(monkeypatch, "kept", read_error="the server is busy")
+    assert gc.guardian_loopstate_write_fenced("77", "new", None) is False and "setList" not in server.calls
+    failing = FakeListServer(monkeypatch, gc.guardian_loopstate_pack(None, {"token": "t"}), write_error="disk full")
+    assert gc.guardian_loopstate_write_fenced("77", "new", "t") is False

@@ -73,6 +73,14 @@ args:
   isArray: false
   default: false
   secret: false
+- name: chain_token
+  description: >-
+    Set by the tick itself on the scheduled runs of its chain; leave it empty. A run whose token is not the one the
+    session's state holds belongs to an older chain and stops at once.
+  required: false
+  isArray: false
+  default: false
+  secret: false
 comment: >-
   One step of the agent's reasoning loop. Each tick checks the kill switch, makes one model turn, charges its
   cost, runs any tool calls the model requested through GuardianToolBridge, saves the whole `Guardian.Loop`

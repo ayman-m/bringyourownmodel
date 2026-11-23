@@ -248,9 +248,44 @@ def _install(
     monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": incident_id} if incident_id else {})
     monkeypatch.setattr(tick.demisto, "error", lambda msg: None)
     monkeypatch.setattr(tick.demisto, "info", lambda msg: None)
+    monkeypatch.setattr(tick, "guardian_tick_now", lambda: NOW, raising=False)
     ctx["_incidents"] = fake_incidents
     ctx["_approvals_ledger"] = list_payloads["guardian_approvals_ledger"]
     return ctx
+
+
+NOW = 1_800_000_000
+
+
+def _clock(monkeypatch, now=NOW):
+    """The tick's clock for the test, in whole seconds. Move it between runs with ``clock["now"] = ...``."""
+    clock = {"now": now}
+    monkeypatch.setattr(tick, "guardian_tick_now", lambda: clock["now"], raising=False)
+    return clock
+
+
+def _loop_with(**fields):
+    """A running `Guardian.Loop` state of a session at turn 3 with a short transcript."""
+    state = {
+        "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "investigate"}],
+        "tick": 3, "run_id": "999", "status": "running", "consec_fails": 0, "empty_turns": 0,
+        "pending": None, "pending_ticks": 0, "dropped_count": 0, "awaiting_analyst": None, "awaiting_ticks": 0,
+        "pending_user_input": [],
+    }
+    state.update(fields)
+    return {"Loop": state, "ToolCatalog": []}
+
+
+def _bridge_recorder():
+    """A GuardianToolBridge handler that records every call and fails the test's own expectations only through ``calls``."""
+    calls = []
+
+    def handle(args):
+        calls.append(args)
+        return [{"Type": 1, "Contents": {"tool_result": {"status": "ok", "ok": True, "result": {}, "error": None}, "audit": {}}}]
+
+    handle.calls = calls
+    return handle
 
 
 def _ok_getlist(contents):
@@ -2068,90 +2103,421 @@ def test_pending_approval_short_circuits_without_model_turn(monkeypatch):
     # have raised AssertionError, which pytest would report as a failure.
 
 
-def test_pending_approval_still_terminates_at_max_ticks(monkeypatch):
-    # Review round-1 IMPORTANT-2 regression: a loop_state stuck with `pending`
-    # set must still terminate at the MAX_TICKS ceiling, rather than the
-    # pending short-circuit returning reschedule=True forever because it used
-    # to be checked (and return) BEFORE the ceiling check ever ran.
+def test_pending_approval_waits_at_the_ceiling_and_the_summary_follows_at_its_deadline(monkeypatch):
+    # An approval parked on the last normal turn meets the turn limit on the very next run. The turn limit does not shorten a
+    # person's time to answer: the run waits (as it always did), and the summary follows when the request has expired.
     llm_handler = _llm_handler_sequence([_completion(content="Forced summary despite pending")])
+    ledger = [{"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "status": "pending"}]
     ctx = _install(
         monkeypatch,
         settings={"MAX_TICKS": 1, "tick_cadence_seconds": 12, "batch_cap": 25},
+        approvals_ledger=ledger,
         command_handlers={"guardian-llm-chat": llm_handler},
     )
-    ctx["Guardian"] = {
-        "Loop": {
-            "messages": [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}],
-            "tick": 0,
-            "run_id": "999",
-            "status": "running",
-            "consec_fails": 0,
-            "empty_turns": 0,
-            "pending": {"tool_call_id": "call_1"},
-            "pending_ticks": 0,
-            "dropped_count": 0,
-        },
-        "ToolCatalog": [],
-    }
+    clock = _clock(monkeypatch)
+    ctx["Guardian"] = _loop_with(tick=0, pending={"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident",
+                                                  "since_epoch": NOW, "deadline_epoch": NOW + 3600})
+
+    waiting = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    assert waiting["reschedule"] is True and waiting["waiting"] == "approval" and not llm_handler.calls
+    assert ledger[0]["status"] == "pending" and ctx["Guardian"]["Loop"]["pending"] is not None
+    assert "reached its tick ceiling" not in waiting["narration"]
+
+    clock["now"] = NOW + 3600
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    assert outcome["reschedule"] is False and "reached its tick ceiling" in outcome["narration"]
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] == "done" and loop["pending"] is None and ledger[0]["status"] == "expired"
+    assert len(llm_handler.calls) == 1 and llm_handler.calls[0]["tool_choice"] == "none"
+    assert any("(approval approval-1) was not approved within 60 minutes" in str(m.get("content")) for m in loop["messages"])
+
+
+def test_pending_approval_past_its_deadline_counts_as_denied_and_the_session_goes_on(monkeypatch):
+    # An approval waits for approval_sla_minutes. At the deadline the request counts as denied: the ledger row is expired,
+    # the model is told, nothing is run, and the session is NOT stopped -- the model goes on to a conclusion.
+    ledger = [{"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "status": "pending"}]
+    llm_handler = _llm_handler_sequence([_completion(content="Concluding without the field update.")])
+    bridge = _bridge_recorder()
+    ctx = _install(monkeypatch, approvals_ledger=ledger, command_handlers={"guardian-llm-chat": llm_handler, "GuardianToolBridge": bridge})
+    clock = _clock(monkeypatch)
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident",
+                                          "since_epoch": NOW, "deadline_epoch": NOW + 3600})
+
+    clock["now"] = NOW + 3599
+    waiting = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    assert waiting["reschedule"] is True and waiting["waiting"] == "approval" and not llm_handler.calls
+    assert ledger[0]["status"] == "pending"
+
+    clock["now"] = NOW + 3600
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    assert "ESCALATED" not in outcome["narration"] and "Approval expired" in outcome["narration"]
+    assert outcome["waiting"] is None and len(llm_handler.calls) == 1
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] == "done" and loop["pending"] is None and loop["pending_ticks"] == 0
+    assert ledger[0]["status"] == "expired" and ledger[0]["resolved_by"] == "system:sla_cap"
+    assert ledger[0]["reason"] == "not resolved within 60 minutes"
+    notes = [m["content"] for m in loop["messages"] if str(m.get("content")).startswith("[System]: your request to run")]
+    assert notes == ["[System]: your request to run setIncident (approval approval-1) was not approved within 60 minutes and was "
+                     "not run. Treat it as denied: do not request it again; continue without it and conclude."]
+    assert bridge.calls == []
+
+
+def test_pending_approval_marked_expired_by_housekeeping_counts_as_denied_at_once(monkeypatch):
+    ledger = [{"approval_id": "approval-1", "kind": "plan", "status": "expired", "reason": "housekeeping"}]
+    llm_handler = _llm_handler_sequence([_completion(content="Concluding without the plan.")])
+    bridge = _bridge_recorder()
+    ctx = _install(monkeypatch, approvals_ledger=ledger, command_handlers={"guardian-llm-chat": llm_handler, "GuardianToolBridge": bridge})
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "plan", "since_epoch": NOW, "deadline_epoch": NOW + 3600})
+
     outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
 
-    assert outcome["reschedule"] is False
-    assert "reached its tick ceiling" in outcome["narration"]
+    assert outcome["waiting"] is None
     loop = ctx["Guardian"]["Loop"]
-    assert loop["status"] == "done"
-    # The forced no-tools summary call must have actually been made (proves
-    # the ceiling branch ran instead of the pending short-circuit returning
-    # first).
-    assert len(llm_handler.calls) == 1
-    assert llm_handler.calls[0]["tool_choice"] == "none"
+    assert loop["pending"] is None and len(llm_handler.calls) == 1 and bridge.calls == []
+    assert any("your request to run the plan (approval approval-1) was not approved within 60 minutes" in str(m.get("content"))
+               for m in loop["messages"])
+    assert ledger[0]["reason"] == "housekeeping"  # a row that is no longer pending is left as it is
 
 
-def test_pending_approval_force_exits_after_pending_ticks_limit(monkeypatch):
-    # Review round-1 IMPORTANT-2 regression, now Task 3.1's real SLA/cap:
-    # even below the MAX_TICKS ceiling, a `pending` that never resolves must
-    # not reschedule forever -- GUARDIAN_MAX_PENDING_TICKS bounds it to a
-    # "stopped" (hold+escalate) force-exit, and the ledger row is marked
-    # "expired" (never auto-executed).
+def test_pending_approval_whose_row_cannot_be_read_waits_until_the_deadline_then_expires(monkeypatch):
+    llm_handler = _llm_handler_sequence([_completion(content="Concluding.")])
+    bridge = _bridge_recorder()
+    ctx = _install(monkeypatch, approvals_ledger=[], command_handlers={"guardian-llm-chat": llm_handler, "GuardianToolBridge": bridge})
+    clock = _clock(monkeypatch)
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-gone", "kind": "tool", "tool_name": "setIncident",
+                                          "since_epoch": NOW, "deadline_epoch": NOW + 600})
+
+    clock["now"] = NOW + 599
+    assert tick.guardian_reasoning_tick_run({"prompt": "x"})["waiting"] == "approval"
+    assert ctx["Guardian"]["Loop"]["pending"] is not None and not llm_handler.calls
+
+    clock["now"] = NOW + 600
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["pending"] is None and len(llm_handler.calls) == 1 and bridge.calls == []
+    assert any("(approval approval-gone) was not approved within 60 minutes" in str(m.get("content")) for m in loop["messages"])
+
+
+def test_a_pending_wait_saved_before_waits_had_a_clock_gets_one_and_waits(monkeypatch):
+    ledger = [{"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "status": "pending"}]
+    llm_handler = _llm_handler_sequence([_completion(content="Concluding.")])
+    ctx = _install(monkeypatch, approvals_ledger=ledger, command_handlers={"guardian-llm-chat": llm_handler})
+    clock = _clock(monkeypatch)
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_tick": 2}, pending_ticks=9)
+
+    first = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    # the old tick cap (10 runs) is gone: nine runs already waited and it still waits
+    assert first["waiting"] == "approval" and not llm_handler.calls
+    pending = ctx["Guardian"]["Loop"]["pending"]
+    assert (pending["since_epoch"], pending["deadline_epoch"]) == (NOW, NOW + 3600)
+    clock["now"] = NOW + 3600
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+    assert ctx["Guardian"]["Loop"]["pending"] is None and ledger[0]["status"] == "expired"
+
+
+def test_waiting_runs_post_their_line_first_and_then_every_ten_minutes_only(monkeypatch):
     ledger = [{"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "status": "pending"}]
     ctx = _install(monkeypatch, approvals_ledger=ledger)
-    ctx["Guardian"] = {
-        "Loop": {
-            "messages": [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}],
-            "tick": 2,
-            "run_id": "999",
-            "status": "running",
-            "consec_fails": 0,
-            "empty_turns": 0,
-            "pending": {"approval_id": "approval-1", "kind": "tool"},
-            "pending_ticks": 0,
-            "dropped_count": 0,
-        },
-        "ToolCatalog": [],
-    }
+    clock = _clock(monkeypatch)
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 3600})
 
-    outcome = None
-    for _ in range(tick.GUARDIAN_MAX_PENDING_TICKS):
-        outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
-        if not outcome["reschedule"]:
-            break
+    narrations = []
+    for offset in (0, 60, 120, 599, 600, 660, 1200):
+        clock["now"] = NOW + offset
+        outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+        assert outcome["reschedule"] is True and outcome["cadence"] == 60 and outcome["waiting"] == "approval"
+        narrations.append(outcome["narration"])
 
-    assert outcome["reschedule"] is False
-    assert "ESCALATED" in outcome["narration"]
-    assert "approval-1" in outcome["narration"]
-    narration = outcome["narration"]
-    assert "The request was not run" in narration and "!guardian-chat" in narration
-    assert "run GuardianAgentLoop again if this session was started by it" in narration
-    assert "any other Guardian playbook run again starts a new session" in narration
-    assert "re-run GuardianAgentLoop to resume" not in narration
+    assert [bool(text) for text in narrations] == [True, False, False, False, True, False, True]
+    assert narrations[1] == "" and "pending human approval" in narrations[0]
+    assert ctx["Guardian"]["Loop"]["wait_notice_epoch"] == NOW + 1200
+
+
+def test_the_line_of_a_new_wait_is_posted_at_once_even_when_an_old_one_was_posted_a_minute_ago():
+    state = {"wait_notice_epoch": NOW}
+    newer = {"since_epoch": NOW + 30, "deadline_epoch": NOW + 3630}
+    older = {"since_epoch": NOW - 60, "deadline_epoch": NOW + 3600}
+    assert tick.guardian_tick_wait_notice(state, older, "line", NOW + 60) == ""
+    assert tick.guardian_tick_wait_notice(state, newer, "line", NOW + 60) == "line"
+    assert state["wait_notice_epoch"] == NOW + 60
+
+
+def test_a_waiting_main_schedules_the_next_run_in_a_minute_and_returns_nothing_to_read(monkeypatch):
+    ledger = [{"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "status": "pending"}]
+    ctx = _install(monkeypatch, approvals_ledger=ledger)
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 3600},
+                                 wait_notice_epoch=NOW)
+    monkeypatch.setattr(tick.demisto, "args", lambda: {"prompt": "x"})
+
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    tick.main()
+
+    result = csp.RESULTS[0]
+    assert result.scheduled_command._next_run == "60" and not result.readable_output
+    assert result.to_context()["HumanReadable"] in (None, "")
+
+
+def test_expiry_note_names_the_tool_or_the_plan_and_falls_back_to_the_ledger_row():
+    note = tick.guardian_tick_build_expiry_note({"approval_id": "a-1", "kind": "tool", "tool_name": "setIncident"}, 45)
+    assert note == ("[System]: your request to run setIncident (approval a-1) was not approved within 45 minutes and was not run. "
+                    "Treat it as denied: do not request it again; continue without it and conclude.")
+    assert "run the plan (approval p-9)" in tick.guardian_tick_build_expiry_note({"approval_id": "p-9", "kind": "plan"}, 60)
+    assert "run isolateEndpoint (approval a-2)" in tick.guardian_tick_build_expiry_note(
+        {"approval_id": "a-2"}, 60, {"tool_name": "isolateEndpoint"})
+    assert "run the action (approval a-3)" in tick.guardian_tick_build_expiry_note({"approval_id": "a-3"}, 60)
+
+
+def test_the_pass_limit_note_never_says_the_request_was_not_approved_in_time():
+    note = tick.guardian_tick_build_pass_limit_note({"approval_id": "a-1", "tool_name": "setIncident"})
+    assert note == ("[System]: your request to run setIncident (approval a-1) was not resolved before the session reached its pass "
+                    "limit, so it was not run. Do not request it again; conclude without it.")
+    assert "not approved within" not in note and "the plan (approval p-1)" in tick.guardian_tick_build_pass_limit_note({"approval_id": "p-1", "kind": "plan"})
+
+
+def _iso(offset):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(NOW + offset, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _consuming_bridge(ledger):
+    """A GuardianToolBridge that spends the approval it is given, as the real one does (`consumed`), and records its calls."""
+    calls = []
+
+    def handle(args):
+        calls.append(args)
+        for row in ledger:
+            if row.get("approval_id") == args.get("approval_id"):
+                row["consumed"] = True
+        return [{"Type": 1, "Contents": {"tool_result": {"status": "ok", "ok": True, "result": {"done": True}, "error": None}, "audit": {}}}]
+
+    handle.calls = calls
+    return handle
+
+
+def _ceiling_run(monkeypatch, ledger, pending=None, bridge=None, settings=None, **state):
+    """A session at its turn limit (MAX_TICKS 1, turn 0) with a request waiting for approval."""
+    llm = _llm_handler_sequence([_completion(content="Forced summary.")])
+    bridge = bridge or _consuming_bridge(ledger)
+    ctx = _install(monkeypatch, settings=settings or {"MAX_TICKS": 1, "tick_cadence_seconds": 12, "batch_cap": 25}, approvals_ledger=ledger,
+                   command_handlers={"guardian-llm-chat": llm, "GuardianToolBridge": bridge})
+    fields = {"tick": 0, "pending": pending or {"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident",
+                                                  "since_epoch": NOW - 60, "deadline_epoch": NOW + 3540}}
+    fields.update(state)
+    ctx["Guardian"] = _loop_with(**fields)
+    return ctx, llm, bridge
+
+
+def _tool_row(**fields):
+    return dict({"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "tool_args": {"id": "1"}, "status": "pending"}, **fields)
+
+
+def test_an_approval_at_the_forced_summary_is_run_and_the_summary_follows_in_the_same_run(monkeypatch):
+    ledger = [_tool_row(status="approved", resolved_by="alice", resolved_ts=_iso(-30))]
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
     loop = ctx["Guardian"]["Loop"]
-    assert loop["status"] == "stopped"
-    assert loop["pending"] is None
-    assert loop["pending_ticks"] >= tick.GUARDIAN_MAX_PENDING_TICKS
-    assert ledger[0]["status"] == "expired"
-    assert ledger[0]["resolved_by"] == "system:sla_cap"
+    assert [call["approval_id"] for call in bridge.calls] == ["approval-1"] and bridge.calls[0]["tool_name"] == "setIncident"
+    assert outcome["reschedule"] is False and loop["status"] == "done" and loop["pending"] is None
+    assert len(llm.calls) == 1 and llm.calls[0]["tool_choice"] == "none"
+    contents = [str(m.get("content")) for m in loop["messages"]]
+    assert any("was APPROVED by alice" in text and "EXECUTED" in text for text in contents)
+    assert contents.index(next(t for t in contents if "was APPROVED by alice" in t)) < contents.index("Forced summary.")
+    assert ledger[0]["status"] == "approved" and ledger[0]["consumed"] is True and "Approval not run" not in outcome["narration"]
 
 
-def test_pending_approval_becomes_approved_during_cap_breach_window_still_executes(monkeypatch):
+def test_a_denial_at_the_forced_summary_is_noted_and_the_summary_follows(monkeypatch):
+    ledger = [_tool_row(status="denied", resolved_by="bob", reason="wrong host", resolved_ts=_iso(-30))]
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger)
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert bridge.calls == [] and loop["pending"] is None and loop["status"] == "done" and len(llm.calls) == 1
+    assert any("was DENIED by bob: wrong host" in str(m.get("content")) for m in loop["messages"])
+
+
+def test_a_request_past_its_deadline_at_the_forced_summary_expires_with_the_true_note(monkeypatch):
+    ledger = [_tool_row()]
+    pending = {"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "since_epoch": NOW - 4000, "deadline_epoch": NOW - 400}
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger, pending=pending)
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert ledger[0]["status"] == "expired" and ledger[0]["reason"] == "not resolved within 60 minutes" and bridge.calls == []
+    assert any("(approval approval-1) was not approved within 60 minutes and was not run" in str(m.get("content")) for m in loop["messages"])
+    assert loop["status"] == "done" and len(llm.calls) == 1
+
+
+def test_when_the_pass_budget_is_spent_a_waiting_request_is_expired_for_that_reason_not_for_time(monkeypatch):
+    ledger = [_tool_row()]
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger, settings=dict(DEFAULT_SETTINGS), passes=26, tick=3)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x", "max_ticks": "7"})  # pass limit 27: pass 26 is one short of it
+
+    loop = ctx["Guardian"]["Loop"]
+    assert ledger[0]["status"] == "expired" and ledger[0]["reason"] == "the session reached its pass limit before the request was resolved"
+    assert bridge.calls == [] and loop["status"] == "done" and loop["pending"] is None and len(llm.calls) == 1
+    notes = [str(m.get("content")) for m in loop["messages"] if "approval approval-1" in str(m.get("content"))]
+    assert len(notes) == 1 and "pass limit" in notes[0] and "not approved within" not in notes[0]
+    assert "pass limit" in outcome["narration"] and "counts as denied" not in outcome["narration"]
+
+
+def test_an_approval_that_came_in_at_the_pass_budget_is_still_run(monkeypatch):
+    ledger = [_tool_row(status="approved", resolved_by="alice", resolved_ts=_iso(-30))]
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger, settings=dict(DEFAULT_SETTINGS), passes=26, tick=3)
+
+    tick.guardian_reasoning_tick_run({"prompt": "x", "max_ticks": "7"})
+
+    assert len(bridge.calls) == 1 and ctx["Guardian"]["Loop"]["status"] == "done" and ledger[0]["consumed"] is True
+
+
+@pytest.mark.parametrize("minutes_after_the_deadline,runs", [(0, True), (59, True), (60, True), (61, False), (600, False)])
+def test_an_approval_is_too_old_when_the_session_picks_it_up_more_than_the_limit_after_the_deadline(monkeypatch, minutes_after_the_deadline, runs):
+    # only the session's own clock counts: the deadline it stamped, and the time this run starts
+    ledger = [_tool_row(status="approved", resolved_by="alice")]
+    pending = {"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "since_epoch": NOW - 7200 - minutes_after_the_deadline * 60,
+               "deadline_epoch": NOW - minutes_after_the_deadline * 60}
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger, pending=pending)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["pending"] is None and loop["status"] == "done" and len(llm.calls) == 1
+    if runs:
+        assert len(bridge.calls) == 1 and ledger[0]["status"] == "approved" and ledger[0]["consumed"] is True
+        assert "Approval not run" not in outcome["narration"]
+        return
+    assert bridge.calls == [] and ledger[0]["status"] == "expired" and ledger[0]["resolved_by"] == "alice"
+    assert ledger[0]["reason"] == "approved but not run: the session picked the approval up more than 60 minutes after its wait ended"
+    note = next(str(m.get("content")) for m in loop["messages"] if "too old to act on" in str(m.get("content")))
+    assert "approved by alice" in note and "request it again" in note and "setIncident" in note and "(approval approval-1)" in note
+    assert "approval_id=approval-1 (approved by alice) was picked up more than 60 minutes after its wait ended" in outcome["narration"]
+
+
+def test_an_approval_picked_up_long_after_its_deadline_is_not_run_on_an_ordinary_turn_either(monkeypatch):
+    ledger = [_tool_row(status="approved", resolved_by="alice")]
+    bridge = _consuming_bridge(ledger)
+    llm = _llm_handler_sequence([_completion(content="Concluding.")])
+    ctx = _install(monkeypatch, approvals_ledger=ledger, command_handlers={"guardian-llm-chat": llm, "GuardianToolBridge": bridge})
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW - 7300, "deadline_epoch": NOW - 3700})
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert bridge.calls == [] and ledger[0]["status"] == "expired" and "approved by alice" in outcome["narration"]
+    assert ctx["Guardian"]["Loop"]["pending"] is None and len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("resolved_ts", [None, "2026-11-23 10:00:00", "2001-01-01T00:00:00Z", "not a time", _iso(-86400 * 30)])
+def test_the_rows_own_resolution_time_is_never_read_for_the_age_rule(monkeypatch, resolved_ts):
+    # a server that answers GetTime with local time and no zone, or a row with no time at all, must not make an approval look old
+    ledger = [_tool_row(status="approved", resolved_by="alice", resolved_ts=resolved_ts)]
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger)
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert len(bridge.calls) == 1 and ledger[0]["consumed"] is True and ledger[0]["status"] == "approved"
+
+
+def test_a_wait_saved_before_waits_had_a_clock_is_stamped_when_first_seen_so_its_approval_is_fresh(monkeypatch):
+    ledger = [_tool_row(status="approved", resolved_by="alice")]
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger, pending={"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident"})
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert len(bridge.calls) == 1 and ledger[0]["consumed"] is True
+
+
+def test_an_approval_given_after_the_deadline_but_before_the_run_noticed_still_runs(monkeypatch):
+    # the deadline passed, yet the ledger already says approved (it was approved a minute ago): approved, not expired
+    ledger = [_tool_row(status="approved", resolved_by="alice", resolved_ts=_iso(-60))]
+    pending = {"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "since_epoch": NOW - 4000, "deadline_epoch": NOW - 400}
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger, pending=pending)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert len(bridge.calls) == 1 and ledger[0]["status"] == "approved" and ledger[0]["consumed"] is True
+    assert "expired" not in outcome["narration"] and ctx["Guardian"]["Loop"]["status"] == "done"
+
+
+def test_an_approved_row_that_the_bridge_refused_is_not_left_approved_and_unconsumed(monkeypatch):
+    ledger = [_tool_row(status="approved", resolved_by="alice", resolved_ts=_iso(-30))]
+    refusing = _bridge_recorder()  # runs nothing and consumes nothing
+    ctx, llm, bridge = _ceiling_run(monkeypatch, ledger, bridge=refusing)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert len(refusing.calls) == 1 and ledger[0]["status"] == "expired" and ledger[0]["resolved_by"] == "alice"
+    assert "refused or failed when it was carried out" in ledger[0]["reason"] and "approval is used up" in ledger[0]["reason"]
+    assert "requested and approved again" in ledger[0]["reason"]
+    assert ("approval_id=approval-1 (approved by alice) could not be carried out. The approval is used up (the row is marked expired); "
+            "if the action is still needed it has to be requested and approved again.") in outcome["narration"]
+
+
+def test_a_plan_approval_that_was_run_is_left_as_it_is(monkeypatch):
+    plan = {"approval_id": "plan-1", "kind": "plan", "status": "approved", "resolved_by": "alice", "resolved_ts": _iso(-30),
+            "steps": [{"tool_name": "setIncident", "tool_args": {"id": "1"}, "consumed": True}]}
+    assert tick.guardian_tick_row_consumed(plan) is True
+    assert tick.guardian_tick_row_consumed(dict(plan, steps=[{"tool_name": "x"}])) is False
+    assert tick.guardian_tick_row_consumed({"consumed": True}) is True and tick.guardian_tick_row_consumed({}) is False
+
+
+def test_a_stop_that_finds_an_approved_row_that_was_not_run_marks_it_and_names_it(monkeypatch):
+    ledger = [_tool_row(status="approved", resolved_by="alice", resolved_ts=_iso(-30))]
+    bridge = _consuming_bridge(ledger)
+    ctx = _install(monkeypatch, approvals_ledger=ledger, command_handlers={"GuardianToolBridge": bridge})
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 3600})
+    ctx["Guardian"]["Inbox"] = [_event("s", "stop", "wrong incident", "dana")]
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert bridge.calls == [] and loop["status"] == "stopped" and loop["pending"] is None
+    assert ledger[0]["status"] == "expired" and ledger[0]["reason"] == "approved but not run: the session was stopped before the action ran"
+    assert loop["stall_reason"] == "stopped by dana: wrong incident; approval approval-1 (approved by alice) was not run"
+    assert "approval approval-1 (approved by alice) was not run" in outcome["narration"]
+
+
+def test_a_stop_during_a_still_pending_approval_still_expires_it_as_before(monkeypatch):
+    ledger = [_tool_row()]
+    ctx = _install(monkeypatch, approvals_ledger=ledger)
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 3600})
+    ctx["Guardian"]["Inbox"] = [_event("s", "stop", "", "dana")]
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert ledger[0]["status"] == "expired" and ledger[0]["resolved_by"] == "system:stop"
+    assert ctx["Guardian"]["Loop"]["stall_reason"] == "stopped by dana"
+
+
+def test_the_waiting_line_promises_no_remaining_time_only_the_limit(monkeypatch):
+    ledger = [_tool_row()]
+    ctx = _install(monkeypatch, approvals_ledger=ledger)
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 3600})
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert outcome["waiting"] == "approval"
+    assert outcome["narration"] == ("tick 3: waiting for approval approval-1 (a prior tool call is still pending human approval) -- "
+                                    "no model turn this tick; the request counts as denied after 60 minutes.")
+    assert "more minute" not in outcome["narration"] and "held for" not in outcome["narration"]
+
+
+def test_the_shipped_settings_lists_carry_the_wait_minutes_and_not_the_old_tick_cap():
+    for pack in ("Guardian", "GuardianXSIAM"):
+        path = REPO_ROOT / "Packs" / pack / "Lists" / "list-guardian_settings.json"
+        settings = json.loads(json.loads(path.read_text())["data"])
+        assert settings["awaiting_minutes"] == 30 and settings["approval_sla_minutes"] == 60
+        assert "max_awaiting_ticks" not in settings
+        assert "counts as denied" in settings["_comment_approval_sla"] or "treats the request as denied" in settings["_comment_approval_sla"]
+
+
+def test_pending_approval_becomes_approved_in_the_recheck_window_still_executes(monkeypatch):
     """Task 3.1 security-review fix (FIX 3) regression: if the ledger row
     resolves to "approved" in the narrow window between this tick's OWN
     top-of-Step-5 read (which still finds it "pending") and the cap-breach
@@ -2219,9 +2585,9 @@ def test_pending_approval_becomes_approved_during_cap_breach_window_still_execut
             "status": "running",
             "consec_fails": 0,
             "empty_turns": 0,
-            "pending": {"approval_id": "approval-1", "kind": "tool"},
-            # This tick's own +1 lands exactly on the cap.
-            "pending_ticks": tick.GUARDIAN_MAX_PENDING_TICKS - 1,
+            # The wait is past its deadline, so the run re-checks the ledger once more before it expires the request.
+            "pending": {"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW - 3700, "deadline_epoch": NOW - 100},
+            "pending_ticks": 3,
             "dropped_count": 0,
         },
         "ToolCatalog": [],
@@ -2379,7 +2745,9 @@ def test_main_reschedules_with_bare_command_name_and_original_args(monkeypatch):
     # STEP-0 finding: bare command name, no leading "!".
     assert result.scheduled_command._command == "GuardianReasoningTick"
     assert result.scheduled_command._next_run == str(DEFAULT_SETTINGS["tick_cadence_seconds"])
-    assert result.scheduled_command._args == original_args
+    # the next run carries the token of the chain, which is the only thing added to the arguments
+    token = result.scheduled_command._args.pop("chain_token")
+    assert len(token) == 32 and result.scheduled_command._args == original_args
 
 
 def test_main_returns_no_outputs_while_the_run_reschedules_itself(monkeypatch):
@@ -3915,17 +4283,24 @@ def test_full_loop_compaction_cost_is_charged_into_run_total(monkeypatch):
 # --- Task 2.2: analyst<->agent collaboration (pending_user_input / awaiting_analyst) ---
 
 
-def test_load_settings_awaiting_ticks_default_and_configured(monkeypatch):
+def test_load_settings_wait_minutes_default_and_configured(monkeypatch):
     _install(monkeypatch)
     settings = tick.guardian_tick_load_settings()
-    assert settings["max_awaiting_ticks"] == tick.GUARDIAN_DEFAULT_MAX_AWAITING_TICKS
+    assert (settings["approval_sla_minutes"], settings["awaiting_minutes"]) == (60, 30)
+    assert "max_awaiting_ticks" not in settings and not hasattr(tick, "GUARDIAN_MAX_PENDING_TICKS")
 
     _install(
         monkeypatch,
-        settings={"MAX_TICKS": 25, "tick_cadence_seconds": 12, "batch_cap": 25, "max_awaiting_ticks": 3},
+        settings={"MAX_TICKS": 25, "tick_cadence_seconds": 12, "batch_cap": 25, "approval_sla_minutes": 90, "awaiting_minutes": 3,
+                  "max_awaiting_ticks": 3},
     )
     settings2 = tick.guardian_tick_load_settings()
-    assert settings2["max_awaiting_ticks"] == 3
+    assert (settings2["approval_sla_minutes"], settings2["awaiting_minutes"]) == (90, 3)
+    assert "max_awaiting_ticks" not in settings2
+
+    _install(monkeypatch, settings={"approval_sla_minutes": 0, "awaiting_minutes": "soon"})
+    settings3 = tick.guardian_tick_load_settings()
+    assert (settings3["approval_sla_minutes"], settings3["awaiting_minutes"]) == (60, 30)
 
 
 def test_load_settings_max_ask_analyst_per_run_default_and_configured(monkeypatch):
@@ -4071,7 +4446,10 @@ def test_awaiting_analyst_short_circuits_without_model_turn(monkeypatch):
     assert "awaiting an analyst response" in outcome["narration"]
     loop = ctx["Guardian"]["Loop"]
     assert loop["awaiting_ticks"] == 1
-    assert loop["awaiting_analyst"] == {"question": "Should I contain host-42?", "since_tick": 3}
+    assert outcome["waiting"] == "analyst" and outcome["cadence"] == tick.GUARDIAN_WAIT_POLL_SECONDS == 60
+    # a wait saved by an older version, with no clock, gets one at the first run that sees it
+    assert loop["awaiting_analyst"] == {"question": "Should I contain host-42?", "since_tick": 3,
+                                        "since_epoch": NOW, "deadline_epoch": NOW + 30 * 60}
     # No guardian-llm-chat/GuardianToolBridge handler was wired at all -- if
     # this function tried to call either, _install's fake_execute would have
     # raised AssertionError, which pytest would report as a failure.
@@ -4115,13 +4493,14 @@ def test_awaiting_analyst_still_terminates_at_max_ticks(monkeypatch):
     assert llm_handler.calls[0]["tool_choice"] == "none"
 
 
-def test_awaiting_analyst_cap_falls_through_to_normal_turn_and_clears(monkeypatch):
+def test_awaiting_analyst_deadline_falls_through_to_normal_turn_and_clears(monkeypatch):
     llm_handler = _llm_handler_sequence([_completion(content="Proceeding without analyst input.")])
     ctx = _install(
         monkeypatch,
-        settings={"MAX_TICKS": 25, "tick_cadence_seconds": 12, "batch_cap": 25, "max_awaiting_ticks": 2},
+        settings={"MAX_TICKS": 25, "tick_cadence_seconds": 12, "batch_cap": 25, "awaiting_minutes": 2},
         command_handlers={"guardian-llm-chat": llm_handler},
     )
+    clock = _clock(monkeypatch)
     ctx["Guardian"] = {
         "Loop": {
             "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "investigate"}],
@@ -4140,17 +4519,18 @@ def test_awaiting_analyst_cap_falls_through_to_normal_turn_and_clears(monkeypatc
         "ToolCatalog": [],
     }
 
-    # Tick A: below the cap -- still waiting, no model turn.
+    # Tick A: before the deadline -- still waiting, no model turn.
     outcome_a = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
     assert outcome_a["reschedule"] is True
     assert len(llm_handler.calls) == 0
     assert ctx["Guardian"]["Loop"]["awaiting_ticks"] == 1
     assert ctx["Guardian"]["Loop"]["awaiting_analyst"] is not None
 
-    # Tick B: cap exhausted -- gives up waiting, notes it, and proceeds with
+    # Tick B: the deadline has passed -- gives up waiting, notes it, and proceeds with
     # an ORDINARY model turn (never a hard "stopped" exit).
+    clock["now"] = NOW + 2 * 60
     outcome_b = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
-    assert "No analyst response" in outcome_b["narration"]
+    assert "No analyst response" in outcome_b["narration"] and "2 minute(s)" in outcome_b["narration"]
     assert len(llm_handler.calls) == 1
     loop = ctx["Guardian"]["Loop"]
     assert loop["awaiting_analyst"] is None
@@ -4206,7 +4586,8 @@ def test_ask_analyst_tool_call_sets_awaiting_analyst(monkeypatch):
 
     assert outcome["reschedule"] is True  # ordinary Step-8 reschedule, unaffected
     loop = ctx["Guardian"]["Loop"]
-    assert loop["awaiting_analyst"] == {"question": "Should I contain host-42?", "since_tick": 1}
+    assert loop["awaiting_analyst"] == {"question": "Should I contain host-42?", "since_tick": 1,
+                                        "since_epoch": NOW, "deadline_epoch": NOW + 30 * 60}
     assert loop["ask_analyst_count"] == 1  # harvest candidate #13
 
 
@@ -4443,7 +4824,8 @@ def test_full_round_trip_ask_pause_chat_reply_changes_conclusion(monkeypatch):
     outcome_1 = tick.guardian_reasoning_tick_run({"prompt": "Investigate host-42"})
     assert outcome_1["reschedule"] is True
     loop = ctx["Guardian"]["Loop"]
-    assert loop["awaiting_analyst"] == {"question": "Should I contain host-42?", "since_tick": 0}
+    assert loop["awaiting_analyst"] == {"question": "Should I contain host-42?", "since_tick": 0,
+                                        "since_epoch": NOW, "deadline_epoch": NOW + 30 * 60}
     assert loop["status"] == "running"
 
     # GuardianChatCommand's own effect, simulated directly here (that
@@ -4731,7 +5113,8 @@ def test_step8_sets_pending_on_require_approval_park(monkeypatch):
 
     assert outcome["reschedule"] is True
     loop = ctx["Guardian"]["Loop"]
-    assert loop["pending"] == {"approval_id": "approval-xyz", "kind": "tool", "risk_tier": "soft", "since_tick": 1}
+    assert loop["pending"] == {"approval_id": "approval-xyz", "kind": "tool", "risk_tier": "soft", "tool_name": "setIncident",
+                               "since_tick": 1, "since_epoch": NOW, "deadline_epoch": NOW + 60 * 60}
 
 
 def test_step8_sets_pending_kind_plan_on_nested_pending_approval(monkeypatch):
@@ -4775,7 +5158,8 @@ def test_step8_sets_pending_kind_plan_on_nested_pending_approval(monkeypatch):
 
     assert outcome["reschedule"] is True
     loop = ctx["Guardian"]["Loop"]
-    assert loop["pending"] == {"approval_id": "plan-77", "kind": "plan", "risk_tier": "destructive", "since_tick": 2}
+    assert loop["pending"] == {"approval_id": "plan-77", "kind": "plan", "risk_tier": "destructive", "tool_name": None,
+                               "since_tick": 2, "since_epoch": NOW, "deadline_epoch": NOW + 60 * 60}
 
 
 def test_pending_still_pending_reschedules_without_model_turn_or_bridge_call(monkeypatch):
@@ -4803,9 +5187,10 @@ def test_pending_still_pending_reschedules_without_model_turn_or_bridge_call(mon
     assert outcome["reschedule"] is True
     assert "still pending human approval" in outcome["narration"]
     loop = ctx["Guardian"]["Loop"]
-    assert loop["pending"] == {"approval_id": "approval-1", "kind": "tool"}
+    assert loop["pending"] == {"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 60 * 60}
     assert loop["pending_ticks"] == 3
     assert loop["status"] == "running"
+    assert outcome["waiting"] == "approval" and outcome["cadence"] == 60
 
 
 def test_pending_missing_ledger_row_treated_as_still_pending(monkeypatch):
@@ -7731,11 +8116,14 @@ def test_tick0_names_the_turn_limit_in_the_model_profile_line(monkeypatch):
 def test_the_polling_window_covers_the_turn_limit():
     small = {"model_params": {"max_ticks": 25}}
     large = {"model_params": {"max_ticks": 60}}
-    assert tick.guardian_tick_poll_timeout(small, 15) == 25 * (15 + 120) == 3375
-    assert tick.guardian_tick_poll_timeout(large, 15) == 8100 and tick.guardian_tick_poll_timeout(large, 15) > 60 * 40 * 2 // 1 - 1500
-    assert tick.guardian_tick_poll_timeout({}, None) >= tick.GUARDIAN_TICK_POLL_TIMEOUT_SECONDS        # never below the floor
-    assert tick.guardian_tick_poll_timeout(None, 15) == 25 * 135
-    assert tick.guardian_tick_poll_timeout({"model_params": {"max_ticks": 1}}, 10) == tick.GUARDIAN_TICK_POLL_TIMEOUT_SECONDS
+    waits = (60 * 3 + 30 * 3) * 60   # room for three approvals and three questions to the analyst, at the default limits
+    assert tick.guardian_tick_poll_timeout(small, 15) == 25 * (15 + 120) + waits == 3375 + 16200
+    assert tick.guardian_tick_poll_timeout(large, 15) == 8100 + waits and tick.guardian_tick_poll_timeout(large, 15) > 60 * 40 * 2 // 1 - 1500
+    assert tick.guardian_tick_poll_timeout({}, None) >= tick.GUARDIAN_TICK_POLL_TIMEOUT_SECONDS + waits        # never below the floor
+    assert tick.guardian_tick_poll_timeout(None, 15) == 25 * 135 + waits
+    assert tick.guardian_tick_poll_timeout({"model_params": {"max_ticks": 1}}, 10) == tick.GUARDIAN_TICK_POLL_TIMEOUT_SECONDS + waits
+    custom = {"approval_sla_minutes": 10, "awaiting_minutes": 5, "max_ask_analyst_per_run": 2}
+    assert tick.guardian_tick_poll_timeout(small, 15, custom) == 3375 + (10 * 3 + 5 * 2) * 60
 
 
 def test_main_reschedules_with_a_window_that_covers_a_60_turn_run(monkeypatch):
@@ -7751,7 +8139,7 @@ def test_main_reschedules_with_a_window_that_covers_a_60_turn_run(monkeypatch):
     monkeypatch.setattr(tick, "return_results", lambda r: None)
     monkeypatch.setattr(tick.demisto, "args", lambda: {})
     tick.main()
-    assert seen["timeout"] == 8100 and seen["next"] == 15
+    assert seen["timeout"] == 8100 + (60 * 3 + 30 * 3) * 60 and seen["next"] == 15
 
 
 @pytest.mark.parametrize("reader", ["core-get-issues", "core-get-cases", "core-get-case-extra-data", "core-get-issue-recommendations"])
@@ -8426,3 +8814,560 @@ def test_a_stray_re_entry_of_an_ended_session_does_not_repeat_the_lost_writes_li
 
     assert outcome["reschedule"] is False and "ignoring stray re-entry" in outcome["narration"]
     assert "writes lost" not in outcome["narration"]
+
+
+# --- The inbox: events that outside actors append to Guardian.Inbox ----------------------------------------------------------
+
+
+def _event(event_id, kind, text="", by="", when="2026-11-23T10:00:00.000000Z", args=None):
+    return {"id": event_id, "time": when, "kind": kind, "text": text, "by": by, "args": args or {}}
+
+
+def _first_turn_handlers(completions):
+    return {
+        "GuardianPromptBuilder": _prompt_builder_handler(),
+        "GuardianToolCatalogBuilder": _catalog_builder_handler([{"type": "function", "function": {"name": "ip"}}]),
+        "guardian-llm-chat": _llm_handler_sequence(completions),
+        "GuardianToolBridge": _tool_bridge_handler(default_result={"status": "ok", "ok": True, "result": {"Score": 1}, "error": None}),
+    }
+
+
+def test_tick_zero_skips_events_older_than_the_session_but_applies_a_stop_sent_after_it_began(monkeypatch):
+    monkeypatch.setattr(tick, "GUARDIAN_TICK_BEGUN_AT", "2026-11-23T10:00:00Z")
+    handlers = _first_turn_handlers([_completion(content="never asked")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = {"Inbox": [
+        _event("old-stop", "stop", "from an earlier session", "carol", "2026-11-23T09:59:59.000000Z"),
+        _event("new-stop", "stop", "enough", "bob", "2026-11-23T10:00:05.000000Z"),
+    ]}
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert outcome["reschedule"] is False and loop["status"] == "stopped"
+    assert loop["stall_reason"] == "stopped by bob: enough"
+    assert set(loop["inbox_seen"]) == {"old-stop", "new-stop"}
+    assert not handlers["guardian-llm-chat"].calls
+
+
+def test_tick_zero_marks_older_events_seen_without_applying_them(monkeypatch):
+    monkeypatch.setattr(tick, "GUARDIAN_TICK_BEGUN_AT", "2026-11-23T10:00:00Z")
+    handlers = _first_turn_handlers([_completion(content="All done.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = {"Inbox": [_event("old-stop", "stop", "", "carol", "2026-11-23T09:00:00.000000Z"),
+                                 _event("old-chat", "chat", "an old question", "carol", "2026-11-23T09:00:01.000000Z")]}
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] != "stopped" and len(handlers["guardian-llm-chat"].calls) == 1
+    assert set(loop["inbox_seen"]) == {"old-stop", "old-chat"}
+    assert not any("an old question" in str(m.get("content")) for m in loop["messages"])
+
+
+def test_without_a_recorded_start_the_session_began_when_the_first_run_started(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="All done.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    clock = _clock(monkeypatch)
+    from datetime import datetime, timezone
+    iso = lambda offset: datetime.fromtimestamp(NOW + offset, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    ctx["Guardian"] = {"Inbox": [_event("before", "stop", "", "", iso(-5)), _event("after", "chat", "hello after the start", "", iso(5))]}
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] != "stopped"
+    assert any(m.get("content") == "[Analyst]: hello after the start" for m in loop["messages"])
+    assert "before" in loop["inbox_seen"] and clock["now"] == NOW
+
+
+def test_a_chat_event_is_applied_once_over_two_runs(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc]), _completion(content="Concluding.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(inbox_seen=[])
+    ctx["Guardian"]["Inbox"] = [_event("c1", "chat", "please check host-42 too", "alice")]
+
+    first = tick.guardian_reasoning_tick_run({"prompt": "x"})
+    assert first["reschedule"] is True and "Analyst input received" in first["narration"]
+    tick.guardian_reasoning_tick_run({"prompt": "x"})  # the inbox still holds the event: it must not be applied again
+
+    loop = ctx["Guardian"]["Loop"]
+    analyst = [m for m in loop["messages"] if m.get("content") == "[Analyst]: please check host-42 too"]
+    assert len(analyst) == 1 and loop["inbox_seen"] == ["c1"]
+
+
+def test_a_chat_event_answers_a_waiting_question(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="Thanks, concluding.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(awaiting_analyst={"question": "Contain host-42?", "since_tick": 2, "since_epoch": NOW, "deadline_epoch": NOW + 1800})
+    ctx["Guardian"]["Inbox"] = {"id": "c1", "time": "2026-11-23T10:00:00.000000Z", "kind": "chat", "text": "yes, contain it", "by": "alice", "args": {}}
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})  # a single event is a dict, not a list
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["awaiting_analyst"] is None and len(handlers["guardian-llm-chat"].calls) == 1
+    assert any(m.get("content") == "[Analyst]: yes, contain it" for m in loop["messages"])
+
+
+def test_a_stop_ends_the_session_and_only_marks_the_rest_of_the_batch_seen(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="never asked")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with()
+    ctx["Guardian"]["Inbox"] = [
+        _event("a", "chat", "first words", "", "2026-11-23T10:00:01.000000Z"),
+        _event("b", "stop", "", "", "2026-11-23T10:00:02.000000Z"),
+        _event("c", "chat", "too late", "", "2026-11-23T10:00:03.000000Z"),
+    ]
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert outcome["reschedule"] is False and loop["status"] == "stopped" and loop["stall_reason"] == "stopped by an analyst"
+    assert loop["inbox_seen"] == ["a", "b", "c"] and not handlers["guardian-llm-chat"].calls
+    contents = [str(m.get("content")) for m in loop["messages"]]
+    assert "[Analyst]: first words" in contents and "[Analyst]: too late" not in contents
+
+
+def test_a_stop_during_a_pending_approval_expires_it_and_runs_nothing(monkeypatch):
+    ledger = [{"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "status": "pending"}]
+    bridge = _bridge_recorder()
+    ctx = _install(monkeypatch, approvals_ledger=ledger, command_handlers={"GuardianToolBridge": bridge})
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 3600},
+                                 awaiting_analyst={"question": "q", "since_tick": 1})
+    ctx["Guardian"]["Inbox"] = [_event("s", "stop", "wrong incident", "dana")]
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert outcome["reschedule"] is False and loop["status"] == "stopped" and loop["pending"] is None and loop["awaiting_analyst"] is None
+    assert loop["stall_reason"] == "stopped by dana: wrong incident"
+    assert ledger[0]["status"] == "expired" and ledger[0]["resolved_by"] == "system:stop"
+    assert ledger[0]["reason"] == "stopped by dana: wrong incident" and bridge.calls == []
+
+
+def test_a_stop_that_arrives_while_the_run_works_is_applied_at_the_late_read(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc])])
+    late = {"Guardian": {"Inbox": _event("late-stop", "stop", "kill it", "erin"), "Loop": {"pending_user_input": []}}}
+    handlers["getContext"] = lambda args: [{"Type": 1, "Contents": {"context": late}}]
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with()
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] == "stopped" and loop["stall_reason"] == "stopped by erin: kill it" and "late-stop" in loop["inbox_seen"]
+    # the run had asked to be scheduled again: with the session stopped it must not be
+    assert outcome["reschedule"] is False and "stopped by erin" in outcome["narration"]
+
+
+def test_a_stop_at_the_late_read_does_not_overwrite_a_session_that_just_concluded(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="All done.")])
+    late = {"Guardian": {"Inbox": _event("late-stop", "stop", "", "erin"), "Loop": {"pending_user_input": []}}}
+    handlers["getContext"] = lambda args: [{"Type": 1, "Contents": {"context": late}}]
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with()
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert ctx["Guardian"]["Loop"]["status"] == "done" and "late-stop" not in ctx["Guardian"]["Loop"].get("inbox_seen", [])
+
+
+def test_the_merge_applies_an_unseen_stop_once_and_leaves_a_final_state_alone(monkeypatch):
+    fresh = {"Guardian": {"Inbox": [_event("s1", "stop", "x", "u"), _event("s2", "stop", "y", "v")], "Loop": {}}}
+    state = {"status": "running", "inbox_seen": ["s1"], "pending": None}
+    monkeypatch.setattr(tick.demisto, "executeCommand", lambda command, args: [{"Type": 1, "Contents": {"context": fresh}}])
+    tick.guardian_tick_merge_late_pending_input(state, 0, "999")
+    assert state["status"] == "stopped" and state["stall_reason"] == "stopped by v: y" and state["inbox_seen"] == ["s1", "s2"]
+    done = {"status": "done", "inbox_seen": []}
+    tick.guardian_tick_merge_late_pending_input(done, 0, "999")
+    assert done["status"] == "done" and done["inbox_seen"] == []
+
+
+@pytest.mark.parametrize("inbox", [
+    "not an inbox", 42, ["junk", 3, None], [{"id": "", "kind": "chat", "text": "no id"}, {"kind": "chat", "text": "no id at all"}],
+    [{"id": "x", "kind": "shout", "text": "an unknown kind"}], {"id": "x", "kind": "explode"}, {}, [],
+])
+def test_a_malformed_inbox_applies_nothing_and_does_not_stop_the_run(monkeypatch, inbox):
+    handlers = _first_turn_handlers([_completion(content="All done.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with()
+    ctx["Guardian"]["Inbox"] = inbox
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] == "done" and len(handlers["guardian-llm-chat"].calls) == 1
+    assert not any("[Analyst]" in str(m.get("content")) for m in loop["messages"]) and not loop.get("inbox_seen")
+
+
+def test_a_wake_event_changes_nothing_but_is_marked_seen(monkeypatch):
+    ledger = [{"approval_id": "approval-1", "kind": "tool", "tool_name": "setIncident", "status": "pending"}]
+    bridge = _bridge_recorder()
+    llm = _llm_handler_sequence([_completion(content="never asked")])
+    ctx = _install(monkeypatch, approvals_ledger=ledger, command_handlers={"GuardianToolBridge": bridge, "guardian-llm-chat": llm})
+    ctx["Guardian"] = _loop_with(pending={"approval_id": "approval-1", "kind": "tool", "since_epoch": NOW, "deadline_epoch": NOW + 3600})
+    ctx["Guardian"]["Inbox"] = [_event("w", "wake")]
+    transcript = json.loads(json.dumps(ctx["Guardian"]["Loop"]["messages"]))
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert outcome["waiting"] == "approval" and loop["inbox_seen"] == ["w"]
+    assert bridge.calls == [] and llm.calls == [] and loop["messages"] == transcript and loop["status"] == "running"
+    assert loop["pending"]["approval_id"] == "approval-1" and ledger[0]["status"] == "pending"
+
+
+def _numbered_transcript(count):
+    messages = [{"role": "system", "content": "sys"}]
+    for index in range(count):
+        messages.append({"role": "user" if index % 2 == 0 else "assistant", "content": "message {}".format(index)})
+    return messages
+
+
+def test_a_compact_event_compacts_at_once_whatever_the_budget_and_the_cooldown(monkeypatch):
+    messages = _numbered_transcript(14)
+    compact = _compact_handler(kept_messages=messages[-4:], summary_text="the earlier work")
+    llm = _llm_handler_sequence([_completion(content="All done.")])
+    ctx = _install(monkeypatch, command_handlers={"GuardianCompact": compact, "guardian-llm-chat": llm})
+    ctx["Guardian"] = _loop_with(messages=messages, compact_cooldown=3)
+    ctx["Guardian"]["Inbox"] = [_event("k", "compact", "", "frank", args={"keep_recent": "4"})]
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert len(compact.calls) == 1 and compact.calls[0]["keep_recent"] == 4
+    loop = ctx["Guardian"]["Loop"]
+    assert any(m.get("guardian_checkpoint") for m in loop["messages"]) and loop["inbox_seen"] == ["k"]
+    assert "Compaction asked for by frank" in outcome["narration"] and loop["compact_cooldown"] == 0
+
+
+def test_a_compact_event_without_keep_recent_keeps_the_default_number_of_messages(monkeypatch):
+    messages = _numbered_transcript(14)
+    compact = _compact_handler(kept_messages=messages[-10:])
+    ctx = _install(monkeypatch, command_handlers={"GuardianCompact": compact, "guardian-llm-chat": _llm_handler_sequence([_completion(content="x")])})
+    ctx["Guardian"] = _loop_with(messages=messages)
+    ctx["Guardian"]["Inbox"] = [_event("k", "compact")]
+
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert compact.calls[0]["keep_recent"] == tick.GUARDIAN_FORCED_COMPACT_KEEP_RECENT == 10
+
+
+def test_a_compact_event_on_a_short_transcript_says_so_and_leaves_it_as_it_is(monkeypatch):
+    compact = _compact_handler()
+    ctx = _install(monkeypatch, command_handlers={"GuardianCompact": compact, "guardian-llm-chat": _llm_handler_sequence([_completion(content="x")])})
+    ctx["Guardian"] = _loop_with()
+    ctx["Guardian"]["Inbox"] = [_event("k", "compact")]
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert not compact.calls and "nothing to compact" in outcome["narration"]
+
+
+def test_the_forced_compaction_plan_cuts_by_count_and_never_starts_on_an_orphaned_tool_reply():
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "a"},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]}, {"role": "tool", "tool_call_id": "1", "content": "r"},
+                {"role": "user", "content": "b"}, {"role": "assistant", "content": "c"}]
+    plan = tick.guardian_tick_forced_compact_plan(messages, 3)
+    assert plan["needed"] is True
+    # the first user message is the task: it stays in the protected head
+    assert [m["content"] for m in plan["kept"]] == ["b", "c"] and [m["role"] for m in plan["dropped"]] == ["assistant", "tool"]
+    assert tick.guardian_tick_forced_compact_plan(messages, 10)["needed"] is False
+    assert tick.guardian_tick_forced_compact_plan([], 3)["needed"] is False
+
+
+# --- The scheduled chain: its token, its poll window, and the heartbeat ------------------------------------------------------
+
+
+def _recording_execute(monkeypatch):
+    """Record every command the run dispatches (on top of what `_install` wired)."""
+    calls = []
+    real = tick.demisto.executeCommand
+
+    def recording(command, args):
+        calls.append(command)
+        return real(command, args)
+
+    monkeypatch.setattr(tick.demisto, "executeCommand", recording)
+    return calls
+
+
+def _recording_context_writes(monkeypatch):
+    """Record every write to the incident context (the in-memory context is read by reference, so a comparison of its content
+    cannot tell whether the run wrote)."""
+    writes = []
+    real = tick.demisto.setContext
+
+    def recording(path, value):
+        writes.append(path)
+        return real(path, value)
+
+    monkeypatch.setattr(tick.demisto, "setContext", recording)
+    return writes
+
+
+def test_a_run_of_an_older_chain_writes_nothing_and_does_not_reschedule(monkeypatch):
+    ctx = _install(monkeypatch)
+    ctx["Guardian"] = _loop_with(chain_token="chain-new")
+    before = json.loads(json.dumps(ctx["Guardian"]))
+    calls = _recording_execute(monkeypatch)
+    writes = _recording_context_writes(monkeypatch)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x", "chain_token": "chain-old"})
+
+    assert outcome["superseded"] is True and outcome["reschedule"] is False and outcome["report_job_guard"] is False
+    assert outcome["narration"] == "This scheduled run belongs to an older chain of this session; it stops here."
+    assert outcome["loop_state"] is None and calls == [] and writes == [] and ctx["Guardian"] == before
+
+
+def test_a_run_without_a_token_takes_the_session_over_and_the_old_chain_stops_at_its_next_run(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc]), _completion(content="Concluding.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    # the committed state still holds the old chain's token while this run works: it must not be taken for a newer chain
+    ctx["Guardian"] = _loop_with(chain_token="chain-old")
+
+    takeover = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    new_token = ctx["Guardian"]["Loop"]["chain_token"]
+    assert takeover["superseded"] is False and takeover["reschedule"] is True
+    assert new_token not in ("", "chain-old") and takeover["chain_token"] == new_token
+
+    zombie = tick.guardian_reasoning_tick_run({"prompt": "x", "chain_token": "chain-old"})
+    assert zombie["superseded"] is True and ctx["Guardian"]["Loop"]["chain_token"] == new_token
+
+    follow = tick.guardian_reasoning_tick_run({"prompt": "x", "chain_token": new_token})
+    assert follow["superseded"] is False and ctx["Guardian"]["Loop"]["status"] == "done"
+
+
+def test_a_first_run_makes_a_token_that_every_later_run_of_the_chain_carries(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc]), _completion(content="Concluding.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    monkeypatch.setattr(tick.demisto, "args", lambda: {"prompt": "Investigate 8.8.8.8"})
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    tick.main()
+    command = csp.RESULTS[0].scheduled_command
+    token = ctx["Guardian"]["Loop"]["chain_token"]
+    assert len(token) == 32 and command._args == {"prompt": "Investigate 8.8.8.8", "chain_token": token}
+    assert ctx["Guardian"]["Loop"]["driver"] == "scheduled"  # the state says which driver runs it
+
+    monkeypatch.setattr(tick.demisto, "args", lambda: dict(command._args))
+    csp.RESULTS.clear()
+    tick.main()
+    assert csp.RESULTS[0].scheduled_command is None and ctx["Guardian"]["Loop"]["chain_token"] == token
+    assert ctx["Guardian"]["Loop"]["status"] == "done"
+
+
+def test_a_chain_run_that_finds_a_state_without_a_token_is_superseded_and_writes_nothing(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="Concluding.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with()  # saved by a version that had no chain tokens, or cleared and started again by another run
+    writes = _recording_context_writes(monkeypatch)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x", "chain_token": "chain-a"})
+
+    assert outcome["superseded"] is True and outcome["reschedule"] is False and outcome["report_job_guard"] is False
+    assert outcome["narration"] == "The session state is gone or belongs to a newer run; this scheduled run stops."
+    assert writes == [] and "chain_token" not in ctx["Guardian"]["Loop"] and not handlers["guardian-llm-chat"].calls
+
+
+def test_a_chain_run_that_finds_no_state_at_all_does_not_start_a_session_of_its_own(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="Concluding.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)  # the playbook ran again and cleared Guardian.Loop
+    writes = _recording_context_writes(monkeypatch)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8", "chain_token": "chain-old"})
+
+    assert outcome["superseded"] is True and outcome["reschedule"] is False and writes == [] and "Guardian" not in ctx
+    assert not handlers["guardian-llm-chat"].calls
+    # a run without a token still begins a session
+    started = tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    assert started["superseded"] is False and ctx["Guardian"]["Loop"]["chain_token"]
+
+
+def test_a_newer_chain_that_wrote_its_token_while_the_run_worked_supersedes_it_at_the_late_read(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc])])
+    newer = {"Guardian": {"Loop": {"chain_token": "chain-new", "pending_user_input": []}}}
+    handlers["getContext"] = lambda args: [{"Type": 1, "Contents": {"context": newer}}]
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(chain_token="chain-old")
+    writes = _recording_context_writes(monkeypatch)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x", "chain_token": "chain-old"})
+
+    assert outcome["superseded"] is True and outcome["reschedule"] is False and outcome["report_job_guard"] is False
+    assert "Guardian.Loop" not in writes  # the run's result was not written
+
+
+def test_a_reschedule_carries_the_poll_window_for_its_settings(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc])])
+    settings = dict(DEFAULT_SETTINGS, approval_sla_minutes=10, awaiting_minutes=5, max_ask_analyst_per_run=2)
+    ctx = _install(monkeypatch, settings=settings, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with()
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    params = ctx["Guardian"]["Loop"]["model_params"]
+    assert outcome["reschedule"] is True
+    # the turn limit times (cadence + 120 s), plus room for three approvals of 10 minutes and two questions of 5 minutes
+    expected = max(tick.GUARDIAN_TICK_POLL_TIMEOUT_SECONDS, params["max_ticks"] * (12 + 120)) + (10 * 3 + 5 * 2) * 60
+    assert outcome["poll_timeout"] == expected and outcome["poll_timeout"] - 2400 >= tick.GUARDIAN_TICK_POLL_TIMEOUT_SECONDS
+
+
+def test_without_the_chain_token_every_rule_of_the_chain_is_skipped(monkeypatch):
+    monkeypatch.setattr(tick, "GUARDIAN_TICK_USE_CHAIN_TOKEN", False)
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc])])
+    newer = {"Guardian": {"Loop": {"chain_token": "chain-new", "pending_user_input": []}}}
+    handlers["getContext"] = lambda args: [{"Type": 1, "Contents": {"context": newer}}]
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(chain_token="chain-new")
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x", "chain_token": "chain-old"})
+
+    assert outcome["superseded"] is False and outcome["reschedule"] is True and outcome["chain_token"] is None
+    assert ctx["Guardian"]["Loop"]["tick"] == 4 and ctx["Guardian"]["Loop"]["chain_token"] == "chain-new"
+
+
+def test_main_stops_a_superseded_run_without_scheduling_or_reporting_to_the_job_guard(monkeypatch):
+    reported = []
+    monkeypatch.setattr(tick, "guardian_tick_report_job_guard", lambda *a: reported.append(a))
+    monkeypatch.setattr(tick, "guardian_tick_resolve_job_name", lambda: "a job")
+    monkeypatch.setattr(tick, "guardian_reasoning_tick_run", lambda args: tick.guardian_tick_outcome(
+        tick.GUARDIAN_TICK_SUPERSEDED_LINE, False, report_job_guard=False, superseded=True))
+    monkeypatch.setattr(tick.demisto, "args", lambda: {"chain_token": "old"})
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    tick.main()
+
+    assert csp.RESULTS[0].scheduled_command is None and csp.RESULTS[0].readable_output == tick.GUARDIAN_TICK_SUPERSEDED_LINE
+    assert reported == [] and csp.RESULTS[0].outputs is None
+
+
+# --- the heartbeat -------------------------------------------------------------------------------------------------------------
+
+
+def test_every_write_of_the_state_carries_the_time_of_the_write_as_its_heartbeat(monkeypatch):
+    import time as _time
+
+    ctx = _install(monkeypatch)
+    clock = _clock(monkeypatch)
+    state = {"status": "running", "pending_user_input": []}
+    assert tick.guardian_tick_persist_with_merge(state, 0, "999") is True
+    assert state["heartbeat"] == _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(NOW)) == ctx["Guardian"]["Loop"]["heartbeat"]
+    clock["now"] = NOW + 90
+    tick.guardian_tick_persist_with_merge(state, 0, "999")
+    assert ctx["Guardian"]["Loop"]["heartbeat"] == _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(NOW + 90))
+
+
+def test_a_write_that_is_not_made_says_so_and_leaves_no_heartbeat(monkeypatch):
+    ctx = _install(monkeypatch)
+    ctx["Guardian"] = {"Loop": {"chain_token": "chain-new"}}
+    ctx["Guardian"]["Loop"]["pending_user_input"] = []
+    state = {"status": "running", "chain_token": "chain-old", "pending_user_input": []}
+    assert tick.guardian_tick_persist_with_merge(state, 0, "999", "chain-old") is False
+    assert "heartbeat" not in state and "heartbeat" not in ctx["Guardian"]["Loop"]
+    # the token the run began with, or its own, is not a newer chain
+    assert tick.guardian_tick_persist_with_merge(dict(state, chain_token="chain-new"), 0, "999", "chain-old") is True
+    assert tick.guardian_tick_persist_with_merge(dict(state), 0, "999", "chain-new") is True
+
+    ctx["Guardian"]["Loop"] = {}  # nothing newer is committed any more
+    monkeypatch.setattr(tick, "guardian_tick_persist", lambda state: {"status": True, "via": "superseded"})
+    assert tick.guardian_tick_persist_with_merge({"status": "running"}, 0, "999") is False
+    monkeypatch.setattr(tick, "guardian_tick_persist", lambda state: {"status": True, "via": "staged"})
+    assert tick.guardian_tick_persist_with_merge({"status": "running"}, 0, "999") is True
+    monkeypatch.setattr(tick, "guardian_tick_persist", lambda state: None)
+    assert tick.guardian_tick_persist_with_merge({"status": "running"}, 0, "999") is True
+
+
+# --- The pass budget: a session driven by a loop concludes before the loop's own limit ---------------------------------------------
+
+
+def test_a_state_that_counts_passes_gets_a_pass_limit_of_the_lowered_turn_limit_plus_twenty(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc])])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(passes=3)
+
+    tick.guardian_reasoning_tick_run({"prompt": "x", "max_ticks": "7"})  # the loop driver lowers the turn limit through this argument
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["pass_limit"] == 7 + 20 == tick.GUARDIAN_PASS_LIMIT_MARGIN + 7 and loop["passes"] == 3 and loop["status"] == "running"
+
+
+def test_a_state_without_a_pass_count_has_no_pass_limit_and_is_never_forced(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc])])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(tick=5)  # the scheduled driver keeps no pass count
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert "pass_limit" not in ctx["Guardian"]["Loop"] and "passes" not in ctx["Guardian"]["Loop"]
+    assert outcome["reschedule"] is True and all(call["tool_choice"] != "none" for call in handlers["guardian-llm-chat"].calls)
+
+
+def test_one_pass_short_of_its_limit_the_session_makes_a_no_tools_summary_and_is_done(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="Concluding with what is known.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(tick=3, passes=26)
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x", "max_ticks": "7"})  # the pass limit is 7 + 20 = 27: pass 26 is one short of it
+    assert outcome["reschedule"] is False and ctx["Guardian"]["Loop"]["status"] == "done"
+    assert len(handlers["guardian-llm-chat"].calls) == 1 and handlers["guardian-llm-chat"].calls[0]["tool_choice"] == "none"
+    assert "used 26 of its 27 passes" in outcome["narration"] and "tick ceiling" not in outcome["narration"]
+
+
+def test_two_passes_short_of_its_limit_the_session_still_runs_a_normal_turn(monkeypatch):
+    tc = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    handlers = _first_turn_handlers([_completion(tool_calls=[tc])])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(tick=3, passes=25)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x", "max_ticks": "7"})
+
+    assert outcome["reschedule"] is True and ctx["Guardian"]["Loop"]["status"] == "running"
+    assert handlers["guardian-llm-chat"].calls[0]["tool_choice"] != "none"
+
+
+def test_the_turn_limit_still_wins_when_it_comes_first(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="Forced summary.")])
+    ctx = _install(monkeypatch, settings={"MAX_TICKS": 4, "tick_cadence_seconds": 12, "batch_cap": 25}, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(tick=3, passes=3)
+
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "x"})
+
+    assert "reached its tick ceiling" in outcome["narration"] and ctx["Guardian"]["Loop"]["pass_limit"] == 24
+
+
+@pytest.mark.parametrize("kind,text", [("stop", "an old session"), ("chat", "an old question")])
+def test_an_event_whose_time_cannot_be_read_is_history_for_a_new_session(monkeypatch, kind, text):
+    handlers = _first_turn_handlers([_completion(content="All done.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = {"Inbox": [{"id": "undated", "kind": kind, "text": text, "by": "carol", "args": {}},
+                                 {"id": "garbled", "time": "yesterday-ish", "kind": kind, "text": text, "by": "carol", "args": {}}]}
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] == "done" and len(handlers["guardian-llm-chat"].calls) == 1
+    assert set(loop["inbox_seen"]) == {"undated", "garbled"}
+    assert not any(text in str(m.get("content")) for m in loop["messages"])
+
+
+def test_an_undated_stop_does_not_stop_the_next_session_on_the_incident(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="All done."), _completion(content="All done again.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = {"Inbox": [{"id": "undated", "kind": "stop", "text": "", "by": "", "args": {}}]}
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    ctx["Guardian"].pop("Loop")  # the playbook runs again: a new session on the same incident
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    assert ctx["Guardian"]["Loop"]["status"] == "done" and "stall_reason" not in ctx["Guardian"]["Loop"]

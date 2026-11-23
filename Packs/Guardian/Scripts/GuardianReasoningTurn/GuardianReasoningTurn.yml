@@ -70,16 +70,54 @@ args:
 - name: session_action
   auto: PREDEFINED
   predefined:
-  - reset
+  - begin
+  - check
   - publish
+  - reset
   - ping
-  description: 'reset: empty the List copy of the session state (the first task of a new session). publish: write the List
-    copy into Guardian.Loop and verify it (the last task after the loop). ping: do nothing but prove the script loads. Leave
-    empty to run a model turn.'
+  description: 'begin: start a session (the first task of a new one): choose the driver, write it as Guardian.Session and,
+    for the loop driver, take the session over (a new token in the List, no state, or the old state when resume is true);
+    it never fails the task: Guardian.Session.ok says whether the session could start. check: write Guardian.Wait, whether
+    the wait that a turn ended on has been resolved meanwhile (resolved yes or no). publish: end of the session: write the
+    List copy into Guardian.Loop and verify it, mark a session that is not final as error, and say how a session that is not
+    done ended. reset: the same as begin. ping: do nothing but prove the script loads. Leave empty to run a model turn.'
+- name: driver
+  auto: PREDEFINED
+  predefined:
+  - loop
+  - scheduled
+  required: false
+  isArray: false
+  default: false
+  secret: false
+  description: 'With session_action=begin only: the driver of the session. Empty: the session_driver setting of guardian_settings,
+    else loop.'
+- name: resume
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+  description: 'With session_action=begin only. true: take up the session that ended (stopped or error) where it stopped instead
+    of starting a new one; a session that is done stays done.'
+- name: loop_max
+  required: false
+  isArray: false
+  default: false
+  secret: false
+  defaultValue: '100'
+  description: The most passes the playbook's loop may repeat (its max). The turn limit of the session is lowered to this
+    minus 50 and the session concludes before the loop would end, because a loop that reaches its max ends the playbook as
+    failed. Playbooks from before this argument get 100.
 comment: 'One turn of the Guardian reasoning session, for a sub-playbook loop. It is the body of GuardianReasoningTick without
   any scheduling: it checks the kill switch, makes one model turn, runs the tool calls the model asked for through GuardianToolBridge,
   saves the whole Guardian.Loop state, and returns. It never reschedules itself. Guardian.Loop.step.continue tells the caller
-  whether another turn is wanted; the caller repeats the task. Generated from GuardianReasoningTick by scripts/generate_turn.py.'
+  whether another turn is wanted; the caller repeats the task. `session_action` runs the other jobs of a session: begin (start
+  or resume it), check (is a wait resolved), publish (end it). The state is kept in a List of its own per incident, behind
+  a token that a newer run of the session takes over. Generated from GuardianReasoningTick by scripts/generate_turn.py.'
 commonfields:
   id: GuardianReasoningTurn
   version: -1
@@ -188,7 +226,44 @@ outputs:
     which is the copy a loop should read.
   type: Boolean
 - contextPath: Guardian.Step.reason
-  description: turns_done, session_ended, no_reschedule, turn_killed or tick_error.
+  description: turns_done, waiting, session_ended, no_reschedule, turn_killed, pass_limit, state_not_saved, state_unreadable
+    or tick_error.
+  type: String
+- contextPath: Guardian.Step.read_failures
+  description: 'With reason state_unreadable: how many passes in a row could not read the session''s List (the third ends
+    the session).'
+  type: Number
+- contextPath: Guardian.Step.read_failures_total
+  description: How many passes of the session could not read its List in all (the tenth ends the session). Carried forward
+    by the passes that did read.
+  type: Number
+- contextPath: Guardian.Step.waiting
+  description: 'With reason waiting: what the session waits for, approval or analyst.'
+  type: String
+- contextPath: Guardian.Session.ok
+  description: 'session_action=begin: whether the session could start.'
+  type: Boolean
+- contextPath: Guardian.Session.driver
+  description: 'session_action=begin: the driver of the session, loop or scheduled.'
+  type: String
+- contextPath: Guardian.Session.begun_at
+  description: 'session_action=begin: when the session began (ISO-8601 UTC).'
+  type: String
+- contextPath: Guardian.Session.resume
+  description: 'session_action=begin: whether the session took up an earlier one.'
+  type: Boolean
+- contextPath: Guardian.Session.reason
+  description: 'session_action=begin, when ok is false: why the session could not start.'
+  type: String
+- contextPath: Guardian.Wait.resolved
+  description: 'session_action=check: yes when the session is no longer waiting (or the check could not tell), no when it
+    still is.'
+  type: String
+- contextPath: Guardian.Wait.kind
+  description: 'session_action=check: approval or analyst.'
+  type: String
+- contextPath: Guardian.Wait.why
+  description: 'session_action=check: the reason for the answer.'
   type: String
 - contextPath: Guardian.Step.elapsed_seconds
   description: Seconds the turn took.

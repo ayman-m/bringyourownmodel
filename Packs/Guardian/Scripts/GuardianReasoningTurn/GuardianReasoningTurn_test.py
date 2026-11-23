@@ -21,6 +21,16 @@ generate_turn = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(generate_turn)
 
 
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch):
+    """The script pauses between the tries of a save and of a publish: record the pauses, never sleep."""
+    import time
+
+    seen = []
+    monkeypatch.setattr(time, "sleep", seen.append)
+    return seen
+
+
 @pytest.fixture(scope="module")
 def script():
     return (HERE / "GuardianReasoningTurn.py").read_text()
@@ -87,12 +97,15 @@ class FakeServer:
 
 
 def run_turn(ns, server, monkeypatch, state=None, merge=True, status_after="running", args=None, seen=None, job_name=None, raises=None,
-             reschedule=None, narration="tick: called ip 198.51.100.23"):
+             reschedule=None, narration="tick: called ip 198.51.100.23", during=None):
     """Run main() with a fake turn. `seen` collects what the turn could read of Guardian.Loop. `reschedule` overrides whether the
-    fake turn asks for another one (by default it does when `status_after` is running)."""
+    fake turn asks for another one (by default it does when `status_after` is running). `during` runs in the middle of the turn,
+    before its state is saved."""
     monkeypatch.setattr(demisto_mock, "args", lambda: dict({"prompt": "p"}, **(args or {})))
 
     def fake_run(a):
+        if during:
+            during()
         if raises:
             raise raises
         if seen is not None:
@@ -117,7 +130,7 @@ def run_turn(ns, server, monkeypatch, state=None, merge=True, status_after="runn
 
 
 def packed(ns, state):
-    return ns["guardian_turn_store_pack"](state)
+    return ns["guardian_loopstate_pack"](state)
 
 
 def state_of(tick, session="s1", status="running", **extra):
@@ -142,7 +155,11 @@ def test_the_generated_yml_describes_a_one_turn_script_without_polling():
     assert spec["dockerimage"] == "demisto/python3:3.11.10.116949" and "runas" not in spec
     assert next(a for a in spec["args"] if a["name"] == "prompt")["required"] is False
     action = next(a for a in spec["args"] if a["name"] == "session_action")
-    assert action["predefined"] == ["reset", "publish", "ping"]
+    assert action["predefined"] == ["begin", "check", "publish", "reset", "ping"]
+    assert [a["name"] for a in spec["args"]][-3:] == ["driver", "resume", "loop_max"]
+    assert next(a for a in spec["args"] if a["name"] == "loop_max")["defaultValue"] == "100"
+    assert "chain_token" not in [a["name"] for a in spec["args"]]
+    assert {"Guardian.Session.ok", "Guardian.Wait.resolved", "Guardian.Step.waiting"} <= {o["contextPath"] for o in spec["outputs"]}
     assert {"Guardian.Step.continue", "Guardian.Loop.step", "Guardian.Step.state_source"} <= {o["contextPath"] for o in spec["outputs"]}
 
 
@@ -197,6 +214,15 @@ def test_the_state_is_not_written_to_the_context_while_the_turn_runs(ns, monkeyp
     assert server.ctx_writes[-1][0] == "Guardian.Loop"
 
 
+def test_a_turn_with_nothing_to_say_posts_no_empty_entry(ns, monkeypatch):
+    # a run that only waits for an approval or an answer has an empty narration: no entry is posted for it
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    run_turn(ns, server, monkeypatch, state_of(2), narration="")
+    texts = [str(e.get("HumanReadable") or e.get("Contents") or "") for e in server.posted]
+    assert texts and all(text.strip() for text in texts)
+    assert any("Guardian step:" in text for text in texts)
+
+
 def test_a_concluding_turn_reports_to_the_job_guard_and_ends_with_the_final_state(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=state_of(4))
     state = state_of(5, status="done", verdict={"verdict": "Inconclusive", "confidence": 20}, cost_usd=0.1)
@@ -230,7 +256,7 @@ def test_a_first_turn_that_fails_before_a_session_exists_ends_the_loop_with_a_mi
 def test_the_minimal_error_state_is_never_written_to_the_list(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=None)
     run_turn(ns, server, monkeypatch, None)
-    assert ns["guardian_turn_store_unpack"](server.lists.get("guardian_loopstate_77")) is None  # no state in the List
+    assert ns["guardian_loopstate_unpack"](server.lists.get("guardian_loopstate_77")) is None  # no state in the List
 
 
 def test_a_first_turn_that_failed_has_no_stall_reason_text_of_its_own_when_the_narration_is_empty(ns, monkeypatch):
@@ -310,7 +336,7 @@ def test_a_turn_that_ends_without_asking_for_another_one_while_running_ends_the_
 def test_the_list_copy_of_a_session_that_cannot_continue_carries_the_error_too(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=state_of(1))
     run_turn(ns, server, monkeypatch, state_of(2), reschedule=False)
-    stored = ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])
+    stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
     assert stored["status"] == "error" and stored["tick"] == 2 and "ended without asking" in stored["stall_reason"]
     assert json.loads(server.lists["guardian_loopstate_77"])["status"] == "error"
     assert "inflight" not in json.loads(server.lists["guardian_loopstate_77"])
@@ -324,7 +350,7 @@ def test_an_exception_leaves_the_session_in_status_error_in_the_state_too(ns, mo
     step, loop = server.ctx_writes[0][1], server.final_loop_write()
     assert step["status"] == "error" == loop["status"] == loop["step"]["status"]
     assert "the turn raised an exception" in loop["stall_reason"] and "boom" in loop["stall_reason"]
-    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])["status"] == "error"
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["status"] == "error"
 
 
 def test_a_turn_that_asks_for_another_one_is_left_running(ns, monkeypatch):
@@ -332,7 +358,7 @@ def test_a_turn_that_asks_for_another_one_is_left_running(ns, monkeypatch):
     run_turn(ns, server, monkeypatch, state_of(2))
     loop = server.final_loop_write()
     assert loop["status"] == "running" and "stall_reason" not in loop and loop["step"]["status"] == "running"
-    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])["status"] == "running"
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["status"] == "running"
 
 
 @pytest.mark.parametrize("status", ["done", "stopped", "error"])
@@ -344,7 +370,7 @@ def test_a_session_that_ended_is_not_rewritten_as_an_error(ns, monkeypatch, stat
 
 
 # -- read precedence ----------------------------------------------------------------------------------------------------------
-def test_the_list_copy_is_used_when_it_is_the_same_session_and_newer(ns, monkeypatch):
+def test_a_list_without_a_token_is_used_when_it_is_the_same_session_and_newer(ns, monkeypatch):
     stored = state_of(5, marker="from-list")
     server = FakeServer(monkeypatch, context_loop=state_of(3, marker="from-context"), list_text=packed(ns, stored))
     seen = {}
@@ -353,7 +379,7 @@ def test_the_list_copy_is_used_when_it_is_the_same_session_and_newer(ns, monkeyp
     assert server.ctx_writes[0][1]["state_source"] == "list"
 
 
-def test_the_list_copy_with_the_same_tick_is_used_and_called_context(ns, monkeypatch):
+def test_a_list_without_a_token_with_the_same_tick_is_used_and_called_context(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=state_of(3), list_text=packed(ns, state_of(3, marker="from-list")))
     seen = {}
     run_turn(ns, server, monkeypatch, state_of(4), seen=seen)
@@ -365,7 +391,7 @@ def test_the_list_copy_with_the_same_tick_is_used_and_called_context(ns, monkeyp
     (state_of(9, session="other", marker="old"), state_of(3, marker="ctx")),       # another session
     (state_of(9, marker="x"), state_of(3, status="stopped", marker="ctx")),        # a stop in the context wins
 ])
-def test_the_context_copy_is_used_otherwise(ns, monkeypatch, stored, context):
+def test_the_context_copy_is_used_otherwise_when_the_list_has_no_token(ns, monkeypatch, stored, context):
     server = FakeServer(monkeypatch, context_loop=context, list_text=packed(ns, stored))
     seen = {}
     run_turn(ns, server, monkeypatch, state_of(4), seen=seen)
@@ -373,14 +399,14 @@ def test_the_context_copy_is_used_otherwise(ns, monkeypatch, stored, context):
 
 
 @pytest.mark.parametrize("list_text", [None, "{}", "not json", json.dumps({"v": 9, "state": "x"}), json.dumps({"v": 1, "state": "@@@"})])
-def test_a_missing_empty_or_damaged_list_copy_is_ignored(ns, monkeypatch, list_text):
+def test_a_missing_empty_or_damaged_list_is_ignored(ns, monkeypatch, list_text):
     server = FakeServer(monkeypatch, context_loop=state_of(3, marker="ctx"), list_text=list_text)
     seen = {}
     run_turn(ns, server, monkeypatch, state_of(4), seen=seen)
     assert seen["loop"]["marker"] == "ctx"
 
 
-def test_a_list_copy_is_never_resumed_when_the_context_holds_no_session(ns, monkeypatch):
+def test_a_list_without_a_token_is_not_resumed_when_the_context_holds_no_session(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=None, list_text=packed(ns, state_of(9)))
     seen = {}
     run_turn(ns, server, monkeypatch, state_of(0, session="new"), seen=seen)
@@ -397,7 +423,7 @@ def test_the_state_goes_to_the_list_during_the_turn_and_round_trips(ns, monkeypa
     assert server.names().count("setList") == 2 and server.names().count("createList") == 1  # the start mark, then the result
     value = server.lists["guardian_loopstate_77"]
     assert "${" not in value and len(value) < 20000  # compressed, nothing for the platform to substitute
-    back = ns["guardian_turn_store_unpack"](value)
+    back = ns["guardian_loopstate_unpack"](value)
     assert back["messages"][-1]["content"].startswith("log ${incident.id} and ${x.y} z") and len(back["messages"][-1]["content"]) == len(state["messages"][-1]["content"])
     assert json.loads(value)["tick"] == 2 and json.loads(value)["session_id"] == "s1"
 
@@ -423,7 +449,7 @@ def test_a_persist_without_a_merge_reads_the_committed_state_once_itself(ns, mon
 def test_a_committed_stop_wins_in_both_copies(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=state_of(1), committed={"status": "stopped", "stall_reason": "stopped by the analyst"})
     run_turn(ns, server, monkeypatch, state_of(5))
-    stored = ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])
+    stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
     assert stored["status"] == "stopped" and stored["tick"] == 5 and stored["stall_reason"] == "stopped by the analyst"
     loop = server.final_loop_write()
     assert loop["status"] == "stopped" and loop["tick"] == 5 and loop["step"]["status"] == "stopped"
@@ -449,11 +475,13 @@ def test_when_the_committed_state_cannot_be_read_the_state_is_still_saved(ns, mo
     assert server.final_loop_write()["tick"] == 2
 
 
-def test_if_the_list_cannot_be_written_the_context_copy_is_still_written_and_the_step_says_so(ns, monkeypatch):
+def test_if_the_list_cannot_be_written_the_session_ends_in_error_in_the_context_copy(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=state_of(1), list_write_fails=True)
-    run_turn(ns, server, monkeypatch, state_of(2))
+    run_turn(ns, server, monkeypatch, state_of(2), job_name="job1")
     loop = server.final_loop_write()
     assert loop["tick"] == 2 and loop["step"]["list_saved"] is False
+    assert loop["status"] == "error" and loop["stall_reason"] == "the session state could not be saved"
+    assert loop["step"]["continue"] is False and loop["step"]["reason"] == "state_not_saved" and loop["step"]["status"] == "error"
 
 
 def test_the_step_says_where_the_state_came_from_and_how_big_the_list_value_was(ns, monkeypatch):
@@ -474,30 +502,6 @@ def test_two_turns_in_one_process_do_not_share_state(ns, monkeypatch):
 
 
 # -- new session and end of session -------------------------------------------------------------------------------------------
-def test_reset_empties_the_list_copy_and_runs_no_turn(ns, monkeypatch):
-    server = FakeServer(monkeypatch, context_loop=None, list_text=packed(ns, state_of(9)))
-    ns["guardian_reasoning_tick_run"] = lambda a: (_ for _ in ()).throw(AssertionError("no turn may run"))
-    monkeypatch.setattr(demisto_mock, "args", lambda: {"session_action": "reset"})
-    ns["main"]()
-    assert server.lists["guardian_loopstate_77"] == "{}" and server.ctx_writes == []
-    # a later first turn finds nothing to resume
-    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"]) is None
-
-
-def test_reset_on_a_list_that_does_not_exist_is_fine(ns, monkeypatch):
-    server = FakeServer(monkeypatch, context_loop=None)
-    monkeypatch.setattr(demisto_mock, "args", lambda: {"session_action": "reset"})
-    ns["main"]()
-    assert "guardian_loopstate_77" not in server.lists and not any(p.get("Type") == 4 for p in server.posted if isinstance(p, dict))
-
-
-def test_reset_that_fails_is_an_error(ns, monkeypatch):
-    FakeServer(monkeypatch, context_loop=None, list_text="x", list_write_fails=True)
-    monkeypatch.setattr(demisto_mock, "args", lambda: {"session_action": "reset"})
-    with pytest.raises(SystemExit):
-        ns["main"]()
-
-
 def test_publish_writes_the_list_copy_into_the_context_and_checks_it_landed(ns, monkeypatch):
     final = state_of(8, status="done", verdict={"verdict": "Benign"})
     server = FakeServer(monkeypatch, context_loop=state_of(7), list_text=packed(ns, final))
@@ -591,7 +595,7 @@ def test_the_second_unfinished_start_ends_the_session_with_status_error_and_one_
     loop = server.final_loop_write()
     assert loop["status"] == "error" and loop["tick"] == 2 and loop["messages"] and "model turn 3" in loop["stall_reason"]
     assert loop["step"]["continue"] is False and loop["step"]["reason"] == "turn_killed" and loop["step"]["status"] == "error"
-    stored = ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])
+    stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
     assert stored["status"] == "error" and "inflight" not in json.loads(server.lists["guardian_loopstate_77"])
     assert [k for k, _ in server.ctx_writes] == ["Guardian.Step", "Guardian.Loop"]
 
@@ -634,7 +638,7 @@ def test_publish_leaves_only_a_stub_in_the_list_and_a_later_run_starts_clean(ns,
     ns["main"]()
     stub = json.loads(server.lists["guardian_loopstate_77"])
     assert stub == {"v": 1, "stub": True, "session_id": "s1", "tick": 8, "status": "done", "saved_at": stub["saved_at"]} and len(server.lists["guardian_loopstate_77"]) < 200
-    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"]) is None
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"]) is None
     # a new run on the same incident: the first task clears the context, the turn finds no state to resume
     server2 = FakeServer(monkeypatch, context_loop=None, list_text=server.lists["guardian_loopstate_77"])
     seen = {}
@@ -656,4 +660,873 @@ def test_an_exception_after_the_tick_saved_a_final_state_keeps_that_status_in_th
     step, loop = server.ctx_writes[0][1], server.final_loop_write()
     assert step["status"] == "done" == loop["status"] == loop["step"]["status"]
     assert "stall_reason" not in loop
-    assert ns["guardian_turn_store_unpack"](server.lists["guardian_loopstate_77"])["status"] == "done"
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["status"] == "done"
+
+
+# -- the List owns the state, behind a token fence ------------------------------------------------------------------------------
+def owned(ns, state, token="tok-1", **header):
+    """A List value of a session that was begun: the header names the owner."""
+    return ns["guardian_loopstate_pack"](state, dict({"token": token, "driver": "loop", "begun_at": "2026-11-23T10:00:00Z", "passes": 3}, **header))
+
+
+def header_of(server):
+    return json.loads(server.lists["guardian_loopstate_77"])
+
+
+def test_an_owned_list_resumes_even_when_the_context_copy_is_gone(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5, marker="from-list")))
+    seen = {}
+    run_turn(ns, server, monkeypatch, state_of(6), seen=seen)
+    assert seen["loop"]["marker"] == "from-list" and seen["tick"] == 5
+    assert server.ctx_writes[0][1]["state_source"] == "list"
+
+
+def test_an_owned_list_is_used_whatever_the_context_copy_says(ns, monkeypatch):
+    # a newer tick, another session and a stop of another run in the context: the List is the source of truth
+    server = FakeServer(monkeypatch, context_loop=state_of(9, session="other", status="stopped", marker="ctx", session_token="tok-old"),
+                        list_text=owned(ns, state_of(2, marker="from-list")))
+    seen = {}
+    run_turn(ns, server, monkeypatch, state_of(3), seen=seen)
+    assert seen["loop"]["marker"] == "from-list" and server.final_loop_write()["status"] == "running"
+
+
+def test_an_owned_list_without_a_state_is_a_new_session_and_never_falls_back_to_the_context(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(9, marker="old"), list_text=owned(ns, None, status="running", passes=0))
+    seen = {}
+    run_turn(ns, server, monkeypatch, state_of(0, session="new"), seen=seen)
+    assert seen["loop"] is None and seen["tick"] is None
+    assert server.ctx_writes[0][1]["state_source"] == "none" and server.final_loop_write()["session_id"] == "new"
+
+
+def test_a_pass_keeps_the_owner_the_start_time_and_counts_itself(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5), passes=4, pass_limit=45))
+    seen = {}
+    run_turn(ns, server, monkeypatch, state_of(6), seen=seen)
+    header = header_of(server)
+    assert (header["token"], header["driver"], header["begun_at"], header["passes"], header["pass_limit"]) == ("tok-1", "loop", "2026-11-23T10:00:00Z", 5, 45)
+    assert header["status"] == "running" and header["tick"] == 6 and header["session_id"] == "s1" and "inflight" not in header
+    assert seen["loop"]["passes"] == 5  # the state the tick reads says which pass this is
+    state = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert state["session_token"] == "tok-1" and state["driver"] == "loop" and state["passes"] == 5
+    mirror = server.final_loop_write()
+    assert mirror["session_token"] == "tok-1" and mirror["driver"] == "loop" and mirror["passes"] == 5
+
+
+def test_the_start_mark_writes_the_heartbeat_and_the_pass_count_with_the_header_intact(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5), passes=7, heartbeat="2026-11-23T10:05:00Z"))
+    marks = []
+    original = server.execute
+
+    def spy(command, args):
+        if command == "setList":
+            marks.append(json.loads(args["listData"]))
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", spy)
+    run_turn(ns, server, monkeypatch, state_of(6))
+    mark = marks[0]
+    assert mark["inflight"]["turn"] == 5 and mark["passes"] == 8 and mark["token"] == "tok-1" and mark["begun_at"] == "2026-11-23T10:00:00Z"
+    assert mark["heartbeat"] != "2026-11-23T10:05:00Z" and mark["heartbeat"].endswith("Z")
+
+
+def test_a_session_without_a_token_is_adopted_with_a_first_write_against_an_absent_token(ns, monkeypatch):
+    # an older version began this session: the List has no token, the context copy and the List copy are chosen as before
+    server = FakeServer(monkeypatch, context_loop=state_of(3), list_text=packed(ns, state_of(3, marker="from-list")))
+    seen = {}
+    run_turn(ns, server, monkeypatch, state_of(4), seen=seen)
+    header = header_of(server)
+    assert len(header["token"]) == 32 and header["driver"] == "loop" and header["passes"] == 4  # an older state starts at its turn count
+    assert seen["loop"]["marker"] == "from-list" and seen["loop"]["passes"] == 4
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["session_token"] == header["token"]
+    assert server.final_loop_write()["session_token"] == header["token"]
+    # the next pass owns it
+    again = FakeServer(monkeypatch, context_loop=server.final_loop_write(), list_text=server.lists["guardian_loopstate_77"])
+    run_turn(ns, again, monkeypatch, state_of(5))
+    assert header_of(again)["token"] == header["token"] and header_of(again)["passes"] == 5
+
+
+def test_a_first_turn_of_a_session_that_was_never_begun_makes_its_own_token(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    run_turn(ns, server, monkeypatch, state_of(0))
+    header = header_of(server)
+    assert len(header["token"]) == 32 and header["passes"] == 1
+
+
+def test_a_pass_whose_session_was_begun_again_before_it_saved_writes_nothing_more(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    newer = owned(ns, None, token="tok-2", status="running", passes=0)
+
+    def begin_again():
+        server.lists["guardian_loopstate_77"] = newer
+
+    run_turn(ns, server, monkeypatch, state_of(6), during=begin_again, job_name="job1")
+    assert server.lists["guardian_loopstate_77"] == newer  # the newer session's List was not overwritten, the mark was not removed over it
+    assert server.ctx_writes == []                         # no Guardian.Step, no Guardian.Loop
+    lines = [e for e in server.posted if isinstance(e, dict) and "superseded by a newer run" in str(e.get("HumanReadable"))]
+    assert len(lines) == 1 and lines[0]["Contents"]["continue"] is False and lines[0]["Contents"]["reason"] == "superseded"
+    assert not any("Guardian step:" in str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict))
+
+
+def test_a_pass_that_finds_the_list_taken_over_at_the_mark_stops_before_the_model_call(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    original = server.execute
+    reads = []
+
+    def swap_after_the_install_read(command, args):
+        result = original(command, args)
+        if command == "getList":
+            reads.append(1)
+            if len(reads) == 1:  # the install has read it: a newer session writes its header now
+                server.lists["guardian_loopstate_77"] = owned(ns, None, token="tok-2", status="running", passes=0)
+        return result
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", swap_after_the_install_read)
+    ns["guardian_reasoning_tick_run"] = lambda a: (_ for _ in ()).throw(AssertionError("no model call may happen"))
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+    ns["main"]()
+    assert header_of(server)["token"] == "tok-2" and "state" not in header_of(server) and server.ctx_writes == []
+    assert any("superseded by a newer run" in str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict))
+
+
+def test_a_refused_pass_does_not_remove_its_mark_over_a_newer_session(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    newer = owned(ns, None, token="tok-2", status="running", passes=0)
+    run_turn(ns, server, monkeypatch, None, during=lambda: server.lists.__setitem__("guardian_loopstate_77", newer))
+    assert server.lists["guardian_loopstate_77"] == newer and server.ctx_writes == []
+
+
+def test_a_tick_that_reports_itself_superseded_ends_the_pass_without_writes(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+    reported = []
+    ns["guardian_tick_report_job_guard"] = lambda *a: reported.append(a)
+    ns["guardian_tick_resolve_job_name"] = lambda: "job1"
+    ns["guardian_reasoning_tick_run"] = lambda a: {"reschedule": False, "narration": "older chain", "cadence": None, "next_args": {},
+                                                   "loop_state": None, "report_job_guard": False, "superseded": True}
+    ns["main"]()
+    assert server.ctx_writes == [] and reported == []
+    assert any("superseded by a newer run" in str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict))
+
+
+def test_a_committed_stop_of_another_session_does_not_stop_this_one(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)),
+                        committed={"status": "stopped", "stall_reason": "an old session", "session_token": "tok-old"})
+    run_turn(ns, server, monkeypatch, state_of(6))
+    assert server.final_loop_write()["status"] == "running"
+
+
+def test_a_committed_stop_of_this_session_or_of_an_older_version_wins(ns, monkeypatch):
+    for committed in ({"status": "stopped", "session_token": "tok-1", "stall_reason": "x"}, {"status": "stopped", "stall_reason": "x"}):
+        server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)), committed=committed)
+        run_turn(ns, server, monkeypatch, state_of(6))
+        assert server.final_loop_write()["status"] == "stopped" and server.final_loop_write()["stall_reason"] == "x"
+
+
+def test_the_start_time_of_the_session_is_known_to_the_tick_during_the_pass_only(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    during = {}
+    run_turn(ns, server, monkeypatch, state_of(6), during=lambda: during.update(begun=ns["GUARDIAN_TICK_BEGUN_AT"], chain=ns["GUARDIAN_TICK_USE_CHAIN_TOKEN"]))
+    assert during == {"begun": "2026-11-23T10:00:00Z", "chain": False} and ns["GUARDIAN_TICK_BEGUN_AT"] is None
+
+
+def test_a_header_that_cannot_be_read_is_not_overwritten(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    original = server.execute
+    reads = []
+
+    def failing_second_read(command, args):
+        if command == "getList":
+            reads.append(1)
+            if len(reads) >= 2:
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": "the server is busy"}]
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", failing_second_read)
+    before = server.lists["guardian_loopstate_77"]
+    run_turn(ns, server, monkeypatch, state_of(6))
+    assert server.lists["guardian_loopstate_77"] == before  # no write was made without being able to tell who owns the List
+    assert server.ctx_writes[0][1]["list_saved"] is False
+    assert server.final_loop_write()["status"] == "error" and server.ctx_writes[0][1]["reason"] == "state_not_saved"
+    assert not any("superseded" in str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict))  # a failed read is not a newer owner
+
+
+# -- begin: the session starts, the driver is chosen, the loop driver takes the state over ---------------------------------------
+NOW = 1_800_000_000
+
+
+def run_action(ns, monkeypatch, action, **args):
+    monkeypatch.setattr(demisto_mock, "args", lambda: dict({"session_action": action}, **args))
+    ns["guardian_tick_now"] = lambda: NOW
+    ns["main"]()
+
+
+def session_write(server):
+    return [v for k, v in server.ctx_writes if k == "Guardian.Session"][-1]
+
+
+def entries(server):
+    return [str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict)]
+
+
+def test_begin_for_the_loop_driver_takes_the_session_over_and_writes_the_context_copy_last(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(9, marker="of an earlier session"), list_text=owned(ns, state_of(9), token="tok-old"))
+    ns["guardian_reasoning_tick_run"] = lambda a: (_ for _ in ()).throw(AssertionError("no turn may run"))
+    run_action(ns, monkeypatch, "begin", driver="loop")
+    header = header_of(server)
+    assert header["driver"] == "loop" and header["passes"] == 0 and header["status"] == "running" and header["token"] != "tok-old"
+    assert len(header["token"]) == 32 and header["begun_at"].endswith("Z") and "state" not in header and "inflight" not in header
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Session", "Guardian.Loop"]  # the context copy is the last write
+    session = session_write(server)
+    assert session == {"ok": True, "driver": "loop", "begun_at": header["begun_at"], "resume": False}
+    mirror = server.final_loop_write()
+    assert mirror == {"status": "running", "session_token": header["token"], "driver": "loop", "run_id": "77",
+                      "step": {"continue": True, "reason": "begin"}}
+    assert any("Guardian session begun with the loop driver" in line for line in entries(server))
+
+
+def test_reset_is_begin(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=packed(ns, state_of(9)))
+    run_action(ns, monkeypatch, "reset")
+    assert header_of(server)["token"] and "state" not in header_of(server) and session_write(server)["ok"] is True
+
+
+def test_the_state_of_an_earlier_session_is_gone_after_begin_and_the_next_pass_starts_a_new_one(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(9, marker="old"), list_text=owned(ns, state_of(9, marker="old"), token="tok-old"))
+    run_action(ns, monkeypatch, "begin")
+    token = header_of(server)["token"]
+    again = FakeServer(monkeypatch, context_loop=server.final_loop_write(), list_text=server.lists["guardian_loopstate_77"])
+    seen = {}
+    run_turn(ns, again, monkeypatch, state_of(0, session="new"), seen=seen)
+    assert seen["loop"] is None and header_of(again)["token"] == token and header_of(again)["passes"] == 1
+
+
+def test_the_driver_is_the_argument_then_the_setting_then_loop(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    run_action(ns, monkeypatch, "begin")
+    assert session_write(server)["driver"] == "loop"
+    server = FakeServer(monkeypatch, context_loop=None)
+    server.lists["guardian_settings"] = json.dumps({"session_driver": "scheduled"})
+    run_action(ns, monkeypatch, "begin")
+    assert session_write(server)["driver"] == "scheduled"
+    server = FakeServer(monkeypatch, context_loop=None)
+    server.lists["guardian_settings"] = json.dumps({"session_driver": "scheduled"})
+    run_action(ns, monkeypatch, "begin", driver="loop")
+    assert session_write(server)["driver"] == "loop"
+
+
+def test_an_invalid_driver_gives_one_line_and_falls_back(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    server.lists["guardian_settings"] = json.dumps({"session_driver": "scheduled"})
+    run_action(ns, monkeypatch, "begin", driver="turbo")
+    assert session_write(server)["driver"] == "scheduled"
+    lines = [line for line in entries(server) if "turbo" in line]
+    assert len(lines) == 1 and "not loop or scheduled" in lines[0] and "begun with the scheduled driver" in lines[0]
+    server = FakeServer(monkeypatch, context_loop=None)
+    server.lists["guardian_settings"] = json.dumps({"session_driver": "fast"})
+    run_action(ns, monkeypatch, "begin")
+    assert session_write(server)["driver"] == "loop" and any("session_driver 'fast' is not loop or scheduled" in line for line in entries(server))
+
+
+def test_begin_for_the_scheduled_driver_writes_only_the_session_and_no_list(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(9, status="done"), list_text=owned(ns, state_of(9)))
+    before = server.lists["guardian_loopstate_77"]
+    run_action(ns, monkeypatch, "begin", driver="scheduled")
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Session"] and session_write(server)["driver"] == "scheduled"
+    assert "setList" not in server.names() and "createList" not in server.names() and server.lists["guardian_loopstate_77"] == before
+
+
+@pytest.mark.parametrize("status,reopened", [("stopped", True), ("error", True), ("running", False), ("done", False)])
+def test_begin_with_resume_for_the_scheduled_driver_reopens_a_stopped_or_errored_context_state(ns, monkeypatch, status, reopened):
+    context = state_of(5, status=status, force_conclude=True, force_conclude_reason="x", awaiting_analyst={"question": "q"}, awaiting_ticks=3,
+                       pending={"approval_id": "a-1"})
+    server = FakeServer(monkeypatch, context_loop=context)
+    run_action(ns, monkeypatch, "begin", driver="scheduled", resume="true")
+    assert session_write(server)["resume"] is True
+    writes = [v for k, v in server.ctx_writes if k == "Guardian.Loop"]
+    if not reopened:
+        assert writes == []
+        return
+    state = writes[-1]
+    assert state["status"] == "running" and state["force_conclude"] is False and state["force_conclude_reason"] is None
+    assert state["awaiting_analyst"] is None and state["awaiting_ticks"] == 0 and state["pending"] == {"approval_id": "a-1"} and state["tick"] == 5
+
+
+def test_begin_with_resume_for_the_loop_driver_keeps_the_list_state_reopened_with_a_new_token(ns, monkeypatch):
+    state = state_of(5, status="stopped", stall_reason="stopped by an analyst", pending={"approval_id": "a-1"}, awaiting_analyst={"question": "q"},
+                     passes=33, pass_limit=45)
+    server = FakeServer(monkeypatch, context_loop=state_of(2, marker="stale"), list_text=owned(ns, state, passes=33, pass_limit=45))
+    run_action(ns, monkeypatch, "begin", driver="loop", resume="true")
+    header = header_of(server)
+    kept = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert header["token"] != "tok-1" and header["passes"] == 0 and header["status"] == "running" and header["tick"] == 5
+    assert kept["status"] == "running" and kept["pending"] == {"approval_id": "a-1"} and kept["awaiting_analyst"] is None
+    assert kept["session_token"] == header["token"] and kept["passes"] == 0 and "pass_limit" not in kept and kept["messages"]
+    mirror = server.final_loop_write()
+    assert mirror["status"] == "running" and mirror["tick"] == 5 and mirror["step"] == {"continue": True, "reason": "begin"}
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Session", "Guardian.Loop"] and session_write(server)["resume"] is True
+
+
+def test_begin_with_resume_leaves_a_done_session_done_and_says_the_loop_need_not_continue(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(7, status="done")))
+    run_action(ns, monkeypatch, "begin", resume="true")
+    mirror = server.final_loop_write()
+    assert mirror["status"] == "done" and mirror["step"]["continue"] is False
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["status"] == "done"
+
+
+def test_begin_with_resume_falls_back_to_a_context_state_with_messages_and_then_to_a_new_session(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(4, status="error"))
+    run_action(ns, monkeypatch, "begin", resume="true")
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["tick"] == 4 and server.final_loop_write()["status"] == "running"
+    server = FakeServer(monkeypatch, context_loop=None)
+    run_action(ns, monkeypatch, "begin", resume="true")
+    assert "state" not in header_of(server) and any("no session to resume" in line for line in entries(server))
+    assert server.final_loop_write()["step"] == {"continue": True, "reason": "begin"}
+
+
+def test_a_begin_that_cannot_write_the_list_fails_softly_and_writes_no_context_copy(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(3), list_text="x", list_write_fails=True)
+    run_action(ns, monkeypatch, "begin")  # must not raise: no SystemExit, no error entry
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Session"]
+    session = session_write(server)
+    assert session["ok"] is False and session["driver"] == "loop" and "could not be written" in session["reason"]
+    assert not any(isinstance(e, dict) and e.get("Type") == 4 for e in server.posted)
+    assert any("could not begin" in line and "could not be written" in line for line in entries(server))
+
+
+def test_a_begin_that_raises_fails_softly_too(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    ns["guardian_loopstate_write"] = lambda *a: (_ for _ in ()).throw(RuntimeError("the server fell over"))
+    run_action(ns, monkeypatch, "begin", driver="loop")
+    assert session_write(server)["ok"] is False and "the server fell over" in session_write(server)["reason"]
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Session"] and not any(isinstance(e, dict) and e.get("Type") == 4 for e in server.posted)
+
+
+# -- the pass budget and the turn limit ---------------------------------------------------------------------------------------
+def test_a_session_that_used_more_passes_than_its_limit_ends_in_error_without_a_model_turn(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(30), passes=45, pass_limit=45))
+    ns["guardian_reasoning_tick_run"] = lambda a: (_ for _ in ()).throw(AssertionError("no model call may happen"))
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+    ns["main"]()
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["step"]["reason"] == "pass_limit" and loop["step"]["continue"] is False
+    assert "it used its 45 passes without finishing" in loop["stall_reason"] and loop["tick"] == 30
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["status"] == "error"
+    assert header_of(server)["token"] == "tok-1"
+
+
+def test_a_session_within_its_limit_runs(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(30), passes=44, pass_limit=45))
+    run_turn(ns, server, monkeypatch, state_of(31))
+    assert server.final_loop_write()["tick"] == 31 and header_of(server)["passes"] == 45
+
+
+@pytest.mark.parametrize("given,expected", [
+    ({}, "50"), ({"loop_max": "100"}, "50"), ({"loop_max": "200"}, "150"), ({"loop_max": "70"}, "20"), ({"loop_max": ""}, "50"),
+    ({"loop_max": "many"}, "50"), ({"loop_max": "10"}, "1"),
+    ({"max_ticks": "20"}, "20"), ({"max_ticks": "60"}, "50"), ({"max_ticks": ""}, "50"), ({"max_ticks": "x", "loop_max": "100"}, "50"),
+    ({"max_ticks": "100", "loop_max": "200"}, "100"), ({"max_ticks": "200", "loop_max": "200"}, "150"),
+])
+def test_the_turn_limit_the_tick_gets_is_lowered_to_the_loop_max_minus_fifty(ns, monkeypatch, given, expected):
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    got = {}
+    monkeypatch.setattr(demisto_mock, "args", lambda: dict({"prompt": "p"}, **given))
+
+    def fake_run(a):
+        got.update(a)
+        return {"reschedule": False, "narration": "n", "cadence": None, "next_args": {}, "loop_state": None}
+
+    ns["guardian_reasoning_tick_run"] = fake_run
+    ns["main"]()
+    assert got["max_ticks"] == expected and got["prompt"] == "p"
+
+
+def test_a_turn_that_waits_says_so_in_its_step(ns, monkeypatch):
+    for state, kind in ((state_of(2, pending={"approval_id": "a-1", "since_epoch": 1, "deadline_epoch": 2}), "approval"),
+                        (state_of(2, awaiting_analyst={"question": "q", "since_epoch": 1, "deadline_epoch": 2}), "analyst")):
+        server = FakeServer(monkeypatch, context_loop=state_of(1))
+        run_turn(ns, server, monkeypatch, state)
+        step = server.final_loop_write()["step"]
+        assert step["reason"] == "waiting" and step["waiting"] == kind and step["continue"] is True
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    run_turn(ns, server, monkeypatch, state_of(2))
+    assert server.final_loop_write()["step"]["reason"] == "turns_done" and "waiting" not in server.final_loop_write()["step"]
+
+
+# -- check: has the wait been resolved while the playbook was getting to its manual task ---------------------------------------
+def waiting_state(kind="approval", **extra):
+    base = state_of(3, **({"pending": {"approval_id": "a-1", "since_epoch": NOW - 60, "deadline_epoch": NOW + 3000}} if kind == "approval"
+                          else {"awaiting_analyst": {"question": "q", "since_epoch": NOW - 60, "deadline_epoch": NOW + 1700}}))
+    base.update(extra)
+    return base
+
+
+def check(ns, monkeypatch, state, token="tok-1", ledger=None, inbox=None, queued=None, server_kw=None):
+    context = {"Inbox": inbox} if inbox is not None else {}
+    server = FakeServer(monkeypatch, context_loop=state, list_text=owned(ns, state, token=token) if state is not None else None, **(server_kw or {}))
+    server.lists["guardian_approvals_ledger"] = json.dumps(ledger if ledger is not None else [{"approval_id": "a-1", "status": "pending"}])
+    if inbox is not None or queued is not None:
+        loop = {"pending_user_input": queued} if queued is not None else {}
+        monkeypatch.setattr(demisto_mock, "context", lambda: {"Guardian": dict(context, Loop=loop)})
+    run_action(ns, monkeypatch, "check")
+    writes = [v for k, v in server.ctx_writes if k == "Guardian.Wait"]
+    assert len(writes) == 1 and [k for k, _ in server.ctx_writes] == ["Guardian.Wait"]
+    return writes[0]
+
+
+def test_check_says_no_while_an_approval_is_still_pending_before_its_deadline(ns, monkeypatch):
+    answer = check(ns, monkeypatch, waiting_state())
+    assert answer == {"resolved": "no", "kind": "approval", "why": "still waiting"}
+
+
+def test_check_says_no_while_a_question_is_still_unanswered_before_its_deadline(ns, monkeypatch):
+    assert check(ns, monkeypatch, waiting_state("analyst"))["resolved"] == "no"
+
+
+@pytest.mark.parametrize("ledger,why", [([{"approval_id": "a-1", "status": "approved"}], "approved"), ([{"approval_id": "a-1", "status": "denied"}], "denied"),
+                                        ([{"approval_id": "a-1", "status": "expired"}], "expired"), ([], "not readable")])
+def test_check_says_yes_when_the_approval_is_no_longer_pending(ns, monkeypatch, ledger, why):
+    answer = check(ns, monkeypatch, waiting_state(), ledger=ledger)
+    assert answer["resolved"] == "yes" and answer["kind"] == "approval" and why in answer["why"]
+
+
+def test_check_says_yes_at_or_after_the_deadline_and_when_there_is_none(ns, monkeypatch):
+    late = state_of(3, pending={"approval_id": "a-1", "since_epoch": NOW - 4000, "deadline_epoch": NOW})
+    assert check(ns, monkeypatch, late)["resolved"] == "yes"
+    no_clock = state_of(3, pending={"approval_id": "a-1"})
+    assert check(ns, monkeypatch, no_clock)["resolved"] == "yes"
+
+
+@pytest.mark.parametrize("state,token", [
+    (state_of(3, status="done"), "tok-1"), (state_of(3, status="stopped", pending={"approval_id": "a-1", "deadline_epoch": NOW + 99}), "tok-1"),
+    (state_of(3), "tok-1"),                                   # running and not waiting
+    (None, "tok-1"),                                          # no state
+])
+def test_check_says_yes_when_the_session_is_not_a_running_waiting_one(ns, monkeypatch, state, token):
+    assert check(ns, monkeypatch, state, token=token)["resolved"] == "yes"
+
+
+def test_check_says_yes_for_a_session_without_an_owner(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=waiting_state(), list_text=packed(ns, waiting_state()))
+    server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "pending"}])
+    run_action(ns, monkeypatch, "check")
+    assert [v for k, v in server.ctx_writes if k == "Guardian.Wait"][-1]["resolved"] == "yes"
+
+
+def event(kind, event_id="e1", text="x"):
+    return {"id": event_id, "time": "2026-11-23T10:00:00.000000Z", "kind": kind, "text": text, "by": "", "args": {}}
+
+
+@pytest.mark.parametrize("kind,event_kind,resolved", [
+    ("approval", "stop", "yes"), ("approval", "wake", "yes"), ("approval", "chat", "no"), ("approval", "compact", "no"),
+    ("analyst", "stop", "yes"), ("analyst", "wake", "yes"), ("analyst", "chat", "yes"), ("analyst", "compact", "no"),
+])
+def test_check_reads_the_inbox(ns, monkeypatch, kind, event_kind, resolved):
+    assert check(ns, monkeypatch, waiting_state(kind), inbox=[event(event_kind)])["resolved"] == resolved
+
+
+def test_check_ignores_events_the_session_has_applied_and_reads_a_single_event_dict(ns, monkeypatch):
+    assert check(ns, monkeypatch, waiting_state(inbox_seen=["e1"]), inbox=[event("stop")])["resolved"] == "no"
+    assert check(ns, monkeypatch, waiting_state(), inbox=event("stop"))["resolved"] == "yes"
+
+
+def test_check_says_yes_when_an_analyst_message_of_the_older_queue_is_waiting(ns, monkeypatch):
+    answer = check(ns, monkeypatch, waiting_state("analyst"), queued=["please look at host-42"])
+    assert answer["resolved"] == "yes" and "analyst message" in answer["why"]
+    assert check(ns, monkeypatch, waiting_state("approval"), queued=["please look at host-42"])["resolved"] == "no"
+
+
+def test_check_says_yes_whenever_it_fails(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=waiting_state(), list_text=owned(ns, waiting_state()))
+    original = server.execute
+
+    def broken(command, args):
+        if command == "getList" and args.get("listName") == "guardian_approvals_ledger":
+            raise RuntimeError("the ledger fell over")
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", broken)
+    run_action(ns, monkeypatch, "check")
+    answer = [v for k, v in server.ctx_writes if k == "Guardian.Wait"][-1]
+    assert answer["resolved"] == "yes"
+    ns["guardian_loopstate_read_record"] = lambda incident_id: (_ for _ in ()).throw(RuntimeError("no list"))
+    server.ctx_writes.clear()
+    run_action(ns, monkeypatch, "check")
+    answer = [v for k, v in server.ctx_writes if k == "Guardian.Wait"][-1]
+    assert answer["resolved"] == "yes" and "check failed" in answer["why"]
+
+
+def test_a_second_check_replaces_the_first(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=waiting_state(), list_text=owned(ns, waiting_state()))
+    server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "pending"}])
+    run_action(ns, monkeypatch, "check")
+    server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "approved"}])
+    run_action(ns, monkeypatch, "check")
+    writes = [(k, v["resolved"]) for k, v in server.ctx_writes if k == "Guardian.Wait"]
+    assert writes == [("Guardian.Wait", "no"), ("Guardian.Wait", "yes")]  # the same key: setContext replaces it
+
+
+# -- publish: the loop ended; the session may not have ----------------------------------------------------------------------
+def test_publish_marks_a_session_that_is_still_running_as_error_and_says_how_it_ended(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7), passes=12, begun_at="2026-11-23T09:00:00Z"))
+    run_action(ns, monkeypatch, "publish")
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["stall_reason"] == "the loop ended while the session was running" and loop["tick"] == 7
+    lines = [line for line in entries(server) if line.startswith("Guardian session ended with status")]
+    assert lines == ["Guardian session ended with status error: the loop ended while the session was running"]
+    stub = header_of(server)
+    assert stub["stub"] is True and stub["token"] == "tok-1" and stub["driver"] == "loop" and stub["begun_at"] == "2026-11-23T09:00:00Z" and stub["passes"] == 12
+    assert stub["status"] == "error" and "state" not in stub
+
+
+def test_publish_says_nothing_about_a_session_that_ended_done_and_names_one_that_was_stopped(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, status="done")))
+    run_action(ns, monkeypatch, "publish")
+    assert not any(line.startswith("Guardian session ended") for line in entries(server))
+    server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, status="stopped", stall_reason="stopped by dana: wrong case")))
+    run_action(ns, monkeypatch, "publish")
+    assert "Guardian session ended with status stopped: stopped by dana: wrong case" in entries(server)
+    assert server.final_loop_write()["status"] == "stopped"
+
+
+def test_publish_does_not_overwrite_a_session_that_was_begun_again_meanwhile(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(7)))
+    original = server.execute
+    reads = []
+
+    def swap(command, args):
+        result = original(command, args)
+        if command == "getList":
+            reads.append(1)
+            if len(reads) == 1:
+                server.lists["guardian_loopstate_77"] = owned(ns, None, token="tok-2", status="running", passes=0)
+        return result
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", swap)
+    run_action(ns, monkeypatch, "publish")
+    assert header_of(server)["token"] == "tok-2" and "state" not in header_of(server) and server.ctx_writes == []
+    assert any("a newer run of the session owns" in line for line in entries(server))
+
+
+def test_publish_for_the_scheduled_driver_touches_no_list_and_closes_a_session_that_did_not_finish(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(4))
+    monkeypatch.setattr(demisto_mock, "context", lambda: {"Guardian": {"Loop": state_of(4), "Session": {"ok": True, "driver": "scheduled"}}})
+    run_action(ns, monkeypatch, "publish")
+    assert not any(c in server.names() for c in ("getList", "setList", "createList"))
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["stall_reason"] == "the scheduled chain ended before the session finished"
+    assert "Guardian session ended with status error: the scheduled chain ended before the session finished" in entries(server)
+
+
+def test_publish_for_the_scheduled_driver_leaves_a_finished_session_alone(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(4, status="done"))
+    monkeypatch.setattr(demisto_mock, "context", lambda: {"Guardian": {"Loop": state_of(4, status="done"), "Session": {"driver": "scheduled"}}})
+    run_action(ns, monkeypatch, "publish")
+    assert server.ctx_writes == [] and not any(line.startswith("Guardian session ended") for line in entries(server))
+
+
+def test_a_publish_that_is_overtaken_before_the_context_write_writes_nothing_and_leaves_the_new_header(ns, monkeypatch):
+    # the session was begun again between the publish's read of the List and its write of Guardian.Loop
+    server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, status="done")))
+    original = server.execute
+    reads = []
+
+    def swap_after_the_first_read(command, args):
+        result = original(command, args)
+        if command == "getList":
+            reads.append(1)
+            if len(reads) == 1:
+                server.lists["guardian_loopstate_77"] = owned(ns, None, token="tok-2", status="running", passes=0)
+        return result
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", swap_after_the_first_read)
+    run_action(ns, monkeypatch, "publish")
+    assert server.ctx_writes == [] and header_of(server)["token"] == "tok-2" and "stub" not in header_of(server)
+    assert any("a newer run of the session owns" in line for line in entries(server))
+
+
+def test_the_stub_is_written_behind_the_fence_too(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, status="done")))
+    original = server.execute
+    reads = []
+
+    def swap_after_the_owner_check(command, args):
+        result = original(command, args)
+        if command == "getList" and args.get("listName") == "guardian_loopstate_77":
+            reads.append(1)
+            if len(reads) == 2:  # the publish read the header, then confirmed the owner: a new session begins before it writes the stub
+                server.lists["guardian_loopstate_77"] = owned(ns, None, token="tok-2", status="running", passes=0)
+        return result
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", swap_after_the_owner_check)
+    run_action(ns, monkeypatch, "publish")
+    assert header_of(server)["token"] == "tok-2" and "stub" not in header_of(server)  # the new session's header was not replaced by the old stub
+
+
+def test_a_publish_that_cannot_confirm_the_owner_does_not_write_the_context_copy(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, status="done")))
+    original = server.execute
+    reads = []
+
+    def busy_after_the_first_read(command, args):
+        if command == "getList" and args.get("listName") == "guardian_loopstate_77":
+            reads.append(1)
+            if len(reads) > 1:
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": "the server is busy"}]
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", busy_after_the_first_read)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    with pytest.raises(SystemExit):
+        run_action(ns, monkeypatch, "publish")
+    assert server.ctx_writes == []
+
+
+def test_begin_with_resume_for_the_scheduled_driver_drops_the_loop_drivers_bookkeeping(ns, monkeypatch):
+    context = state_of(5, status="stopped", passes=40, pass_limit=45, session_token="tok-1", driver="loop", step={"continue": False},
+                       chain_token="old-chain")
+    server = FakeServer(monkeypatch, context_loop=context)
+    run_action(ns, monkeypatch, "begin", driver="scheduled", resume="true")
+    state = [v for k, v in server.ctx_writes if k == "Guardian.Loop"][-1]
+    assert state["status"] == "running" and state["driver"] == "scheduled" and state["tick"] == 5
+    assert not {"passes", "pass_limit", "session_token", "step"} & set(state)
+
+
+# -- a session whose List cannot be written ends; a List that cannot be read is retried and then ends it ---------------------------
+def lines_of(server):
+    return [str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict)]
+
+
+def test_a_pass_whose_state_cannot_be_saved_ends_the_session_with_one_line_and_continue_false(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)), list_write_fails=True)
+    reported = run_turn(ns, server, monkeypatch, state_of(6), job_name="job1")
+    step, loop = server.ctx_writes[0][1], server.final_loop_write()
+    assert loop["status"] == "error" and loop["stall_reason"] == "the session state could not be saved" and loop["tick"] == 6
+    assert step["continue"] is False and step["reason"] == "state_not_saved" and step["status"] == "error" and step["list_saved"] is False
+    assert loop["step"] == step and [k for k, _ in server.ctx_writes] == ["Guardian.Step", "Guardian.Loop"]
+    saved_lines = [line for line in lines_of(server) if "could not be saved" in line]
+    assert len(saved_lines) == 1 and "status error" in saved_lines[0]
+    assert not any("superseded" in line for line in lines_of(server)) and reported == [("job1", "error")]
+
+
+def test_a_pass_that_saved_its_state_is_not_ended(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    run_turn(ns, server, monkeypatch, state_of(6))
+    loop = server.final_loop_write()
+    assert loop["status"] == "running" and loop["step"]["continue"] is True and loop["step"]["reason"] == "turns_done"
+
+
+def unreadable(server, monkeypatch, fail=True):
+    """Make every read of the session's List fail (a busy server), as the install of a pass sees it."""
+    original = server.execute
+
+    def execute(command, args):
+        if fail and command == "getList" and args.get("listName") == "guardian_loopstate_77":
+            server.calls.append((command, dict(args)))
+            return [{"Type": 4, "ContentsFormat": "text", "Contents": "the server is busy"}]
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", execute)
+
+
+def run_unreadable(ns, monkeypatch, context_loop):
+    server = FakeServer(monkeypatch, context_loop=context_loop, list_text=owned(ns, state_of(5)))
+    unreadable(server, monkeypatch)
+    ns["guardian_reasoning_tick_run"] = lambda a: (_ for _ in ()).throw(AssertionError("no turn may run when the List cannot be read"))
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+    ns["main"]()
+    return server
+
+
+def test_a_pass_that_cannot_read_the_list_does_nothing_and_asks_for_another_pass(ns, monkeypatch):
+    server = run_unreadable(ns, monkeypatch, state_of(5, step={"continue": True, "reason": "turns_done"}))
+    assert "setList" not in server.names() and "createList" not in server.names()
+    step = server.ctx_writes[0][1]
+    assert step["continue"] is True and step["read_failures"] == 1 and step["reason"] == "state_unreadable" and step["turns_run"] == 0
+    loop = server.final_loop_write()
+    assert loop["step"] == step and loop["status"] == "running" and loop["tick"] == 5  # the context copy is the last good one, plus the step
+    assert not any("superseded" in line for line in lines_of(server))
+    assert any("could not read the session state (1 of 3" in line for line in lines_of(server))
+
+
+def test_a_pass_that_cannot_read_the_list_and_has_no_context_copy_writes_only_the_step(ns, monkeypatch):
+    server = run_unreadable(ns, monkeypatch, None)
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Step"] and server.ctx_writes[0][1]["continue"] is True
+
+
+def test_the_third_read_failure_in_a_row_ends_the_session(ns, monkeypatch):
+    context = state_of(5, step={"continue": True, "reason": "state_unreadable", "read_failures": 1})
+    server = run_unreadable(ns, monkeypatch, context)
+    assert server.final_loop_write()["step"]["read_failures"] == 2 and server.final_loop_write()["status"] == "running"
+    context = state_of(5, step={"continue": True, "reason": "state_unreadable", "read_failures": 2})
+    server = run_unreadable(ns, monkeypatch, context)
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["stall_reason"] == "the session state could not be read"
+    assert loop["step"]["continue"] is False and loop["step"]["read_failures"] == 3 and loop["step"]["status"] == "error"
+    assert [line for line in lines_of(server) if "could not be read (3 times in a row, 1 in all)" in line]
+    assert "setList" not in server.names()
+
+
+def test_the_count_comes_from_guardian_step_when_the_context_copy_has_none(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    unreadable(server, monkeypatch)
+    monkeypatch.setattr(demisto_mock, "context", lambda: {"Guardian": {"Step": {"read_failures": 2}}})
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+    ns["main"]()
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["stall_reason"] == "the session state could not be read" and loop["session_id"].startswith("no-session-")
+
+
+def test_a_pass_that_reads_the_list_resets_the_count(ns, monkeypatch):
+    first = run_unreadable(ns, monkeypatch, state_of(5, step={"continue": True, "reason": "state_unreadable", "read_failures": 1}))
+    mirror = first.final_loop_write()
+    assert mirror["step"]["read_failures"] == 2
+    good = FakeServer(monkeypatch, context_loop=mirror, list_text=owned(ns, state_of(5)))
+    run_turn(ns, good, monkeypatch, state_of(6))
+    after_success = good.final_loop_write()
+    assert "read_failures" not in after_success["step"] and "read_failures" not in good.ctx_writes[0][1]
+    again = run_unreadable(ns, monkeypatch, after_success)
+    assert again.final_loop_write()["step"]["read_failures"] == 1 and again.final_loop_write()["status"] == "running"
+
+
+def test_begin_with_resume_does_not_begin_over_a_list_it_cannot_read(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(4, status="error"), list_text=owned(ns, state_of(4, status="error")))
+    unreadable(server, monkeypatch)
+    run_action(ns, monkeypatch, "begin", resume="true")
+    session = session_write(server)
+    assert session["ok"] is False and "could not be read" in session["reason"] and "setList" not in server.names()
+    assert [k for k, _ in server.ctx_writes] == ["Guardian.Session"]
+
+
+
+
+# -- the save is tried three times before it is declared failed ------------------------------------------------------------------
+def failing_list_reads(server, monkeypatch, fail_on):
+    """Make the n-th read of the session's List (1 is the install's, 2 the start mark's check, 3 the save's) fail with a busy server."""
+    original = server.execute
+    reads = []
+
+    def execute(command, args):
+        if command == "getList" and args.get("listName") == "guardian_loopstate_77":
+            reads.append(1)
+            if len(reads) in fail_on:
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": "the server is busy"}]
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", execute)
+    return reads
+
+
+def test_a_save_whose_check_fails_once_succeeds_on_the_second_try_and_the_session_goes_on(ns, monkeypatch, pauses):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    reads = failing_list_reads(server, monkeypatch, {3})
+    run_turn(ns, server, monkeypatch, state_of(6))
+    loop = server.final_loop_write()
+    assert loop["status"] == "running" and loop["tick"] == 6 and loop["step"]["continue"] is True and loop["step"]["list_saved"] is True
+    assert header_of(server)["tick"] == 6 and pauses == [2] and len(reads) == 4  # install, mark, the failed check, the second try
+
+
+def test_a_save_that_fails_three_times_ends_the_session_after_pausing_two_and_four_seconds(ns, monkeypatch, pauses):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    failing_list_reads(server, monkeypatch, {3, 4, 5})
+    run_turn(ns, server, monkeypatch, state_of(6))
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and loop["stall_reason"] == "the session state could not be saved" and loop["step"]["reason"] == "state_not_saved"
+    assert pauses == [2, 4] and header_of(server)["tick"] == 5  # the List still holds the state of the turn before
+
+
+def test_a_write_that_fails_is_tried_three_times_too(ns, monkeypatch, pauses):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    original = server.execute
+    sets = []
+
+    def flaky(command, args):
+        if command == "setList" and not json.loads(args["listData"]).get("inflight"):
+            sets.append(1)
+            if len(sets) == 1:
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": "disk full"}]
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", flaky)
+    run_turn(ns, server, monkeypatch, state_of(6))
+    assert server.final_loop_write()["status"] == "running" and len(sets) == 2 and pauses == [2]
+
+
+def test_a_save_that_finds_the_token_changed_is_superseded_at_once_and_never_retried(ns, monkeypatch, pauses):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    original = server.execute
+    reads = []
+
+    def swap_after_the_mark(command, args):
+        if command == "getList" and args.get("listName") == "guardian_loopstate_77":
+            reads.append(1)
+            if len(reads) == 3:  # the start mark is written: a newer session begins before the save checks the header
+                server.lists["guardian_loopstate_77"] = owned(ns, None, token="tok-2", status="running", passes=0)
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", swap_after_the_mark)
+    run_turn(ns, server, monkeypatch, state_of(6))
+    assert len(reads) == 3 and pauses == [] and server.ctx_writes == []  # install, mark, one check of the save: no second try
+    assert any("superseded by a newer run" in str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict))
+
+
+# -- failed-read passes are counted in all too -------------------------------------------------------------------------------------
+def test_the_tenth_failed_read_pass_in_all_ends_the_session_even_when_they_were_not_in_a_row(ns, monkeypatch):
+    context = state_of(5, step={"continue": True, "reason": "turns_done", "read_failures_total": 9})  # a pass in between did read
+    server = run_unreadable(ns, monkeypatch, context)
+    loop = server.final_loop_write()
+    assert loop["step"]["read_failures"] == 1 and loop["step"]["read_failures_total"] == 10
+    assert loop["status"] == "error" and loop["stall_reason"] == "the session state could not be read" and loop["step"]["continue"] is False
+    assert any("1 times in a row, 10 in all" in line for line in lines_of(server))
+
+
+def test_a_pass_that_reads_carries_the_total_forward_while_the_count_in_a_row_starts_again(ns, monkeypatch):
+    first = run_unreadable(ns, monkeypatch, state_of(5, step={"continue": True, "read_failures": 1, "read_failures_total": 4}))
+    mirror = first.final_loop_write()
+    assert mirror["step"]["read_failures"] == 2 and mirror["step"]["read_failures_total"] == 5 and mirror["status"] == "running"
+    good = FakeServer(monkeypatch, context_loop=mirror, list_text=owned(ns, state_of(5)))
+    run_turn(ns, good, monkeypatch, state_of(6))
+    carried = good.final_loop_write()["step"]
+    assert "read_failures" not in carried and carried["read_failures_total"] == 5 and good.ctx_writes[0][1]["read_failures_total"] == 5
+    again = run_unreadable(ns, monkeypatch, good.final_loop_write())
+    assert again.final_loop_write()["step"]["read_failures"] == 1 and again.final_loop_write()["step"]["read_failures_total"] == 6
+
+
+def test_a_session_that_never_failed_a_read_has_no_total_in_its_step(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(5)))
+    run_turn(ns, server, monkeypatch, state_of(6))
+    assert "read_failures_total" not in server.final_loop_write()["step"]
+
+
+# -- publish on an unreadable List ---------------------------------------------------------------------------------------------------
+def test_publish_retries_the_read_and_publishes_when_a_later_try_works(ns, monkeypatch, pauses):
+    server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, status="done")))
+    failing_list_reads(server, monkeypatch, {1, 2})
+    run_action(ns, monkeypatch, "publish")
+    assert server.final_loop_write()["status"] == "done" and pauses[:2] == [5, 5]
+
+
+def test_publish_on_a_list_that_stays_unreadable_returns_a_normal_entry_and_leaves_the_context_alone(ns, monkeypatch, pauses):
+    server = FakeServer(monkeypatch, context_loop=state_of(4, status="error", stall_reason="the session state could not be saved"),
+                        list_text=owned(ns, state_of(4, status="done")))
+    unreadable(server, monkeypatch)
+    run_action(ns, monkeypatch, "publish")  # must not exit: no return_error
+    assert server.ctx_writes == [] and pauses == [5, 5]
+    assert not any(isinstance(e, dict) and e.get("Type") == 4 for e in server.posted)
+    assert any("could not be read after 3 tries" in line and "left as it is" in line for line in entries(server))
+
+
+def test_publish_does_not_overwrite_an_error_the_context_already_says_with_an_older_list_state(ns, monkeypatch):
+    context = state_of(7, status="error", stall_reason="the session state could not be saved", session_token="tok-1")
+    server = FakeServer(monkeypatch, context_loop=context, list_text=owned(ns, state_of(6)))  # the List still says running, turn 6
+    run_action(ns, monkeypatch, "publish")
+    assert server.ctx_writes == [] and header_of(server)["tick"] == 6 and "stub" not in header_of(server)
+    assert any("already says error (the session state could not be saved)" in line for line in entries(server))
+    assert "Guardian session ended with status error: the session state could not be saved" in entries(server)
+
+
+def test_publish_still_publishes_a_list_state_of_another_session_over_an_error_in_the_context(ns, monkeypatch):
+    context = state_of(7, session="old", status="error", session_token="tok-old")
+    server = FakeServer(monkeypatch, context_loop=context, list_text=owned(ns, state_of(6)))
+    run_action(ns, monkeypatch, "publish")
+    assert server.final_loop_write()["session_id"] == "s1" and server.final_loop_write()["stall_reason"] == "the loop ended while the session was running"

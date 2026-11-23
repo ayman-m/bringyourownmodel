@@ -2502,3 +2502,61 @@ def test_a_gateway_alias_alone_is_unknown_to_the_catalogue_and_with_the_catalogu
     monkeypatch.setattr(gc, "guardian_search_integrations", lambda: response(None))
     assert gc.guardian_catalog_size_for_run({}, None, catalog) is None
     assert gc.guardian_enabled_llm_provider(response("Qwen3.8-Flash-Next"))["configured_model"] == "Qwen3.8-Flash-Next"
+
+
+# --- the inbox -----------------------------------------------------------------------------------------------------------------
+
+
+def test_an_inbox_event_has_the_documented_shape():
+    event = gc.guardian_inbox_event("chat", "x" * 5000, "alice", {"keep_recent": 3})
+    assert set(event) == {"id", "time", "kind", "text", "by", "args"}
+    assert len(event["id"]) == 16 and int(event["id"], 16) >= 0
+    assert event["time"].endswith("Z") and gc.guardian_ts_parse(event["time"]) is not None
+    assert event["kind"] == "chat" and len(event["text"]) == gc.GUARDIAN_INBOX_TEXT_MAX_CHARS == 4000
+    assert event["by"] == "alice" and event["args"] == {"keep_recent": 3}
+    plain = gc.guardian_inbox_event("wake")
+    assert plain["text"] == "" and plain["by"] == "" and plain["args"] == {} and plain["id"] != event["id"]
+    assert gc.guardian_inbox_event("stop", None, None, "not a dict")["args"] == {}
+
+
+def test_inbox_events_come_back_oldest_first_whatever_order_the_server_kept():
+    # one append leaves a dict, the second turns it into a list, and the list is not in call order
+    late = {"id": "b", "time": "2026-11-23T10:00:02.000000Z", "kind": "stop", "text": "t", "by": "u", "args": {}}
+    early = {"id": "a", "time": "2026-11-23T10:00:01.000000Z", "kind": "chat", "text": "hi", "by": "", "args": {}}
+    assert [e["id"] for e in gc.guardian_inbox_events([late, early])] == ["a", "b"]
+    assert gc.guardian_inbox_events(late) == [late]
+    same_time = [dict(early, id="z"), dict(early, id="m")]
+    assert [e["id"] for e in gc.guardian_inbox_events(same_time)] == ["m", "z"]
+
+
+@pytest.mark.parametrize("value", [None, "text", 7, [], {}, ["a", 1, None], [{"id": "x"}], [{"kind": "chat"}], [{"id": "x", "kind": "shout"}],
+                                   [{"id": "", "kind": "chat"}], [{"id": 5, "kind": "chat"}]])
+def test_a_value_that_holds_no_well_formed_event_gives_no_events(value):
+    assert gc.guardian_inbox_events(value) == []
+
+
+def test_malformed_fields_of_an_event_are_normalised_and_a_repeated_id_is_dropped():
+    events = gc.guardian_inbox_events([
+        {"id": "a", "kind": "chat", "text": 12, "by": ["x"], "args": "no", "time": 5},
+        {"id": "a", "kind": "stop"},
+        {"id": "n", "kind": "wake", "text": None},
+    ])
+    assert [e["id"] for e in events] == ["a", "n"]  # equal times (none given) sort by id
+    first = next(e for e in events if e["id"] == "a")
+    assert first == {"id": "a", "time": "", "kind": "chat", "text": "12", "by": "", "args": {}}
+
+
+def test_a_read_returns_at_most_the_newest_events():
+    items = [{"id": "e{:04d}".format(i), "time": "2026-11-23T10:{:02d}:{:02d}.000000Z".format(i // 60, i % 60), "kind": "wake"} for i in range(250)]
+    events = gc.guardian_inbox_events(items)
+    assert len(events) == gc.GUARDIAN_INBOX_MAX_EVENTS == 200
+    assert events[0]["id"] == "e0050" and events[-1]["id"] == "e0249"
+
+
+def test_the_inbox_result_appends_by_id_without_extracting_indicators():
+    event = gc.guardian_inbox_event("chat", "see 198.51.100.7", "alice")
+    result = gc.guardian_inbox_results(event, "Message queued.")
+    assert result.outputs_prefix == "Guardian.Inbox" and result.outputs == event
+    assert result.outputs_key_field == "id" and result._outputs_key_field == ["id"]
+    assert result.readable_output == "Message queued." and result.ignore_auto_extract is True
+    assert gc.GUARDIAN_INBOX_CONTEXT_KEY == "Inbox" and gc.GUARDIAN_INBOX_KINDS == ("chat", "stop", "compact", "wake")

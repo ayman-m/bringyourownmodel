@@ -40,10 +40,10 @@ operations unattempted.
    -- any `guardian_approvals_ledger` row still `status:"pending"` older
    than `guardian_settings.approval_sla_minutes` (default 60) is marked
    `status:"expired"` (never deleted). Complements
-   `GuardianReasoningTick`'s own tick-count-bounded pending wait
-   (`GUARDIAN_MAX_PENDING_TICKS`) for the case where the INCIDENT itself
-   stopped ticking (see the watchdog below) and so never got a chance to
-   expire its own approval.
+   `GuardianReasoningTick`'s own time-based wait (a live session holds a
+   pending approval for `approval_sla_minutes` and then counts it as denied)
+   for the case where the INCIDENT itself stopped ticking (see the watchdog
+   below) and so never got a chance to expire its own approval.
 4. **Reap expired memory** (:func:`guardian_hk_reap_expired_memory`) --
    drops `guardian_memory` rows past their own `ttl_seconds`/`updated_at`.
    `GuardianMemory` (`op=store`) writes those rows, so a note stored with a
@@ -88,20 +88,18 @@ MUTUALLY EXCLUSIVE flavors of a `status:"running"` incident
 
 Policy (`guardian_settings.watchdog_policy`, a `{sub_state: "rearm"|"reap"}`
 map, default `{"pending": "rearm", "awaiting_analyst": "rearm", "running":
-"reap"}`) decides the action per sub-state. An unrecognized policy value for
+"reap"}`) decides the action per sub-state. `"rearm"` now means LEAVE ALONE:
+a run that waits for an approval or for an analyst polls for itself, quietly,
+until its time limit, and a bare `!GuardianReasoningTick` posted from outside
+would take its session over and end its chain. Such a run is counted as
+waiting; housekeeping never posts a tick. An unrecognized policy value for
 a sub-state is treated as a MISCONFIGURATION, not genuine uncertainty about
 the incident -- this operation SKIPS that incident entirely rather than
 guessing a default action ("if unsure, don't reap").
-    - **RE-ARM** (:func:`guardian_hk_rearm_incident`): remotely re-invokes
-      `!GuardianReasoningTick` on the stalled incident (`POST /entry/
-      execute/sync {"investigationId": <id>, "data": "!GuardianReasoningTick"}`).
-      Any command run this way executes AS that incident, so
-      `demisto.context()`/`setContext()`/`incident()` resolve to the TARGET,
-      not Housekeeping's own. Since the persisted `Guardian.Loop` state
-      (messages, tick count, run_id, ...) already lives in that incident's
-      Context, the tick just RESUMES -- no `prompt` argument needed past
-      tick 0. This is exactly what a live re-schedule would have done on its
-      own; the watchdog stands in for the dead ScheduledCommand chain, once.
+    - **LEAVE ALONE** (`"rearm"`): nothing is run on the incident. A run in
+      the `pending` or `awaiting_analyst` sub-state is listed under `waiting`;
+      a `running` run whose policy says `"rearm"` is listed under `skipped`. A scheduled session that dies while it
+      waits is therefore neither re-armed nor reaped until the watchdog is rewritten.
     - **REAP** (:func:`guardian_hk_reap_incident`): remotely runs the
       built-in `!Set key=Guardian.Loop.status value=stopped` (and a second
       `Set` for `Guardian.Loop.stall_reason value=stalled-watchdog`) on the
@@ -3054,6 +3052,72 @@ def guardian_strip_issue_section_deep(value, _depth=0):
     return value
 
 
+# --- The inbox: how anybody outside a running session talks to it -----------------------------------------------------------
+#: `Guardian.Inbox` in the incident context is append-only: a chat message, a stop, a request to compact or a wake-up is one
+#: event, added with `guardian_inbox_results` (the key field `id` makes the server append instead of replace). The session is the only
+#: writer of `Guardian.Loop`; it keeps the ids of the events it has applied in its own state.
+GUARDIAN_INBOX_CONTEXT_KEY = "Inbox"
+GUARDIAN_INBOX_KINDS = ("chat", "stop", "compact", "wake")
+#: The most events one read returns (the newest ones).
+GUARDIAN_INBOX_MAX_EVENTS = 200
+GUARDIAN_INBOX_TEXT_MAX_CHARS = 4000
+
+
+def guardian_inbox_event(kind, text="", by="", args=None):
+    """One inbox event: ``{id, time, kind, text, by, args}``. `id` is 16 hex characters, `time` is ISO-8601 UTC with
+    microseconds (events sort by it), `text` is cut to GUARDIAN_INBOX_TEXT_MAX_CHARS, `args` is a dict (``{}`` when none)."""
+    import uuid
+    from datetime import datetime, timezone
+
+    return {
+        "id": uuid.uuid4().hex[:16],
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "kind": kind,
+        "text": str(text or "")[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+        "by": str(by or ""),
+        "args": dict(args) if isinstance(args, dict) else {},
+    }
+
+
+def guardian_inbox_events(value):
+    """The well-formed events of a `Guardian.Inbox` value, oldest first (by time, then id), at most
+    GUARDIAN_INBOX_MAX_EVENTS (the newest). One append leaves a dict in the context and the second turns it into a list, and the
+    server does not keep the order of a list, so both shapes are read and the order is rebuilt here. Anything that is not an
+    event, an event of an unknown kind, an event without an id and a second event with an id already seen are dropped."""
+    if isinstance(value, dict):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return []
+    events = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        event_id, kind = item.get("id"), item.get("kind")
+        if not isinstance(event_id, str) or not event_id.strip() or kind not in GUARDIAN_INBOX_KINDS or event_id in seen:
+            continue
+        seen.add(event_id)
+        text, by, when = item.get("text"), item.get("by"), item.get("time")
+        events.append({
+            "id": event_id,
+            "time": when if isinstance(when, str) else "",
+            "kind": kind,
+            "text": (text if isinstance(text, str) else "" if text is None else str(text))[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+            "by": by if isinstance(by, str) else "",
+            "args": item["args"] if isinstance(item.get("args"), dict) else {},
+        })
+    events.sort(key=lambda event: (event["time"], event["id"]))
+    return events[-GUARDIAN_INBOX_MAX_EVENTS:]
+
+
+def guardian_inbox_results(event, readable):
+    """The command result that appends `event` to `Guardian.Inbox`."""
+    return CommandResults(outputs_prefix="{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_INBOX_CONTEXT_KEY), outputs_key_field="id",
+                          outputs=event, readable_output=readable, ignore_auto_extract=True)
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3086,8 +3150,8 @@ GUARDIAN_HK_DEFAULT_APPROVAL_SLA_MINUTES = 60
 GUARDIAN_HK_DEFAULT_AUDIT_RETENTION_DAYS = 30
 GUARDIAN_HK_DEFAULT_STALLED_RUN_MINUTES = 15
 GUARDIAN_HK_WATCHDOG_ACTIONS = ("rearm", "reap")
-#: RE-ARM when a human (or the model itself, mid-conversation) might still be
-#: about to act; REAP for a bare mid-turn stall with nothing else in flight.
+#: "rearm" (leave alone) when a human (or the model itself, mid-conversation) might still be
+#: about to act: such a run polls for itself. REAP for a bare mid-turn stall with nothing else in flight.
 GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY = {
     "pending": "rearm",
     "awaiting_analyst": "rearm",
@@ -3835,31 +3899,6 @@ def guardian_hk_classify_stall(loop_ctx):
     return True, "running"
 
 
-def guardian_hk_rearm_incident(incident_id):
-    """RE-ARM: remotely re-invoke `!GuardianReasoningTick` on `incident_id`
-    (resumes the persisted loop state -- no `prompt` needed past tick 0),
-    plus a remote War Room note.
-
-    :rtype: ``dict``
-    """
-    tick_result = guardian_hk_rest_post_raw(
-        "/entry/execute/sync", {"investigationId": str(incident_id), "data": "!GuardianReasoningTick"}
-    )
-    if not tick_result["ok"]:
-        return {"ok": False, "error": "re-arm tick invocation failed: {}".format(tick_result["error"])}
-
-    note_result = guardian_hk_rest_post_raw(
-        "/entry/execute/sync",
-        {
-            "investigationId": str(incident_id),
-            "data": "!GuardianAuditWrite action=stalled_run_rearmed target={} status=ok actor={}".format(
-                incident_id, GUARDIAN_HK_ACTOR
-            ),
-        },
-    )
-    return {"ok": True, "note_posted": note_result["ok"]}
-
-
 def guardian_hk_reap_incident(incident_id, sub_state):
     """REAP: remotely flip `Guardian.Loop.status` to `"stopped"` (+
     `stall_reason`) via the built-in `Set` automation, plus a remote War
@@ -3903,7 +3942,7 @@ def guardian_hk_run_watchdog(active_incidents, now_ts, stalled_run_minutes, poli
 
     :rtype: ``dict``
     """
-    rearmed = []
+    waiting = []
     reaped = []
     skipped = []
     errors = []
@@ -3946,11 +3985,12 @@ def guardian_hk_run_watchdog(active_incidents, now_ts, stalled_run_minutes, poli
 
         minutes_stale = round(minutes, 1)
         if action == "rearm":
-            result = guardian_hk_rearm_incident(incident_id)
-            if result["ok"]:
-                rearmed.append({"incident_id": incident_id, "sub_state": sub_state, "minutes_stale": minutes_stale})
+            # leave alone: a waiting session polls for itself, and a tick posted from here would take it over
+            if sub_state in ("pending", "awaiting_analyst"):
+                waiting.append({"incident_id": incident_id, "sub_state": sub_state, "minutes_stale": minutes_stale})
             else:
-                errors.append({"incident_id": incident_id, "stage": "rearm", "error": result.get("error")})
+                skipped.append({"incident_id": incident_id, "sub_state": sub_state,
+                                "reason": "watchdog_policy 'rearm' means leave alone"})
             continue
 
         # action == "reap"
@@ -3975,7 +4015,7 @@ def guardian_hk_run_watchdog(active_incidents, now_ts, stalled_run_minutes, poli
             }
         )
 
-    return {"ok": not errors, "rearmed": rearmed, "reaped": reaped, "skipped": skipped, "errors": errors}
+    return {"ok": not errors, "waiting": waiting, "reaped": reaped, "skipped": skipped, "errors": errors}
 
 
 # --- top-level orchestration -----------------------------------------------------
@@ -4053,7 +4093,7 @@ def guardian_housekeeping_run():
                     "rotated": (ops.get("rotate_audit") or {}).get("rotated_count"),
                     "approvals_expired": (ops.get("reap_approvals") or {}).get("expired_count"),
                     "memory_reaped": (ops.get("reap_memory") or {}).get("reaped_count"),
-                    "watchdog_rearmed": len((ops.get("watchdog") or {}).get("rearmed") or []),
+                    "watchdog_waiting": len((ops.get("watchdog") or {}).get("waiting") or []),
                     "watchdog_reaped": len((ops.get("watchdog") or {}).get("reaped") or []),
                 },
             },
@@ -4125,15 +4165,15 @@ def main():
 
     watchdog = ops.get("watchdog") or {}
     lines.append(
-        "- watchdog: rearmed={} reaped={} skipped={} errors={}".format(
-            len(watchdog.get("rearmed") or []),
+        "- watchdog: waiting={} reaped={} skipped={} errors={}".format(
+            len(watchdog.get("waiting") or []),
             len(watchdog.get("reaped") or []),
             len(watchdog.get("skipped") or []),
             len(watchdog.get("errors") or []),
         )
     )
-    for item in watchdog.get("rearmed") or []:
-        lines.append("  RE-ARMED {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
+    for item in watchdog.get("waiting") or []:
+        lines.append("  WAITING, left alone {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
     for item in watchdog.get("reaped") or []:
         lines.append("  REAPED {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
 

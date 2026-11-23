@@ -40,10 +40,10 @@ operations unattempted.
    -- any `guardian_approvals_ledger` row still `status:"pending"` older
    than `guardian_settings.approval_sla_minutes` (default 60) is marked
    `status:"expired"` (never deleted). Complements
-   `GuardianReasoningTick`'s own tick-count-bounded pending wait
-   (`GUARDIAN_MAX_PENDING_TICKS`) for the case where the INCIDENT itself
-   stopped ticking (see the watchdog below) and so never got a chance to
-   expire its own approval.
+   `GuardianReasoningTick`'s own time-based wait (a live session holds a
+   pending approval for `approval_sla_minutes` and then counts it as denied)
+   for the case where the INCIDENT itself stopped ticking (see the watchdog
+   below) and so never got a chance to expire its own approval.
 4. **Reap expired memory** (:func:`guardian_hk_reap_expired_memory`) --
    drops `guardian_memory` rows past their own `ttl_seconds`/`updated_at`.
    `GuardianMemory` (`op=store`) writes those rows, so a note stored with a
@@ -88,20 +88,18 @@ MUTUALLY EXCLUSIVE flavors of a `status:"running"` incident
 
 Policy (`guardian_settings.watchdog_policy`, a `{sub_state: "rearm"|"reap"}`
 map, default `{"pending": "rearm", "awaiting_analyst": "rearm", "running":
-"reap"}`) decides the action per sub-state. An unrecognized policy value for
+"reap"}`) decides the action per sub-state. `"rearm"` now means LEAVE ALONE:
+a run that waits for an approval or for an analyst polls for itself, quietly,
+until its time limit, and a bare `!GuardianReasoningTick` posted from outside
+would take its session over and end its chain. Such a run is counted as
+waiting; housekeeping never posts a tick. An unrecognized policy value for
 a sub-state is treated as a MISCONFIGURATION, not genuine uncertainty about
 the incident -- this operation SKIPS that incident entirely rather than
 guessing a default action ("if unsure, don't reap").
-    - **RE-ARM** (:func:`guardian_hk_rearm_incident`): remotely re-invokes
-      `!GuardianReasoningTick` on the stalled incident (`POST /entry/
-      execute/sync {"investigationId": <id>, "data": "!GuardianReasoningTick"}`).
-      Any command run this way executes AS that incident, so
-      `demisto.context()`/`setContext()`/`incident()` resolve to the TARGET,
-      not Housekeeping's own. Since the persisted `Guardian.Loop` state
-      (messages, tick count, run_id, ...) already lives in that incident's
-      Context, the tick just RESUMES -- no `prompt` argument needed past
-      tick 0. This is exactly what a live re-schedule would have done on its
-      own; the watchdog stands in for the dead ScheduledCommand chain, once.
+    - **LEAVE ALONE** (`"rearm"`): nothing is run on the incident. A run in
+      the `pending` or `awaiting_analyst` sub-state is listed under `waiting`;
+      a `running` run whose policy says `"rearm"` is listed under `skipped`. A scheduled session that dies while it
+      waits is therefore neither re-armed nor reaped until the watchdog is rewritten.
     - **REAP** (:func:`guardian_hk_reap_incident`): remotely runs the
       built-in `!Set key=Guardian.Loop.status value=stopped` (and a second
       `Set` for `Guardian.Loop.stall_reason value=stalled-watchdog`) on the
@@ -3043,6 +3041,216 @@ def guardian_strip_issue_section_deep(value, _depth=0):
     return value
 
 
+# --- The inbox: how anybody outside a running session talks to it -----------------------------------------------------------
+#: `Guardian.Inbox` in the incident context is append-only: a chat message, a stop, a request to compact or a wake-up is one
+#: event, added with `guardian_inbox_results` (the key field `id` makes the server append instead of replace). The session is the only
+#: writer of `Guardian.Loop`; it keeps the ids of the events it has applied in its own state.
+GUARDIAN_INBOX_CONTEXT_KEY = "Inbox"
+GUARDIAN_INBOX_KINDS = ("chat", "stop", "compact", "wake")
+#: The most events one read returns (the newest ones).
+GUARDIAN_INBOX_MAX_EVENTS = 200
+GUARDIAN_INBOX_TEXT_MAX_CHARS = 4000
+
+
+def guardian_inbox_event(kind, text="", by="", args=None):
+    """One inbox event: ``{id, time, kind, text, by, args}``. `id` is 16 hex characters, `time` is ISO-8601 UTC with
+    microseconds (events sort by it), `text` is cut to GUARDIAN_INBOX_TEXT_MAX_CHARS, `args` is a dict (``{}`` when none)."""
+    import uuid
+    from datetime import datetime, timezone
+
+    return {
+        "id": uuid.uuid4().hex[:16],
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "kind": kind,
+        "text": str(text or "")[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+        "by": str(by or ""),
+        "args": dict(args) if isinstance(args, dict) else {},
+    }
+
+
+def guardian_inbox_events(value):
+    """The well-formed events of a `Guardian.Inbox` value, oldest first (by time, then id), at most
+    GUARDIAN_INBOX_MAX_EVENTS (the newest). One append leaves a dict in the context and the second turns it into a list, and the
+    server does not keep the order of a list, so both shapes are read and the order is rebuilt here. Anything that is not an
+    event, an event of an unknown kind, an event without an id and a second event with an id already seen are dropped."""
+    if isinstance(value, dict):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return []
+    events = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        event_id, kind = item.get("id"), item.get("kind")
+        if not isinstance(event_id, str) or not event_id.strip() or kind not in GUARDIAN_INBOX_KINDS or event_id in seen:
+            continue
+        seen.add(event_id)
+        text, by, when = item.get("text"), item.get("by"), item.get("time")
+        events.append({
+            "id": event_id,
+            "time": when if isinstance(when, str) else "",
+            "kind": kind,
+            "text": (text if isinstance(text, str) else "" if text is None else str(text))[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+            "by": by if isinstance(by, str) else "",
+            "args": item["args"] if isinstance(item.get("args"), dict) else {},
+        })
+    events.sort(key=lambda event: (event["time"], event["id"]))
+    return events[-GUARDIAN_INBOX_MAX_EVENTS:]
+
+
+def guardian_inbox_results(event, readable):
+    """The command result that appends `event` to `Guardian.Inbox`."""
+    return CommandResults(outputs_prefix="{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_INBOX_CONTEXT_KEY), outputs_key_field="id",
+                          outputs=event, readable_output=readable, ignore_auto_extract=True)
+
+
+# --- The state of a loop-driven session: one List per incident -------------------------------------------------------------
+#: On a live server, once a War Room note that holds an indicator (an IP address, a 32-hex string) has been posted during a run,
+#: only the LAST context write of that run is applied and the earlier ones are dropped. So a session that a sub-playbook loop
+#: drives keeps its state in a List of its own, `guardian_loopstate_<incident id>`: the List is the source of truth and
+#: `Guardian.Loop` in the context is a copy written last. The List value is a small JSON record (the header) that says who owns
+#: the session and how far it has come, and the state itself as zlib-compressed base64. Base64 because the platform substitutes
+#: `${...}` in every string argument of a command and a transcript or a tool result may hold that text; compressed because the
+#: state reaches 270 KB and more.
+#:
+#: The header's `token` names the run of the session that owns the List. A writer that holds the token it read can write
+#: with `guardian_loopstate_write_fenced`, which writes nothing when the List holds another token: a pass that was still in flight
+#: when the session was started again cannot overwrite the new session.
+GUARDIAN_LOOPSTATE_PREFIX = "guardian_loopstate_"
+GUARDIAN_LOOPSTATE_VERSION = 1
+GUARDIAN_LOOPSTATE_NOT_FOUND_HINT = "item not found"
+GUARDIAN_LOOPSTATE_HEADER_KEYS = ("token", "driver", "begun_at", "heartbeat", "passes", "pass_limit", "inflight", "status", "session_id", "tick")
+
+
+def guardian_loopstate_name(incident_id):
+    return "{}{}".format(GUARDIAN_LOOPSTATE_PREFIX, incident_id)
+
+
+def _guardian_loopstate_waiting(state):
+    """What the session waits for, for the header: ``{kind: "approval", approval_id, since_epoch, deadline_epoch}``,
+    ``{kind: "analyst", since_epoch, deadline_epoch}``, or ``None``."""
+    pending = state.get("pending") if isinstance(state, dict) else None
+    asked = state.get("awaiting_analyst") if isinstance(state, dict) else None
+    if isinstance(pending, dict) and pending:
+        return {"kind": "approval", "approval_id": pending.get("approval_id"), "since_epoch": pending.get("since_epoch"),
+                "deadline_epoch": pending.get("deadline_epoch")}
+    if isinstance(asked, dict) and asked:
+        return {"kind": "analyst", "since_epoch": asked.get("since_epoch"), "deadline_epoch": asked.get("deadline_epoch")}
+    return None
+
+
+def guardian_loopstate_pack(state, header=None):
+    """The List value for ``state``: the header record and the state. `header` supplies the keys of
+    GUARDIAN_LOOPSTATE_HEADER_KEYS the caller knows (token, driver, begun_at, passes, pass_limit, inflight, heartbeat, and the status
+    of a session that has no state yet); what the state itself says (`status`, `session_id`, `tick`, `heartbeat`, `pass_limit` and
+    what it `waiting` for) wins over the header. ``state`` may be ``None``: a session that has begun and has no state yet."""
+    import base64
+    import time
+    import zlib
+
+    record = {"v": GUARDIAN_LOOPSTATE_VERSION, "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    for key in GUARDIAN_LOOPSTATE_HEADER_KEYS:
+        if isinstance(header, dict) and header.get(key) is not None:
+            record[key] = header[key]
+    if isinstance(state, dict):
+        raw = json.dumps(state, default=str, separators=(",", ":")).encode("utf-8")
+        record.update({"enc": "zlib-b64", "session_id": state.get("session_id"), "tick": state.get("tick"), "status": state.get("status"),
+                       "json_bytes": len(raw), "state": base64.b64encode(zlib.compress(raw, 6)).decode("ascii")})
+        for key in ("heartbeat", "pass_limit"):
+            if state.get(key) is not None:
+                record[key] = state[key]
+        waiting = _guardian_loopstate_waiting(state)
+        if waiting:
+            record["waiting"] = waiting
+    return json.dumps(record, separators=(",", ":"))
+
+
+def guardian_loopstate_stub(state, header=None):
+    """What is left in the List when a session has ended and been published: no transcript, only what says how it ended (and the
+    header that says whose it was)."""
+    import time
+
+    state = state if isinstance(state, dict) else {}
+    record = {"v": GUARDIAN_LOOPSTATE_VERSION, "stub": True}
+    for key in GUARDIAN_LOOPSTATE_HEADER_KEYS:
+        if isinstance(header, dict) and header.get(key) is not None and key != "inflight":
+            record[key] = header[key]
+    record.update({"session_id": state.get("session_id"), "tick": state.get("tick"), "status": state.get("status"),
+                   "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    return json.dumps(record, separators=(",", ":"))
+
+
+def guardian_loopstate_unpack(text):
+    """The state dict held by a List value, or ``None`` (empty, begun with no state yet, other version, damaged)."""
+    import base64
+    import zlib
+
+    try:
+        record = json.loads(text) if isinstance(text, str) else text
+        if not isinstance(record, dict) or record.get("v") != GUARDIAN_LOOPSTATE_VERSION or not record.get("state"):
+            return None
+        state = json.loads(zlib.decompress(base64.b64decode(record["state"])).decode("utf-8"))
+        return state if isinstance(state, dict) else None
+    except Exception:
+        return None
+
+
+def _guardian_loopstate_fetch(incident_id):
+    """``(ok, record, state)`` of this incident's List: one `getList`. A List that does not exist is not an error (``ok`` True,
+    nothing in it); a read that failed otherwise is (``ok`` False)."""
+    result = guardian_execute("getList", {"listName": guardian_loopstate_name(incident_id)})
+    if not result["ok"]:
+        if GUARDIAN_LOOPSTATE_NOT_FOUND_HINT in (result["error"] or "").lower():
+            return True, None, None
+        demisto.error("Guardian: reading {} failed: {}".format(guardian_loopstate_name(incident_id), result["error"]))
+        return False, None, None
+    text = _guardian_rest_last_contents(result["data"])
+    try:
+        record = json.loads(text) if isinstance(text, str) else text
+    except Exception:
+        record = None
+    return True, (record if isinstance(record, dict) else None), guardian_loopstate_unpack(text)
+
+
+def guardian_loopstate_read_record(incident_id):
+    """``(record, state, ok)``: the header record of this incident's List (or ``None``: no List, empty or damaged), the state it
+    holds (or ``None``), and whether the read worked. ``ok`` is False when the read itself failed: nothing is known then, which is
+    not the same as there being no List."""
+    ok, record, state = _guardian_loopstate_fetch(incident_id)
+    return record, state, ok
+
+
+def guardian_loopstate_write(incident_id, value):
+    """Save ``value`` text in the incident's List, creating it on the first write (`setList` only updates; `createList` makes it,
+    the way GuardianMemory does). True when saved."""
+    name = guardian_loopstate_name(incident_id)
+    result = guardian_execute("setList", {"listName": name, "listData": value})
+    if not result["ok"] and GUARDIAN_LOOPSTATE_NOT_FOUND_HINT in (result["error"] or "").lower():
+        result = guardian_execute("createList", {"listName": name, "listData": value})
+    if not result["ok"]:
+        demisto.error("Guardian: saving {} failed: {}".format(name, result["error"]))
+    return bool(result["ok"])
+
+
+def guardian_loopstate_write_fenced(incident_id, value, token):
+    """Save ``value`` only when the List still holds the token the writer read: re-read the header and compare (a List with
+    no token, or no List at all, holds an absent token, and an absent token equals an absent token). Returns True when saved,
+    False when the write failed or the header could not be read (nothing is written then: a writer that cannot tell whether
+    a newer session owns the List does not overwrite it), and ``"superseded"`` when the List holds another token (nothing
+    written). The read and the write are two calls, so a write that lands between them is not caught: the window is a few
+    hundred milliseconds."""
+    ok, record, _state = _guardian_loopstate_fetch(incident_id)
+    if not ok:
+        return False
+    current = record.get("token") if isinstance(record, dict) else None
+    if (current or None) != (token or None):
+        return "superseded"
+    return guardian_loopstate_write(incident_id, value)
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3075,8 +3283,8 @@ GUARDIAN_HK_DEFAULT_APPROVAL_SLA_MINUTES = 60
 GUARDIAN_HK_DEFAULT_AUDIT_RETENTION_DAYS = 30
 GUARDIAN_HK_DEFAULT_STALLED_RUN_MINUTES = 15
 GUARDIAN_HK_WATCHDOG_ACTIONS = ("rearm", "reap")
-#: RE-ARM when a human (or the model itself, mid-conversation) might still be
-#: about to act; REAP for a bare mid-turn stall with nothing else in flight.
+#: "rearm" (leave alone) when a human (or the model itself, mid-conversation) might still be
+#: about to act: such a run polls for itself. REAP for a bare mid-turn stall with nothing else in flight.
 GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY = {
     "pending": "rearm",
     "awaiting_analyst": "rearm",
@@ -3824,31 +4032,6 @@ def guardian_hk_classify_stall(loop_ctx):
     return True, "running"
 
 
-def guardian_hk_rearm_incident(incident_id):
-    """RE-ARM: remotely re-invoke `!GuardianReasoningTick` on `incident_id`
-    (resumes the persisted loop state -- no `prompt` needed past tick 0),
-    plus a remote War Room note.
-
-    :rtype: ``dict``
-    """
-    tick_result = guardian_hk_rest_post_raw(
-        "/entry/execute/sync", {"investigationId": str(incident_id), "data": "!GuardianReasoningTick"}
-    )
-    if not tick_result["ok"]:
-        return {"ok": False, "error": "re-arm tick invocation failed: {}".format(tick_result["error"])}
-
-    note_result = guardian_hk_rest_post_raw(
-        "/entry/execute/sync",
-        {
-            "investigationId": str(incident_id),
-            "data": "!GuardianAuditWrite action=stalled_run_rearmed target={} status=ok actor={}".format(
-                incident_id, GUARDIAN_HK_ACTOR
-            ),
-        },
-    )
-    return {"ok": True, "note_posted": note_result["ok"]}
-
-
 def guardian_hk_reap_incident(incident_id, sub_state):
     """REAP: remotely flip `Guardian.Loop.status` to `"stopped"` (+
     `stall_reason`) via the built-in `Set` automation, plus a remote War
@@ -3892,7 +4075,7 @@ def guardian_hk_run_watchdog(active_incidents, now_ts, stalled_run_minutes, poli
 
     :rtype: ``dict``
     """
-    rearmed = []
+    waiting = []
     reaped = []
     skipped = []
     errors = []
@@ -3935,11 +4118,12 @@ def guardian_hk_run_watchdog(active_incidents, now_ts, stalled_run_minutes, poli
 
         minutes_stale = round(minutes, 1)
         if action == "rearm":
-            result = guardian_hk_rearm_incident(incident_id)
-            if result["ok"]:
-                rearmed.append({"incident_id": incident_id, "sub_state": sub_state, "minutes_stale": minutes_stale})
+            # leave alone: a waiting session polls for itself, and a tick posted from here would take it over
+            if sub_state in ("pending", "awaiting_analyst"):
+                waiting.append({"incident_id": incident_id, "sub_state": sub_state, "minutes_stale": minutes_stale})
             else:
-                errors.append({"incident_id": incident_id, "stage": "rearm", "error": result.get("error")})
+                skipped.append({"incident_id": incident_id, "sub_state": sub_state,
+                                "reason": "watchdog_policy 'rearm' means leave alone"})
             continue
 
         # action == "reap"
@@ -3964,7 +4148,7 @@ def guardian_hk_run_watchdog(active_incidents, now_ts, stalled_run_minutes, poli
             }
         )
 
-    return {"ok": not errors, "rearmed": rearmed, "reaped": reaped, "skipped": skipped, "errors": errors}
+    return {"ok": not errors, "waiting": waiting, "reaped": reaped, "skipped": skipped, "errors": errors}
 
 
 # --- top-level orchestration -----------------------------------------------------
@@ -4042,7 +4226,7 @@ def guardian_housekeeping_run():
                     "rotated": (ops.get("rotate_audit") or {}).get("rotated_count"),
                     "approvals_expired": (ops.get("reap_approvals") or {}).get("expired_count"),
                     "memory_reaped": (ops.get("reap_memory") or {}).get("reaped_count"),
-                    "watchdog_rearmed": len((ops.get("watchdog") or {}).get("rearmed") or []),
+                    "watchdog_waiting": len((ops.get("watchdog") or {}).get("waiting") or []),
                     "watchdog_reaped": len((ops.get("watchdog") or {}).get("reaped") or []),
                 },
             },
@@ -4114,15 +4298,15 @@ def main():
 
     watchdog = ops.get("watchdog") or {}
     lines.append(
-        "- watchdog: rearmed={} reaped={} skipped={} errors={}".format(
-            len(watchdog.get("rearmed") or []),
+        "- watchdog: waiting={} reaped={} skipped={} errors={}".format(
+            len(watchdog.get("waiting") or []),
             len(watchdog.get("reaped") or []),
             len(watchdog.get("skipped") or []),
             len(watchdog.get("errors") or []),
         )
     )
-    for item in watchdog.get("rearmed") or []:
-        lines.append("  RE-ARMED {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
+    for item in watchdog.get("waiting") or []:
+        lines.append("  WAITING, left alone {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
     for item in watchdog.get("reaped") or []:
         lines.append("  REAPED {} (sub_state={}, stale {}m)".format(item["incident_id"], item["sub_state"], item["minutes_stale"]))
 

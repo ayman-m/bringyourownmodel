@@ -52,14 +52,62 @@ TICK_PY = '"""GuardianReasoningTick -- the tick."""\n' + textwrap.dedent('''
     def guardian_execute(command, args):
         return {}
 
-    def guardian_tick_last_contents(data):
-        return ""
+    def guardian_tick_now():
+        return 0
+
+    GUARDIAN_TICK_USE_CHAIN_TOKEN = True
+    GUARDIAN_TICK_BEGUN_AT = None
+    GUARDIAN_LOOPSTATE_NOT_FOUND_HINT = "item not found"
+
+    def guardian_loopstate_name(incident_id):
+        return "list"
+
+    def guardian_loopstate_pack(state, header=None):
+        return "{}"
+
+    def guardian_loopstate_unpack(text):
+        return None
+
+    def guardian_loopstate_stub(state, header=None):
+        return "{}"
+
+    def guardian_loopstate_read_record(incident_id):
+        return None, None
+
+    def guardian_loopstate_write(incident_id, value):
+        return True
+
+    def guardian_loopstate_write_fenced(incident_id, value, token):
+        return True
+
+    def _guardian_loopstate_waiting(state):
+        return None
+
+    GUARDIAN_LOOPSTATE_HEADER_KEYS = ("token",)
+    GUARDIAN_SETTINGS_LIST_NAME = "guardian_settings"
+    GUARDIAN_INBOX_CONTEXT_KEY = "Inbox"
+
+    def guardian_tick_load_list_json(list_name):
+        return {"ok": False, "data": None}
+
+    def guardian_tick_load_approvals_ledger():
+        return {"ok": True, "data": []}
+
+    def guardian_tick_find_approval(rows, approval_id):
+        return None
+
+    def guardian_tick_inbox_unseen(loop_state, value):
+        return []
+
+    def guardian_scrub_secrets(text):
+        return text
 
     def main():
         return_results("tick")
 ''')
 TICK_YML = {
-    "args": [{"name": "prompt", "required": True, "description": "p"}, {"name": "skill", "required": False}],
+    "args": [{"name": "prompt", "required": True, "description": "p"}, {"name": "skill", "required": False},
+             {"name": "chain_token", "required": False, "description": "set by the tick on its scheduled runs"}],
     "comment": "the tick", "commonfields": {"id": "GuardianReasoningTick", "version": -1}, "name": "GuardianReasoningTick",
     "enabled": True, "polling": True, "outputs": [{"contextPath": "Guardian.Loop", "description": "d", "type": "Unknown"}],
     "script": "-", "type": "python", "subtype": "python3", "timeout": "0", "dockerimage": "demisto/python3:3.11.10.116949",
@@ -98,9 +146,15 @@ def test_the_yml_has_no_polling_an_optional_prompt_and_the_new_argument_and_outp
     assert "polling" not in spec and spec["script"] == "-" and spec["timeout"] == "600ns"
     assert spec["name"] == spec["commonfields"]["id"] == "GuardianReasoningTurn"
     assert next(a for a in spec["args"] if a["name"] == "prompt")["required"] is False
-    assert spec["args"][-1]["name"] == "session_action" and spec["args"][-1]["predefined"] == ["reset", "publish", "ping"]
+    action = next(a for a in spec["args"] if a["name"] == "session_action")
+    assert action["predefined"] == ["begin", "check", "publish", "reset", "ping"]
+    assert [a["name"] for a in spec["args"]][-4:] == ["session_action", "driver", "resume", "loop_max"]
+    assert next(a for a in spec["args"] if a["name"] == "loop_max")["defaultValue"] == "100"
+    assert next(a for a in spec["args"] if a["name"] == "driver")["predefined"] == ["loop", "scheduled"]
+    assert "chain_token" not in [a["name"] for a in spec["args"]]  # the scheduled chain's token is not an argument of the turn
     assert spec["outputs"][0]["contextPath"] == "Guardian.Loop" and spec["outputs"][-1]["contextPath"] == "Guardian.Loop.step"
     assert TICK_YML["polling"] is True and TICK_YML["args"][0]["required"] is True  # the tick's own spec is not touched
+    assert "chain_token" in [a["name"] for a in TICK_YML["args"]]
 
 
 def test_check_fails_until_the_files_are_written_and_then_passes(root, capsys):

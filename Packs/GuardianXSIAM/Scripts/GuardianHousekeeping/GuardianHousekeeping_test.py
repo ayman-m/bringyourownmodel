@@ -728,34 +728,7 @@ def test_classify_stall_pending_takes_precedence_over_awaiting():
     assert sub_state == "pending"
 
 
-# --- guardian_hk_rearm_incident / guardian_hk_reap_incident ------------------------
-
-
-def test_rearm_incident_success(monkeypatch):
-    calls = []
-
-    def api_post(args):
-        calls.append(args)
-        return [{"Type": 1, "Contents": {"response": [{"Type": 1, "Contents": "ok"}]}}]
-
-    _install(monkeypatch, {"demisto-api-post": api_post})
-    result = hk.guardian_hk_rearm_incident("42")
-    assert result["ok"] is True
-    assert result["note_posted"] is True
-    assert calls[0]["uri"] == "/entry/execute/sync"
-    body0 = json.loads(calls[0]["body"])
-    assert body0["investigationId"] == "42"
-    assert body0["data"] == "!GuardianReasoningTick"
-
-
-def test_rearm_incident_tick_failure(monkeypatch):
-    def api_post(args):
-        return [{"Type": 4, "Contents": "boom"}]
-
-    _install(monkeypatch, {"demisto-api-post": api_post})
-    result = hk.guardian_hk_rearm_incident("42")
-    assert result["ok"] is False
-    assert "re-arm tick invocation failed" in result["error"]
+# --- guardian_hk_reap_incident ------------------------
 
 
 def test_reap_incident_success(monkeypatch):
@@ -793,18 +766,42 @@ def test_reap_incident_partial_failure(monkeypatch):
 # --- guardian_hk_run_watchdog (end to end fixtures) --------------------------------
 
 
-def test_run_watchdog_rearms_pending_stall(monkeypatch):
-    incidents = [{"id": "1", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "1"}]  # 60m stale
+def _recording_router(probe_map, posted):
+    """`_entry_execute_sync_router` that also records every command posted to an incident."""
+    inner = _entry_execute_sync_router(probe_map)
 
-    _install(
-        monkeypatch,
-        {"demisto-api-post": _entry_execute_sync_router({"1": {"status": "running", "pending": {"approval_id": "a1"}}})},
-    )
+    def handler(args):
+        posted.append(json.loads(args["body"])["data"])
+        return inner(args)
+
+    return handler
+
+
+@pytest.mark.parametrize("state,sub_state", [({"approval_id": "a1"}, "pending"), (None, "awaiting_analyst")])
+def test_run_watchdog_leaves_a_waiting_run_alone_and_counts_it(monkeypatch, state, sub_state):
+    incidents = [{"id": "1", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "1"}]  # 60m stale
+    loop = {"status": "running", "pending": state} if state else {"status": "running", "awaiting_analyst": {"question": "q"}}
+    posted = []
+    _install(monkeypatch, {"demisto-api-post": _recording_router({"1": loop}, posted)})
     result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result["ok"] is True
-    assert len(result["rearmed"]) == 1
-    assert result["rearmed"][0]["incident_id"] == "1"
-    assert result["rearmed"][0]["sub_state"] == "pending"
+    assert result["ok"] is True and result["reaped"] == [] and result["skipped"] == [] and set(result) == {"ok", "waiting", "reaped", "skipped", "errors"}
+    assert [(w["incident_id"], w["sub_state"]) for w in result["waiting"]] == [("1", sub_state)]
+    # nothing but the read of the run's state was posted: no tick, no Set, no audit row
+    assert posted and all("probe_key=" in data for data in posted)
+
+
+def test_run_watchdog_policy_rearm_for_a_running_stall_means_leave_alone_too(monkeypatch):
+    incidents = [{"id": "1", "modified": "2026-07-06T11:00:00.000Z", "investigation_id": "1"}]
+    posted = []
+    _install(monkeypatch, {"demisto-api-post": _recording_router({"1": {"status": "running"}}, posted)})
+    policy = {"pending": "rearm", "awaiting_analyst": "rearm", "running": "rearm"}
+    result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, policy)
+    assert result["reaped"] == [] and result["waiting"] == [] and len(result["skipped"]) == 1
+    assert "leave alone" in result["skipped"][0]["reason"] and all("probe_key=" in data for data in posted)
+
+
+def test_housekeeping_has_no_function_that_posts_a_tick():
+    assert not hasattr(hk, "guardian_hk_rearm_incident")
 
 
 def test_run_watchdog_reaps_bare_running_stall_and_releases_pending(monkeypatch):
@@ -840,7 +837,7 @@ def test_run_watchdog_skips_incident_not_stale_enough(monkeypatch):
 
     _install(monkeypatch, {"demisto-api-post": boom})
     result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result == {"ok": True, "rearmed": [], "reaped": [], "skipped": [], "errors": []}
+    assert result == {"ok": True, "waiting": [], "reaped": [], "skipped": [], "errors": []}
 
 
 def test_run_watchdog_skips_incident_with_unknown_age(monkeypatch):
@@ -851,7 +848,7 @@ def test_run_watchdog_skips_incident_with_unknown_age(monkeypatch):
 
     _install(monkeypatch, {"demisto-api-post": boom})
     result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result["rearmed"] == [] and result["reaped"] == []
+    assert result["waiting"] == [] and result["reaped"] == []
 
 
 def test_run_watchdog_skips_uninvestigated_incident_silently(monkeypatch):
@@ -867,7 +864,7 @@ def test_run_watchdog_skips_uninvestigated_incident_silently(monkeypatch):
 
     _install(monkeypatch, {"demisto-api-post": boom})
     result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result == {"ok": True, "rearmed": [], "reaped": [], "skipped": [], "errors": []}
+    assert result == {"ok": True, "waiting": [], "reaped": [], "skipped": [], "errors": []}
 
 
 def test_search_active_runs_excludes_pending_and_sorts_newest_first(monkeypatch):
@@ -899,7 +896,7 @@ def test_run_watchdog_skips_terminal_incident(monkeypatch):
 
     _install(monkeypatch, {"demisto-api-post": _entry_execute_sync_router({"5": {"status": "done"}})})
     result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, hk.GUARDIAN_HK_DEFAULT_WATCHDOG_POLICY)
-    assert result == {"ok": True, "rearmed": [], "reaped": [], "skipped": [], "errors": []}
+    assert result == {"ok": True, "waiting": [], "reaped": [], "skipped": [], "errors": []}
 
 
 def test_run_watchdog_records_unrecognized_policy_as_skipped_not_reaped(monkeypatch):
@@ -911,7 +908,7 @@ def test_run_watchdog_records_unrecognized_policy_as_skipped_not_reaped(monkeypa
     )
     bad_policy = {"pending": "banana", "awaiting_analyst": "rearm", "running": "reap"}
     result = hk.guardian_hk_run_watchdog(incidents, "2026-07-06T12:00:00.000Z", 15, bad_policy)
-    assert result["rearmed"] == []
+    assert result["waiting"] == []
     assert result["reaped"] == []
     assert len(result["skipped"]) == 1
     assert result["skipped"][0]["incident_id"] == "6"

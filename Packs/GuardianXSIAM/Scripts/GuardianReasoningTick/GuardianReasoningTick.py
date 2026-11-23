@@ -33,7 +33,10 @@ counters -- round-trips through incident Context under `Guardian.Loop.*`,
 written as one whole-dict replace per tick. It is never written as separately
 addressed sub-paths: mixing an array write at a path with dict-child writes at
 the same path corrupts Context, whereas writing the whole `Guardian.Loop` dict
-in one `guardian_ctx_write` call keeps that path one consistent shape.
+in one `guardian_ctx_write` call keeps that path one consistent shape. The one
+thing the arguments do carry is the chain's own `chain_token`, which never changes
+during a chain: a run whose token is not the one the state holds belongs to an
+older chain and stops (see `guardian_reasoning_tick_run`, Step 0).
 
 PER-TICK SEQUENCE
 --------------------------------------------------------------------------
@@ -129,12 +132,12 @@ LOOP DEFENSES
   when no budget is known (25 messages) or `guardian_settings.batch_cap` is set explicitly. The cut is
   boundary-aware: the kept slice never starts with an orphaned `role:"tool"`
   reply whose owning `assistant` + `tool_calls` message was dropped.
-- **Pending-approval ceiling**: `Loop.pending_ticks` bounds how many ticks the
-  loop reschedules without a model turn while `Loop.pending` stays set,
-  independent of (and always subordinate to) the MAX_TICKS ceiling. On breach
-  the loop holds and escalates (marks the ledger row expired, narrates an
-  ESCALATED note, sets `status="stopped"`); it never auto-executes the pending
-  action.
+- **Approval wait limit**: a pending approval is held for `approval_sla_minutes`
+  and then counts as denied: the ledger row is marked expired, the model is told
+  the request was not approved in time and was not run, and its turn goes on to
+  a conclusion. The pending action is never auto-executed and the session does
+  not stop because of it. The MAX_TICKS ceiling is checked first, so a wait can
+  never outlive it.
 - **Identical-fail short-circuit after 2**: `Guardian.Loop.
   last_assistant_fingerprint` and `consec_fails` detect the model repeating the
   identical assistant turn (same content and same tool_calls) while its tool
@@ -217,7 +220,7 @@ GuardianToolBridge's own `status:"pending_approval"` (a single gated command) or
 GuardianPlanApprove's nested `pending_approval` envelope (a whole batch of
 steps, itself dispatched as an ordinary allow-tiered synthetic tool; see
 `guardian_tick_extract_pending` for why these are two different shapes) -- and
-sets `Loop.pending = {approval_id, kind, risk_tier, since_tick}` in the same
+sets `Loop.pending = {approval_id, kind, risk_tier, tool_name, since_tick, since_epoch, deadline_epoch}` in the same
 `loop_state` dict this tick is about to persist. GuardianToolBridge and
 GuardianPlanApprove never write `Guardian.Loop` themselves (see
 GuardianAskAnalyst's module docstring for the reason).
@@ -229,8 +232,8 @@ same-execution `demisto.context()` staleness described under "Component
 callers" does not apply) to notice a human's `!guardian-approve` or
 `!guardian-deny`:
 
-- **Still pending**: reschedule without a model turn, bounded by
-  `GUARDIAN_MAX_PENDING_TICKS`.
+- **Still pending**: reschedule (every `GUARDIAN_WAIT_POLL_SECONDS`) without a
+  model turn, until the deadline stored in `Loop.pending`.
 - **Approved**: re-dispatch through GuardianToolBridge with the approved token
   (`guardian_tick_redispatch_approved_tool` / `_plan`) so it executes exactly
   once (the token is single-use and consumed by the bridge), append a
@@ -241,12 +244,12 @@ callers" does not apply) to notice a human's `!guardian-approve` or
 - **Denied**: append a `"[System]: ... was DENIED ... reason"` note
   (`guardian_tick_build_denial_note`), dispatch nothing, clear `Loop.pending`,
   and fall through the same way.
-- **SLA / pending-tick-cap breach**: hold and escalate. The ledger row is
-  best-effort marked `"expired"` (`guardian_tick_expire_approval`), an
-  ESCALATED note is narrated (surfaced by `main()` as the command's War Room
-  `readable_output`), and the loop concludes (`status="stopped"`, no
-  reschedule). The pending action is never auto-executed, however long it
-  waited.
+- **Deadline passed** (or the ledger row was marked expired meanwhile): the
+  ledger row is best-effort marked `"expired"` (`guardian_tick_expire_approval`),
+  a `[System]` note tells the model the request was not approved in time and was
+  not run (`guardian_tick_build_expiry_note`), `Loop.pending` is cleared and the
+  tick falls through into an ordinary model turn. The pending action is never
+  auto-executed, however long it waited.
 
 `tool_name` / `tool_args` (single tool) and every step's `tool_name` /
 `tool_args` (plan) are read straight from the ledger row at resolution time,
@@ -280,23 +283,23 @@ Both directions land in this tick, the only place `Guardian.Loop` is persisted.
    would be silently clobbered by this tick's own end-of-tick whole-dict
    persist (see its module docstring). Instead, the step 8 dispatch loop
    recognizes a successful `GuardianAskAnalyst` result and sets
-   `Loop.awaiting_analyst = {"question", "since_tick"}` itself, in the
-   `loop_state` it already owns. Step 5b mirrors step 5's pending-approval block
-   in shape and runs right after it (both after the MAX_TICKS ceiling, so
-   neither can outlive it): while `awaiting_analyst` is set and the drain found
-   nothing new, reschedule without a model turn, bounded by
-   `settings["max_awaiting_ticks"]` (`guardian_settings.max_awaiting_ticks`,
-   default `GUARDIAN_DEFAULT_MAX_AWAITING_TICKS`).
+   `Loop.awaiting_analyst = {"question", "since_tick", "since_epoch", "deadline_epoch"}`
+   itself, in the `loop_state` it already owns. Step 5b mirrors step 5's
+   pending-approval block in shape and runs right after it (both after the
+   MAX_TICKS ceiling, so neither can outlive it): while `awaiting_analyst` is
+   set and the drain found nothing new, reschedule without a model turn, until
+   the deadline (`settings["awaiting_minutes"]`, `guardian_settings.awaiting_minutes`,
+   default `GUARDIAN_DEFAULT_AWAITING_MINUTES`).
 
-   An unresolved approval is a security gate and fails closed when its cap trips
-   (`status="stopped"`). An unresolved conversational question is not
-   security-sensitive: once `max_awaiting_ticks` is exhausted with no reply, the
+   An unanswered approval is a security gate: at its deadline it counts as
+   denied and the action is never run. An unresolved conversational question is
+   not security-sensitive: once `awaiting_minutes` have passed with no reply, the
    pause is cleared, a short `[System]:` note tells the model no answer arrived,
    and the tick falls through into an ordinary model turn (steps 6/7) so the
    model uses its own judgement to proceed or conclude. It never hangs silently.
 
    A per-run cap bounds how many times the loop may pause at all, distinct from
-   `max_awaiting_ticks` (which bounds how long one open pause waits).
+   `awaiting_minutes` (which bounds how long one open pause waits).
    `Loop.ask_analyst_count` counts successful pauses across the run; once it
    reaches `settings["max_ask_analyst_per_run"]` (`guardian_settings.
    max_ask_analyst_per_run`, default `GUARDIAN_DEFAULT_MAX_ASK_ANALYST_PER_RUN`),
@@ -3236,6 +3239,72 @@ def guardian_strip_issue_section_deep(value, _depth=0):
     return value
 
 
+# --- The inbox: how anybody outside a running session talks to it -----------------------------------------------------------
+#: `Guardian.Inbox` in the incident context is append-only: a chat message, a stop, a request to compact or a wake-up is one
+#: event, added with `guardian_inbox_results` (the key field `id` makes the server append instead of replace). The session is the only
+#: writer of `Guardian.Loop`; it keeps the ids of the events it has applied in its own state.
+GUARDIAN_INBOX_CONTEXT_KEY = "Inbox"
+GUARDIAN_INBOX_KINDS = ("chat", "stop", "compact", "wake")
+#: The most events one read returns (the newest ones).
+GUARDIAN_INBOX_MAX_EVENTS = 200
+GUARDIAN_INBOX_TEXT_MAX_CHARS = 4000
+
+
+def guardian_inbox_event(kind, text="", by="", args=None):
+    """One inbox event: ``{id, time, kind, text, by, args}``. `id` is 16 hex characters, `time` is ISO-8601 UTC with
+    microseconds (events sort by it), `text` is cut to GUARDIAN_INBOX_TEXT_MAX_CHARS, `args` is a dict (``{}`` when none)."""
+    import uuid
+    from datetime import datetime, timezone
+
+    return {
+        "id": uuid.uuid4().hex[:16],
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "kind": kind,
+        "text": str(text or "")[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+        "by": str(by or ""),
+        "args": dict(args) if isinstance(args, dict) else {},
+    }
+
+
+def guardian_inbox_events(value):
+    """The well-formed events of a `Guardian.Inbox` value, oldest first (by time, then id), at most
+    GUARDIAN_INBOX_MAX_EVENTS (the newest). One append leaves a dict in the context and the second turns it into a list, and the
+    server does not keep the order of a list, so both shapes are read and the order is rebuilt here. Anything that is not an
+    event, an event of an unknown kind, an event without an id and a second event with an id already seen are dropped."""
+    if isinstance(value, dict):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return []
+    events = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        event_id, kind = item.get("id"), item.get("kind")
+        if not isinstance(event_id, str) or not event_id.strip() or kind not in GUARDIAN_INBOX_KINDS or event_id in seen:
+            continue
+        seen.add(event_id)
+        text, by, when = item.get("text"), item.get("by"), item.get("time")
+        events.append({
+            "id": event_id,
+            "time": when if isinstance(when, str) else "",
+            "kind": kind,
+            "text": (text if isinstance(text, str) else "" if text is None else str(text))[:GUARDIAN_INBOX_TEXT_MAX_CHARS],
+            "by": by if isinstance(by, str) else "",
+            "args": item["args"] if isinstance(item.get("args"), dict) else {},
+        })
+    events.sort(key=lambda event: (event["time"], event["id"]))
+    return events[-GUARDIAN_INBOX_MAX_EVENTS:]
+
+
+def guardian_inbox_results(event, readable):
+    """The command result that appends `event` to `Guardian.Inbox`."""
+    return CommandResults(outputs_prefix="{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_INBOX_CONTEXT_KEY), outputs_key_field="id",
+                          outputs=event, readable_output=readable, ignore_auto_extract=True)
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3357,13 +3426,20 @@ GUARDIAN_TICK_POLL_TIMEOUT_SECONDS = 1200
 GUARDIAN_TICK_POLL_SECONDS_PER_TICK = 120
 
 
-def guardian_tick_poll_timeout(loop_state, cadence):
+def guardian_tick_poll_timeout(loop_state, cadence, settings=None):
     """The polling window for the next reschedule: the floor, or the run's turn limit times (cadence + 120 s) when
-    that is longer (25 turns: 3,375 s; 40: 5,400 s; 60: 8,100 s)."""
+    that is longer (25 turns: 3,375 s; 40: 5,400 s; 60: 8,100 s), plus room for the waits: three approvals
+    (`approval_sla_minutes` each) and the questions to the analyst the run may ask (`awaiting_minutes` each, up to
+    `max_ask_analyst_per_run`). The window is only a maximum; a chain that outlives it dies with "Scheduled entry timed out"."""
     params = loop_state.get("model_params") if isinstance(loop_state, dict) else None
     max_ticks = _guardian_positive_int((params or {}).get("max_ticks")) or GUARDIAN_DEFAULT_MAX_TICKS
+    settings = settings if isinstance(settings, dict) else {}
+    approval_minutes = _guardian_positive_int(settings.get("approval_sla_minutes")) or GUARDIAN_DEFAULT_APPROVAL_SLA_MINUTES
+    awaiting_minutes = _guardian_positive_int(settings.get("awaiting_minutes")) or GUARDIAN_DEFAULT_AWAITING_MINUTES
+    questions = _guardian_positive_int(settings.get("max_ask_analyst_per_run")) or GUARDIAN_DEFAULT_MAX_ASK_ANALYST_PER_RUN
+    waits = (approval_minutes * 3 + awaiting_minutes * questions) * 60
     return max(GUARDIAN_TICK_POLL_TIMEOUT_SECONDS,
-               max_ticks * ((cadence or GUARDIAN_MIN_CADENCE_SECONDS) + GUARDIAN_TICK_POLL_SECONDS_PER_TICK))
+               max_ticks * ((cadence or GUARDIAN_MIN_CADENCE_SECONDS) + GUARDIAN_TICK_POLL_SECONDS_PER_TICK)) + waits
 
 #: The bare command/script name for self-rescheduling -- NO leading "!".
 #: See this module's docstring: a "!"-prefixed value resolves to an EMPTY
@@ -3402,25 +3478,47 @@ _GUARDIAN_TICK_OVERLAP_TOKEN_RE = re.compile(r"[a-z0-9]+")
 #: stalled model still terminates in MAX_TICKS-bounded time; see Step 9.
 GUARDIAN_NO_VERDICT_RETRY_LIMIT = 1
 
-#: How many consecutive ticks the loop will wait on a `Loop.pending` approval
-#: block (a cross-tick block, set by Step 8 on a require_approval park) before
-#: force-exiting with `status="stopped"` rather than waiting forever -- the
-#: hold-and-escalate default (the pending action is never auto-executed).
-#: Deliberately separate from, and checked AFTER, the MAX_TICKS ceiling: the
-#: ceiling is the hard outer bound regardless of `pending`; this is the
-#: tighter inner bound for the specific case of a stuck approval.
-GUARDIAN_MAX_PENDING_TICKS = 10
+#: How long a session waits for an approval (`guardian_settings.approval_sla_minutes`) and for an analyst's answer
+#: to a question of the model (`guardian_settings.awaiting_minutes`). Waits are counted in time, not in runs. An
+#: approval that is not resolved in time counts as DENIED: the action is never run and the model is told so. An
+#: unanswered question lets the model go on with its own judgement. The MAX_TICKS ceiling is checked before either
+#: wait, so neither can outlive it.
+GUARDIAN_DEFAULT_APPROVAL_SLA_MINUTES = 60
+GUARDIAN_DEFAULT_AWAITING_MINUTES = 30
 
-#: How many consecutive ticks the loop will wait on a `Loop.awaiting_analyst`
-#: pause (the model's own `GuardianAskAnalyst` tool) before giving up on a
-#: reply and letting the model proceed on its own judgement --
-#: settings-readable via `guardian_settings.max_awaiting_ticks`.
-#: Deliberately NOT a hard stop like `GUARDIAN_MAX_PENDING_TICKS` above (see
-#: the analyst collaboration section of this module's docstring): an
-#: unresolved APPROVAL is a security gate and must fail closed; an unresolved
-#: conversational question is not, and fails open (proceed without an answer)
-#: rather than hang the investigation indefinitely.
-GUARDIAN_DEFAULT_MAX_AWAITING_TICKS = 6
+#: How often (seconds) a run that only waits for an approval or an answer runs again.
+GUARDIAN_WAIT_POLL_SECONDS = 60
+
+#: A waiting run posts its line on the first run of a wait and then at most this often (seconds). The others return
+#: nothing: a scheduled run that returns no readable output adds no War Room entry.
+GUARDIAN_WAIT_NOTICE_SECONDS = 600
+
+#: A session that a sub-playbook loop drives counts its passes (every run of the turn script, waits included) in `Loop.passes`. It
+#: may use its turn limit plus this many: at one pass short of that the session is made to conclude, so that it ends before the
+#: loop does. A loop that reaches its `max` ends the playbook as failed.
+GUARDIAN_PASS_LIMIT_MARGIN = 20
+
+#: How many applied inbox event ids a session keeps in its state (the newest).
+GUARDIAN_INBOX_SEEN_MAX = 500
+
+#: How many of the newest messages stay as they are when an analyst asks for a compaction without saying how many.
+GUARDIAN_FORCED_COMPACT_KEEP_RECENT = 10
+
+#: True when this script is the scheduled chain: each of its runs carries the chain's token (`chain_token`), the state holds
+#: the token of the chain that owns the session, and a run of any other chain stops at once. The generated one-turn script
+#: (GuardianReasoningTurn) sets it to False: its sub-playbook loop is the chain.
+GUARDIAN_TICK_USE_CHAIN_TOKEN = True
+
+GUARDIAN_TICK_SUPERSEDED_LINE = "This scheduled run belongs to an older chain of this session; it stops here."
+GUARDIAN_TICK_STATE_GONE_LINE = "The session state is gone or belongs to a newer run; this scheduled run stops."
+
+#: What a run read of `Guardian.Loop` at its late fresh read (see `guardian_tick_merge_late_pending_input`): the chain token the
+#: committed state holds. `guardian_tick_persist_with_merge` compares it with the run's own.
+_GUARDIAN_TICK_LATE = {"chain_token": None}
+
+#: When the session began (ISO-8601 UTC), set by a driver that records it: inbox events older than this belong to an
+#: earlier session and are not applied. ``None``: the session began with the first run of the tick.
+GUARDIAN_TICK_BEGUN_AT = None
 
 #: The tool name `GuardianAskAnalyst` is registered under -- hardcoded here
 #: (not settings-driven, unlike the tunables above) since recognizing this one
@@ -3899,7 +3997,7 @@ def guardian_tick_load_settings():
     :return: ``{"max_ticks", "cadence_seconds", "batch_cap",
         "evidence_truncate_bytes", "max_same_call", "max_repeats",
         "compact_after_dropped", "max_input_tokens",
-        "max_awaiting_ticks", "max_ask_analyst_per_run", "tier", "tier_profile",
+        "approval_sla_minutes", "awaiting_minutes", "max_ask_analyst_per_run", "tier", "tier_profile",
         "readable"}``.
 
         Deliberately does NOT include ``output_reserve_tokens`` --
@@ -3943,15 +4041,18 @@ def guardian_tick_load_settings():
         "max_input_tokens": _guardian_tick_positive_int(
             data.get("max_input_tokens"), GUARDIAN_DEFAULT_MAX_INPUT_TOKENS
         ),
-        # Bounds how many consecutive ticks the loop waits on
-        # `Loop.awaiting_analyst` before proceeding without a reply -- see
-        # GUARDIAN_DEFAULT_MAX_AWAITING_TICKS's own docstring.
-        "max_awaiting_ticks": _guardian_tick_positive_int(
-            data.get("max_awaiting_ticks"), GUARDIAN_DEFAULT_MAX_AWAITING_TICKS
+        # How long a live session waits for an approval, and for an analyst's answer, before the
+        # approval counts as denied and the model goes on without the answer -- see
+        # GUARDIAN_DEFAULT_APPROVAL_SLA_MINUTES's own docstring.
+        "approval_sla_minutes": _guardian_tick_positive_int(
+            data.get("approval_sla_minutes"), GUARDIAN_DEFAULT_APPROVAL_SLA_MINUTES
+        ),
+        "awaiting_minutes": _guardian_tick_positive_int(
+            data.get("awaiting_minutes"), GUARDIAN_DEFAULT_AWAITING_MINUTES
         ),
         # Caps how many TIMES per run the loop may pause on GuardianAskAnalyst at
         # all -- see GUARDIAN_DEFAULT_MAX_ASK_ANALYST_PER_RUN's own docstring for
-        # why this is a separate, tighter cap than max_awaiting_ticks (which only
+        # why this is a separate, tighter cap than awaiting_minutes (which only
         # bounds how LONG one already-open pause waits).
         "max_ask_analyst_per_run": _guardian_tick_positive_int(
             data.get("max_ask_analyst_per_run"), GUARDIAN_DEFAULT_MAX_ASK_ANALYST_PER_RUN
@@ -4084,7 +4185,7 @@ def guardian_tick_model_profile_line(params, note):
 # `guardian_approvals_ledger` (to notice a resolution) and RE-DISPATCHES
 # through the bridge (to consume the token once approved) -- it never writes
 # the ledger directly except for the one best-effort "expired" marker on an
-# SLA/pending-tick-cap breach (`guardian_tick_expire_approval`).
+# approval that was not resolved in time (`guardian_tick_expire_approval`).
 
 
 def guardian_tick_load_approvals_ledger():
@@ -4121,22 +4222,26 @@ def guardian_tick_find_approval(rows, approval_id):
     return None
 
 
-def guardian_tick_expire_approval(approval_id):
-    """Best-effort: mark `approval_id`'s ledger row `status:"expired"` on an
-    SLA/pending-tick-cap breach (the hold-and-escalate default: never
-    auto-execute). Read-modify-write against the shared
-    ledger List; only ever touches a row still `"pending"` (a row that
+def guardian_tick_expire_approval(approval_id, minutes, reason=None, resolved_by="system:sla_cap"):
+    """Best-effort: mark `approval_id`'s ledger row `status:"expired"` when it
+    was not resolved within `minutes` (or, with `reason`, for another reason such
+    as a stop): the request counts as denied and is never auto-executed.
+    Read-modify-write against the shared ledger List; only ever touches a row
+    still `"pending"` (a row that
     somehow already resolved between this tick's read and this write is
     left alone -- resolution wins, never silently overwritten).
 
     Never raises, never blocks the caller -- this is an observability nicety
     (so a human reading the ledger later sees the request is dead, not
-    still nominally "pending" forever) layered on top of the loop's own
-    `status="stopped"` exit, which is what actually enforces "never
-    auto-execute" regardless of whether this write succeeds.
+    still nominally "pending" forever). What enforces "never auto-execute" is
+    that the loop clears `Loop.pending` and never re-dispatches the action,
+    whether or not this write succeeds.
 
     :param approval_id: The approval id to expire.
     :type approval_id: ``str``
+    :param minutes: The wait limit that was exceeded.
+    :param reason: Text for the row's `reason`; defaults to "not resolved within N minutes".
+    :param resolved_by: Text for the row's `resolved_by`.
     """
     load_result = guardian_tick_load_approvals_ledger()
     if not load_result["ok"] and not load_result["data"]:
@@ -4146,10 +4251,8 @@ def guardian_tick_expire_approval(approval_id):
     if not isinstance(row, dict) or row.get("status") != "pending":
         return
     row["status"] = "expired"
-    row["resolved_by"] = "system:sla_cap"
-    row["reason"] = "pending-approval tick cap ({}) breached with no human resolution".format(
-        GUARDIAN_MAX_PENDING_TICKS
-    )
+    row["resolved_by"] = resolved_by
+    row["reason"] = reason or "not resolved within {} minutes".format(minutes)
     save_result = guardian_execute(
         "setList", {"listName": GUARDIAN_APPROVALS_LEDGER_LIST_NAME, "listData": json.dumps(rows)}
     )
@@ -4848,6 +4951,196 @@ def guardian_tick_build_denial_note(row):
     return (
         "[System]: your action '{}' (approval_id={}) was DENIED by {}: {}. Do not repeat this exact call; "
         "consider alternatives or conclude.".format(row.get("tool_name"), row.get("approval_id"), resolved_by, reason)
+    )
+
+
+def guardian_tick_now():
+    """The time now in whole seconds since the epoch. A function of its own so that a test can set the clock."""
+    import time
+    return int(time.time())
+
+
+def guardian_tick_stamp_wait(wait, now, minutes):
+    """Give a wait (`Loop.pending` or `Loop.awaiting_analyst`) its clock when it has none, as in a state saved before
+    waits were counted in time: it starts now and ends in `minutes`. A wait that already has both keeps them."""
+    def _is_epoch(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    if not (_is_epoch(wait.get("since_epoch")) and _is_epoch(wait.get("deadline_epoch"))):
+        wait["since_epoch"] = now
+        wait["deadline_epoch"] = now + minutes * 60
+    return wait
+
+
+def guardian_tick_wait_notice(loop_state, wait, text, now):
+    """``text`` when a waiting run should post its line: the first run of a wait, then at most every
+    GUARDIAN_WAIT_NOTICE_SECONDS. Otherwise ``""``: a scheduled run that returns nothing readable adds no War Room entry.
+    Records when the line was last posted in `Loop.wait_notice_epoch`."""
+    last = loop_state.get("wait_notice_epoch")
+    first_of_this_wait = not isinstance(last, int) or isinstance(last, bool) or last < wait["since_epoch"]
+    if first_of_this_wait or now - last >= GUARDIAN_WAIT_NOTICE_SECONDS:
+        loop_state["wait_notice_epoch"] = now
+        return text
+    return ""
+
+
+def guardian_tick_inbox_unseen(loop_state, value):
+    """The events of an inbox value (`Guardian.Inbox`, a dict, a list or nothing) this session has not applied yet, oldest first."""
+    seen = set(loop_state.get("inbox_seen") or [])
+    return [event for event in guardian_inbox_events(value) if event["id"] not in seen]
+
+
+def guardian_tick_inbox_mark_seen(loop_state, event_ids):
+    """Record `event_ids` as applied (the newest GUARDIAN_INBOX_SEEN_MAX are kept)."""
+    seen = [event_id for event_id in (loop_state.get("inbox_seen") or []) if isinstance(event_id, str)]
+    for event_id in event_ids:
+        if event_id not in seen:
+            seen.append(event_id)
+    loop_state["inbox_seen"] = seen[-GUARDIAN_INBOX_SEEN_MAX:]
+
+
+def guardian_tick_session_start_epoch(default):
+    """When the session began, in seconds: `GUARDIAN_TICK_BEGUN_AT` when a driver recorded it, else `default`."""
+    parsed = guardian_ts_parse(GUARDIAN_TICK_BEGUN_AT)
+    return parsed.timestamp() if parsed is not None else default
+
+
+def guardian_tick_inbox_seed_seen(loop_state, value, start_epoch):
+    """A new session does not apply what was said before it began: mark the events older than `start_epoch` as seen,
+    without applying them. An event whose time cannot be read is history too: an old `stop` with a bad time must not stop
+    every later session on the incident."""
+    older = []
+    for event in guardian_inbox_events(value):
+        when = guardian_ts_parse(event["time"])
+        if when is None or when.timestamp() < start_epoch:
+            older.append(event["id"])
+    guardian_tick_inbox_mark_seen(loop_state, older)
+
+
+def guardian_tick_apply_stop(loop_state, event):
+    """End the session at an analyst's `stop` event: status `stopped` with the reason, a pending approval expired (so that nobody
+    can approve what will never run) and cleared, a question dropped, the event marked seen. Returns the reason."""
+    who = event.get("by") or "an analyst"
+    text = " ".join(str(event.get("text") or "").split())[:300]
+    reason = "stopped by {}{}".format(who, ": " + text if text else "")
+    pending = loop_state.get("pending")
+    if isinstance(pending, dict) and pending.get("approval_id"):
+        guardian_tick_expire_approval(pending["approval_id"], None, reason=reason, resolved_by="system:stop")
+        # an approval that a person has already given but that was not run yet is never left waiting either
+        approver = guardian_tick_expire_unrun_approval(pending["approval_id"], "approved but not run: the session was stopped before the action ran")
+        if approver:
+            reason += "; approval {} (approved by {}) was not run".format(pending["approval_id"], approver)
+    loop_state["pending"] = None
+    loop_state["awaiting_analyst"] = None
+    loop_state["status"] = "stopped"
+    loop_state["stall_reason"] = reason
+    guardian_tick_inbox_mark_seen(loop_state, [event["id"]])
+    return reason
+
+
+def guardian_tick_row_consumed(row):
+    """Whether an approved ledger row has been run (a tool row: `consumed`; a plan row: any of its steps)."""
+    if (row.get("kind") or "tool") == "plan":
+        return any(isinstance(step, dict) and step.get("consumed") for step in (row.get("steps") or []))
+    return bool(row.get("consumed"))
+
+
+def guardian_tick_expire_unrun_approval(approval_id, reason):
+    """Mark an approval that a person approved but that was not run (and so never will be) as `expired`, with `reason`, so that it
+    is never left `approved` and unconsumed. Only a row that is still `approved` and not consumed is touched; the approver stays
+    in `resolved_by`. Returns the approver's name when it marked the row, else ``None`` (no such row, already run, or the write
+    failed). Never raises."""
+    load_result = guardian_tick_load_approvals_ledger()
+    if not load_result["ok"] and not load_result["data"]:
+        return None
+    rows = load_result["data"]
+    row = guardian_tick_find_approval(rows, approval_id)
+    if not isinstance(row, dict) or row.get("status") != "approved" or guardian_tick_row_consumed(row):
+        return None
+    approver = row.get("resolved_by") or "an analyst"
+    row["status"] = "expired"
+    row["reason"] = reason
+    row["expired_by"] = "system"
+    save_result = guardian_execute(
+        "setList", {"listName": GUARDIAN_APPROVALS_LEDGER_LIST_NAME, "listData": json.dumps(rows)}
+    )
+    if not save_result["ok"]:
+        demisto.error(
+            "GuardianReasoningTick: failed to mark the unrun approval_id={} expired: {}".format(approval_id, save_result["error"])
+        )
+        return None
+    return approver
+
+
+def guardian_tick_settle_approved(row, tick, run_id, loop_state, minutes, now, deadline_epoch):
+    """An `approved` ledger row at the moment it is looked at: run it, unless the approval is too old to act on. Returns
+    ``(note, line)``: the transcript note, and the War Room line that names the approval and its approver when the action was
+    NOT run (``None`` when it ran).
+
+    An approval that this run picks up more than `minutes` after the wait's own deadline (`deadline_epoch`, which the session
+    stamped with its own clock) is too old to act on, as in a session that is resumed long after someone approved: it is not run,
+    the row is marked expired and the model is told to request the action again if it is still needed. An approval given inside
+    the wait, or a little after it, before the session noticed, runs. Only the session's own clock is used: the row's `resolved_ts`
+    is the server's time as text, and the two clocks are never compared. A row that is still `approved` and unconsumed after the
+    re-dispatch (the bridge refused it) is marked expired too, and the line says that the approval is used up: an approval that
+    was acted on or refused is never left waiting."""
+    approval_id = row.get("approval_id")
+    approver = row.get("resolved_by") or "an analyst"
+    if now - deadline_epoch > minutes * 60:
+        guardian_tick_expire_unrun_approval(
+            approval_id, "approved but not run: the session picked the approval up more than {} minutes after its wait ended".format(minutes))
+        return (
+            "[System]: your request to run {} (approval {}) was approved by {}, but the session only picked the approval up more than {} "
+            "minutes after its wait ended, so it is too old to act on and was not run. If the action is still needed, request it "
+            "again.".format(guardian_tick_request_label({}, row), approval_id, approver, minutes),
+            "**Approval not run:** approval_id={} (approved by {}) was picked up more than {} minutes after its wait ended; the row is "
+            "marked expired.".format(approval_id, approver, minutes),
+        )
+    if (row.get("kind") or "tool") == "plan":
+        note = guardian_tick_redispatch_approved_plan(row, tick, run_id, loop_state)
+    else:
+        note = guardian_tick_redispatch_approved_tool(row, tick, run_id, loop_state)
+    if guardian_tick_expire_unrun_approval(
+            approval_id, "approved but not run: the action was refused or failed when it was carried out (see the note), and the "
+                         "approval is used up; if the action is still needed it has to be requested and approved again"):
+        return note, (
+            "**Approval not run:** approval_id={} (approved by {}) could not be carried out. The approval is used up (the row is marked "
+            "expired); if the action is still needed it has to be requested and approved again.".format(approval_id, approver))
+    return note, None
+
+
+def guardian_tick_request_label(pending, row):
+    """How a request is named in a note: the tool, or "the plan", or "the action" when nothing says."""
+    pending = pending if isinstance(pending, dict) else {}
+    row = row if isinstance(row, dict) else {}
+    if (pending.get("kind") or row.get("kind") or "tool") == "plan":
+        return "the plan"
+    return str(pending.get("tool_name") or row.get("tool_name") or "the action")
+
+
+def guardian_tick_build_pass_limit_note(pending, row=None):
+    """The `"[System]: ..."` note for a request that was still waiting for approval when the session reached its pass limit."""
+    pending = pending if isinstance(pending, dict) else {}
+    approval_id = pending.get("approval_id") or (row or {}).get("approval_id")
+    return (
+        "[System]: your request to run {} (approval {}) was not resolved before the session reached its pass limit, so it was not "
+        "run. Do not request it again; conclude without it.".format(guardian_tick_request_label(pending, row), approval_id)
+    )
+
+
+def guardian_tick_build_expiry_note(pending, minutes, row=None):
+    """The `"[System]: ..."` transcript note for an approval that was not resolved in time (the request counts as denied
+    and was not run). `row` is the ledger row, when it was found: it supplies the tool name a `pending` of an older
+    version lacks.
+
+    :rtype: ``str``
+    """
+    pending = pending if isinstance(pending, dict) else {}
+    approval_id = pending.get("approval_id") or (row or {}).get("approval_id")
+    return (
+        "[System]: your request to run {} (approval {}) was not approved within {} minutes and was not run. Treat it as "
+        "denied: do not request it again; continue without it and conclude.".format(
+            guardian_tick_request_label(pending, row), approval_id, minutes)
     )
 
 
@@ -6585,6 +6878,28 @@ def guardian_tick_compact_plan(messages, batch_cap, max_input_tokens=None, catal
     }
 
 
+def guardian_tick_forced_compact_plan(messages, keep_recent=None):
+    """The partition `guardian_tick_compact_plan` returns, cut by count instead of by budget: everything except the newest
+    `keep_recent` messages (never starting on an orphaned tool reply) is to be summarized, whatever the budget says.
+    `needed` is ``False`` when there is nothing to summarize."""
+    keep = keep_recent if isinstance(keep_recent, int) and not isinstance(keep_recent, bool) and keep_recent >= 0 \
+        else GUARDIAN_FORCED_COMPACT_KEEP_RECENT
+    if not messages:
+        return {"needed": False, "system_message": None, "prior_checkpoint": None, "dropped": [], "kept": []}
+    head, rest = guardian_split_protected_head(messages)
+    prior_checkpoint = None
+    if rest and isinstance(rest[0], dict) and rest[0].get("guardian_checkpoint") is True:
+        prior_checkpoint = rest[0]
+        rest = rest[1:]
+    elif rest and isinstance(rest[0], dict) and str(rest[0].get("content") or "").startswith(GUARDIAN_BREADCRUMB_PREFIX):
+        rest = rest[1:]
+    cut = max(len(rest) - keep, 0)
+    while cut < len(rest) and isinstance(rest[cut], dict) and rest[cut].get("role") == "tool":
+        cut += 1
+    return {"needed": cut > 0, "system_message": head[0], "head": head, "prior_checkpoint": prior_checkpoint,
+            "dropped": rest[:cut], "kept": rest[cut:]}
+
+
 def guardian_tick_call_compact(plan, settings=None):
     """Call `GuardianCompact` on `plan`'s old portion (plus any prior
     checkpoint -- GuardianCompact itself folds that in as a superseded
@@ -6683,7 +6998,7 @@ def guardian_tick_prune_executed_calls(loop_state, new_messages):
     }
 
 
-def guardian_tick_attempt_compaction(messages, settings, loop_state, run_id, trigger, catalog=None):
+def guardian_tick_attempt_compaction(messages, settings, loop_state, run_id, trigger, catalog=None, force=False, keep_recent=None):
     """The real, summarization-based compaction path -- attempted
     ONLY from the one call site where it matters (the tick is about to
     RESCHEDULE and continue -- see `guardian_tick_compact_or_drop`, this
@@ -6721,6 +7036,10 @@ def guardian_tick_attempt_compaction(messages, settings, loop_state, run_id, tri
     loudly in tests rather than being silently swallowed as an ordinary
     "compaction skipped" outcome.
 
+    With ``force=True`` (an analyst asked for the compaction through the inbox) the budget, the cooldown and the
+    threshold are not consulted: everything but the newest `keep_recent` messages (default
+    GUARDIAN_FORCED_COMPACT_KEEP_RECENT) is summarized.
+
     :return: ``(new_messages, narration_fragment)`` -- `new_messages` is
         ``None`` if compaction wasn't needed, was skipped (cooldown/below
         threshold), or failed (the caller falls back to
@@ -6729,18 +7048,21 @@ def guardian_tick_attempt_compaction(messages, settings, loop_state, run_id, tri
         nothing happened this tick).
     :rtype: ``tuple(list or None, str)``
     """
-    plan = guardian_tick_compact_plan(
-        messages, settings.get("batch_cap"), settings.get("max_input_tokens"), catalog
-    )
+    if force:
+        plan = guardian_tick_forced_compact_plan(messages, keep_recent)
+    else:
+        plan = guardian_tick_compact_plan(
+            messages, settings.get("batch_cap"), settings.get("max_input_tokens"), catalog
+        )
     if not plan["needed"]:
         return None, ""
 
     cooldown = loop_state.get("compact_cooldown") or 0
-    if cooldown > 0:
+    if cooldown > 0 and not force:
         loop_state["compact_cooldown"] = cooldown - 1
         return None, ""
 
-    if len(plan["dropped"]) < settings["compact_after_dropped"]:
+    if len(plan["dropped"]) < settings["compact_after_dropped"] and not force:
         return None, ""
 
     try:
@@ -6823,8 +7145,8 @@ def guardian_tick_compact_or_drop(messages, settings, loop_state, run_id, trigge
 
 
 def guardian_tick_persist(loop_state):
-    """Persist the WHOLE `Guardian.Loop` state dict in one write."""
-    guardian_ctx_write(GUARDIAN_LOOP_CONTEXT_KEY, loop_state)
+    """Persist the WHOLE `Guardian.Loop` state dict in one write. Returns what the write answered."""
+    return guardian_ctx_write(GUARDIAN_LOOP_CONTEXT_KEY, loop_state)
 
 
 #: The native Cortex platform `getContext` command (a core server command, not an
@@ -6910,6 +7232,9 @@ def guardian_tick_merge_late_pending_input(loop_state, tick_top_pending_count, i
     exactly once, immediately before this tick's single persist, so a late
     item is never merged twice.
 
+    The same fresh read also carries the inbox: an unseen `stop` event in it ends the session (`status` `stopped`) before
+    the state is written, so that a stop sent while a run is working is not lost to the write that follows.
+
     Never raises, never blocks the persist: if the fresh read fails for any
     reason, this is logged (`demisto.error`) and `loop_state` is returned
     UNCHANGED -- a failed best-effort merge must never stop the tick from
@@ -6925,6 +7250,7 @@ def guardian_tick_merge_late_pending_input(loop_state, tick_top_pending_count, i
         extended).
     :rtype: ``dict``
     """
+    _GUARDIAN_TICK_LATE["chain_token"] = None
     fresh = guardian_tick_read_context_fresh(incident_id)
     if not fresh["ok"]:
         demisto.error(
@@ -6934,32 +7260,53 @@ def guardian_tick_merge_late_pending_input(loop_state, tick_top_pending_count, i
         )
         return loop_state
 
+    committed_token = demisto.get(fresh["data"], "{}.{}.chain_token".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_LOOP_CONTEXT_KEY))
+    _GUARDIAN_TICK_LATE["chain_token"] = committed_token if isinstance(committed_token, str) else None
     fresh_pending = demisto.get(
         fresh["data"], "{}.{}.pending_user_input".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_LOOP_CONTEXT_KEY)
     )
-    if not isinstance(fresh_pending, list):
-        return loop_state
+    late_items = fresh_pending[tick_top_pending_count:] if isinstance(fresh_pending, list) else []
+    if late_items:
+        current = loop_state.get("pending_user_input")
+        current = list(current) if isinstance(current, list) else []
+        loop_state["pending_user_input"] = current + late_items
 
-    late_items = fresh_pending[tick_top_pending_count:]
-    if not late_items:
-        return loop_state
-
-    current = loop_state.get("pending_user_input")
-    current = list(current) if isinstance(current, list) else []
-    loop_state["pending_user_input"] = current + late_items
+    # A `stop` that reached the inbox while this run was working ends the session here. A state that has already ended is
+    # left as it is. Chat and the other events wait for the next run.
+    if loop_state.get("status") not in GUARDIAN_TICK_FINAL_STATUSES:
+        fresh_inbox = demisto.get(fresh["data"], "{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_INBOX_CONTEXT_KEY))
+        for event in guardian_tick_inbox_unseen(loop_state, fresh_inbox):
+            if event["kind"] == "stop":
+                guardian_tick_apply_stop(loop_state, event)
+                break
     return loop_state
 
 
-def guardian_tick_persist_with_merge(loop_state, tick_top_pending_count, incident_id):
+def guardian_tick_persist_with_merge(loop_state, tick_top_pending_count, incident_id, start_token=None):
     """The tick's FINAL `Guardian.Loop` write -- every terminal/reschedule
     exit in `guardian_reasoning_tick_run` calls this instead of
     `guardian_tick_persist` directly (via that function's local `_persist`
     closure), so a `!guardian-chat` message that lands mid-tick (see
     `guardian_tick_merge_late_pending_input`) is folded in immediately
     beforehand rather than silently dropped by this whole-dict replace.
+
+    The state gets its heartbeat (the time of this write) just before it is written.
+
+    :param start_token: The chain token the committed state held when this run began (``None``: none). If the fresh read
+        shows a different one, other than this run's own, a newer chain has taken the session over meanwhile and nothing is written.
+    :return: ``True`` when the state was written. ``False`` when it was not: a newer chain of the session owns it, or the one-turn
+        script's token fence refused the write (the write answered ``{"via": "superseded"}``).
+    :rtype: ``bool``
     """
+    import time
     guardian_tick_merge_late_pending_input(loop_state, tick_top_pending_count, incident_id)
-    guardian_tick_persist(loop_state)
+    if GUARDIAN_TICK_USE_CHAIN_TOKEN:
+        committed_token = _GUARDIAN_TICK_LATE["chain_token"]
+        if committed_token and committed_token not in (start_token, loop_state.get("chain_token")):
+            return False
+    loop_state["heartbeat"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(guardian_tick_now()))
+    written = guardian_tick_persist(loop_state)
+    return not (isinstance(written, dict) and written.get("via") == "superseded")
 
 
 def guardian_tick_mark_status_only(status):
@@ -6974,7 +7321,8 @@ def guardian_tick_mark_status_only(status):
     guardian_tick_persist(loop_state)
 
 
-def guardian_tick_outcome(narration, reschedule, cadence=None, next_args=None, loop_state=None, report_job_guard=True):
+def guardian_tick_outcome(narration, reschedule, cadence=None, next_args=None, loop_state=None, report_job_guard=True,
+                          waiting=None, superseded=False, poll_timeout=None, chain_token=None):
     """The plain-dict result every branch of `guardian_reasoning_tick_run`
     returns -- kept free of any CommonServerPython class so the core logic
     stays trivially unit-testable; `main()` is the only place that touches
@@ -6990,6 +7338,10 @@ def guardian_tick_outcome(narration, reschedule, cadence=None, next_args=None, l
         threshold that caused the halt. Every other terminal branch
         (including a kill-switch halt) keeps the default ``True``.
     :type report_job_guard: ``bool``
+    :param waiting: ``"approval"`` or ``"analyst"`` when this run only waited for one of them, else ``None``.
+    :param superseded: ``True`` when this run belongs to a chain (or a pass) that a newer one has replaced and did nothing.
+    :param poll_timeout: The polling window (seconds) for the next scheduled run.
+    :param chain_token: The token of the chain, which the next scheduled run carries.
     :rtype: ``dict``
     """
     return {
@@ -6999,6 +7351,10 @@ def guardian_tick_outcome(narration, reschedule, cadence=None, next_args=None, l
         "next_args": next_args or {},
         "loop_state": loop_state,
         "report_job_guard": report_job_guard,
+        "waiting": waiting,
+        "superseded": superseded,
+        "poll_timeout": poll_timeout,
+        "chain_token": chain_token,
     }
 
 
@@ -8208,6 +8564,28 @@ def guardian_reasoning_tick_run(args):
     :rtype: ``dict``
     """
     args = args or {}
+    run_started = guardian_tick_now()
+
+    # --- Step 0: which chain is this run? ------------------------------------
+    # Every run of a scheduled chain carries the chain's token. A run whose token is not the one the state holds belongs to a
+    # chain that a newer run of the session has replaced: it does nothing and does not reschedule. A run without a token (the
+    # playbook task, or a task the server restarted) is a new chain: it makes one and writes it into the state, which stops the
+    # older chain at its next run.
+    start_token = ""
+    run_token = ""
+    if GUARDIAN_TICK_USE_CHAIN_TOKEN:
+        first_state = guardian_ctx_read(GUARDIAN_LOOP_CONTEXT_KEY)
+        state_token = first_state.get("chain_token") if isinstance(first_state, dict) else None
+        start_token = state_token.strip() if isinstance(state_token, str) else ""
+        incoming_token = str(args.get("chain_token") or "").strip()
+        if incoming_token and start_token and incoming_token != start_token:
+            return guardian_tick_outcome(GUARDIAN_TICK_SUPERSEDED_LINE, reschedule=False, report_job_guard=False, superseded=True)
+        if incoming_token and not start_token:
+            # A chain's run that finds no state, or a state that has no token, is not the chain that began that state: the state
+            # was cleared (the playbook ran again) or an older version wrote it. Starting a session of its own here would run
+            # two chains.
+            return guardian_tick_outcome(GUARDIAN_TICK_STATE_GONE_LINE, reschedule=False, report_job_guard=False, superseded=True)
+        run_token = incoming_token or uuid.uuid4().hex
 
     # --- Step 1: kill switch (fail-open) -------------------------------------
     kill = guardian_tick_check_kill_switch()
@@ -8375,6 +8753,8 @@ def guardian_reasoning_tick_run(args):
             loop_state["scope_incident"] = run_id
         if isinstance(prior_pending_input, list) and prior_pending_input:
             loop_state["pending_user_input"] = prior_pending_input
+        guardian_tick_inbox_seed_seen(
+            loop_state, guardian_ctx_read(GUARDIAN_INBOX_CONTEXT_KEY), guardian_tick_session_start_epoch(run_started))
         prefix_lines = [
             "Guardian Agent Loop starting (run_id={}).".format(run_id),
             "",
@@ -8409,12 +8789,34 @@ def guardian_reasoning_tick_run(args):
 
     # The `max_ticks` arg (a triage run's short session) can only lower the limit the model's size / settings gave.
     guardian_tick_apply_turn_cap(settings, args)
+    # The pass budget (only where the state counts passes: the loop driver). It is worked out after the turn cap, which the loop
+    # driver lowers, so the limit follows the turn limit this run really has.
+    passes = loop_state.get("passes")
+    if isinstance(passes, int) and not isinstance(passes, bool) and passes > 0:
+        loop_state["pass_limit"] = settings["max_ticks"] + GUARDIAN_PASS_LIMIT_MARGIN
+    pass_budget_spent = (isinstance(passes, int) and not isinstance(passes, bool) and isinstance(loop_state.get("pass_limit"), int)
+                         and passes >= loop_state["pass_limit"] - 1)
     triage_run = guardian_tick_is_triage(loop_state)
     guardian_tick_arm_route(loop_state)
+    if GUARDIAN_TICK_USE_CHAIN_TOKEN:
+        loop_state["chain_token"] = run_token
+        loop_state["driver"] = "scheduled"
 
     state_at_start = loop_state.get("status") if isinstance(loop_state, dict) else None
 
     def _finish(narration, **kwargs):
+        if not persist_result["written"]:
+            # the state was not written because a newer chain (or pass) owns the session: this run's result is discarded
+            return guardian_tick_outcome(GUARDIAN_TICK_SUPERSEDED_LINE, reschedule=False, report_job_guard=False, superseded=True)
+        late_state = kwargs.get("loop_state")
+        if kwargs.get("reschedule") and isinstance(late_state, dict) and late_state.get("status") in GUARDIAN_TICK_FINAL_STATUSES:
+            # a stop that reached the inbox while this run worked was applied when the state was written: nothing follows
+            kwargs.update(reschedule=False, cadence=None, next_args=None, waiting=None)
+            narration = "\n\n".join(part for part in (narration, "Guardian Agent Loop {}. No further turns will run.".format(
+                late_state.get("stall_reason") or late_state["status"])) if part)
+        if kwargs.get("reschedule"):
+            kwargs["poll_timeout"] = guardian_tick_poll_timeout(late_state, kwargs.get("cadence"), settings)
+            kwargs["chain_token"] = run_token or None
         if prefix_lines:
             narration = "\n".join(prefix_lines) + "\n" + narration
         if not fields_were_off and isinstance(loop_state, dict) and loop_state.get("field_writes_off"):
@@ -8428,11 +8830,15 @@ def guardian_reasoning_tick_run(args):
                 narration += "\n\n" + lost_writes
         return guardian_tick_outcome(narration, **kwargs)
 
+    persist_result = {"written": True}
+
     def _persist(state):
         # The ONE call site every terminal/reschedule branch below uses to
         # write `Guardian.Loop` --
-        # see guardian_tick_persist_with_merge's docstring.
-        guardian_tick_persist_with_merge(state, tick_top_pending_count, incident_id_for_merge)
+        # see guardian_tick_persist_with_merge's docstring. A write that did not happen ends the run
+        # as superseded (see `_finish`).
+        if not guardian_tick_persist_with_merge(state, tick_top_pending_count, incident_id_for_merge, start_token):
+            persist_result["written"] = False
 
     tick = loop_state.get("tick", 0)
     status = loop_state.get("status", "running")
@@ -8471,7 +8877,25 @@ def guardian_reasoning_tick_run(args):
     # this drain, so a reply and the resumed model turn it unblocks land in
     # the SAME tick the reply arrives in, not an extra idle tick later. See
     # this module's docstring, "ANALYST <-> AGENT COLLABORATION".
-    pending_input = loop_state.get("pending_user_input") or []
+    # --- Step 3.4: the inbox (`Guardian.Inbox`) -------------------------------
+    # Events that outside actors appended since the last run. `chat` joins the analyst messages drained just below, `stop`
+    # ends the session right after that drain (the rest of the batch is only marked seen), `compact` is done once after the
+    # batch, `wake` only makes this run happen.
+    inbox_chat = []
+    inbox_stop = None
+    inbox_compact = None
+    for event in guardian_tick_inbox_unseen(loop_state, guardian_ctx_read(GUARDIAN_INBOX_CONTEXT_KEY)):
+        guardian_tick_inbox_mark_seen(loop_state, [event["id"]])
+        if inbox_stop is not None:
+            continue
+        if event["kind"] == "chat" and event["text"].strip():
+            inbox_chat.append(event["text"].strip())
+        elif event["kind"] == "stop":
+            inbox_stop = event
+        elif event["kind"] == "compact":
+            inbox_compact = event
+
+    pending_input = list(loop_state.get("pending_user_input") or []) + inbox_chat
     if pending_input:
         drained_count = 0
         for item in pending_input:
@@ -8491,21 +8915,138 @@ def guardian_reasoning_tick_run(args):
                 )
             )
 
-    # --- Step 4: MAX_TICKS ceiling check, OR the `force_conclude` flag.
+    if inbox_stop is not None:
+        loop_state["messages"] = messages
+        stop_reason = guardian_tick_apply_stop(loop_state, inbox_stop)
+        _persist(loop_state)
+        return _finish("Guardian Agent Loop {}. No further turns will run.".format(stop_reason), reschedule=False, loop_state=loop_state)
+
+    if inbox_compact is not None:
+        keep_text = str(inbox_compact["args"].get("keep_recent") or "").strip()
+        compacted, compact_note = guardian_tick_attempt_compaction(
+            messages, settings, loop_state, run_id, trigger, force=True, keep_recent=int(keep_text) if keep_text.isdigit() else None)
+        if compacted is not None:
+            messages = compacted
+            loop_state["messages"] = messages
+            prefix_lines.append("**Compaction asked for by {}:**{}".format(inbox_compact["by"] or "an analyst", compact_note))
+        else:
+            prefix_lines.append("**Compaction asked for by {}:** nothing to compact, or the summary failed; the transcript is unchanged.".format(
+                inbox_compact["by"] or "an analyst"))
+
+    # --- Step 3.9: a pending approval is looked at BEFORE the forced summary ------------------
+    # A request parked on the last normal turn meets the turn limit on the very next run, and a person may have approved it
+    # since: the approval is settled first, whatever the reason for the summary. Approved: it is run (unless the approval is too
+    # old, see guardian_tick_settle_approved) and the summary that follows includes its result. Denied: the denial is noted. Still
+    # pending: the run WAITS, as it always did (the turn limit does not shorten a person's time to answer), until the deadline
+    # (`approval_sla_minutes` after it was parked), when the request counts as denied. The one thing that ends a wait early is the
+    # loop driver's pass budget: no more passes are left, so the request is expired for that reason. Every run it fires,
+    # `guardian_approvals_ledger` is re-read FRESH (a real List read via `getList`, not `demisto.context()`).
+    # Nothing unapproved ever runs.
+    if loop_state.get("pending"):
+        pending_info = loop_state["pending"]
+        approval_minutes = settings["approval_sla_minutes"]
+        guardian_tick_stamp_wait(pending_info, run_started, approval_minutes)
+        approval_id = pending_info.get("approval_id")
+        ledger_result = guardian_tick_load_approvals_ledger()
+        row = guardian_tick_find_approval(ledger_result["data"], approval_id)
+        row_status = row.get("status") if isinstance(row, dict) else None
+        resolved_row = row if row_status in ("approved", "denied") else None
+        deadline_passed = run_started >= pending_info["deadline_epoch"]
+        expired = False
+        pass_limited = False
+        # A row that cannot be read (row_status is None) waits for the deadline like a pending one; a row that says
+        # anything else (the hourly housekeeping marks a late one expired) is over, and so is a wait past its deadline.
+        if resolved_row is None and (deadline_passed or row_status not in (None, "pending") or pass_budget_spent):
+            # A human resolution can land in the exact window between the read above and this decision, so re-check ONCE
+            # more, fresh, before deciding to expire: a genuinely APPROVED action must not be orphaned by an expiry.
+            refreshed_ledger = guardian_tick_load_approvals_ledger()
+            refreshed_row = guardian_tick_find_approval(refreshed_ledger["data"], approval_id)
+            refreshed_status = refreshed_row.get("status") if isinstance(refreshed_row, dict) else None
+            if refreshed_status in ("approved", "denied"):
+                resolved_row = refreshed_row
+            else:
+                expired = True
+                pass_limited = pass_budget_spent and not deadline_passed and refreshed_status in (None, "pending")
+
+        if resolved_row is not None:
+            if resolved_row.get("status") == "approved":
+                # APPROVE -> re-dispatch through GuardianToolBridge with the single-use token (single tool) or every
+                # step's own token (plan) so it actually executes now, exactly once. Falls through to the forced summary
+                # or to Steps 6/7 below: an ORDINARY model turn in THIS SAME run, so the model reacts to the outcome.
+                note, not_run_line = guardian_tick_settle_approved(
+                    resolved_row, tick, run_id, loop_state, approval_minutes, run_started, pending_info["deadline_epoch"])
+                if not_run_line:
+                    prefix_lines.append(not_run_line)
+            else:
+                # DENY -> feed the denial back to the model, never execute.
+                note = guardian_tick_build_denial_note(resolved_row)
+            messages.append({"role": "user", "content": note})
+            loop_state["pending"] = None
+            loop_state["pending_ticks"] = 0
+        elif expired and pass_limited:
+            # No pass is left to wait with: the row is expired for that reason, and the model is told exactly that.
+            if approval_id:
+                guardian_tick_expire_approval(
+                    approval_id, approval_minutes, reason="the session reached its pass limit before the request was resolved",
+                    resolved_by="system:pass_limit")
+            messages.append({"role": "user", "content": guardian_tick_build_pass_limit_note(pending_info, row)})
+            prefix_lines.append(
+                "**Approval expired:** approval_id={} was still waiting when the session reached its pass limit; the request was "
+                "not run.".format(approval_id)
+            )
+            loop_state["pending"] = None
+            loop_state["pending_ticks"] = 0
+        elif expired:
+            # NOT approved in time counts as denied: mark the ledger row expired (best effort), tell the model, never run
+            # the action, and carry on with an ordinary model turn. The session does not stop.
+            if approval_id:
+                guardian_tick_expire_approval(approval_id, approval_minutes)
+            messages.append({"role": "user", "content": guardian_tick_build_expiry_note(pending_info, approval_minutes, row)})
+            prefix_lines.append(
+                "**Approval expired:** approval_id={} was not resolved within {} minutes and counts as denied; the request "
+                "was not run.".format(approval_id, approval_minutes)
+            )
+            loop_state["pending"] = None
+            loop_state["pending_ticks"] = 0
+        else:
+            # Still pending (or the ledger row/List was momentarily unreadable -- treated identically to "still
+            # pending", logged, never a reason to guess/execute) -- reschedule, no model turn this tick.
+            if row_status is None:
+                demisto.error(
+                    "GuardianReasoningTick: pending approval_id={} not found/unreadable in {} -- "
+                    "treating as still pending.".format(approval_id, GUARDIAN_APPROVALS_LEDGER_LIST_NAME)
+                )
+            loop_state["pending_ticks"] = pending_info.get("pending_ticks", loop_state.get("pending_ticks", 0)) + 1
+            notice = guardian_tick_wait_notice(
+                loop_state, pending_info,
+                "tick {}: waiting for approval {} (a prior tool call is still pending human approval) -- no model turn this tick; "
+                "the request counts as denied after {} minutes.".format(tick, approval_id, approval_minutes),
+                run_started)
+            _persist(loop_state)
+            return _finish(
+                notice,
+                reschedule=True,
+                cadence=GUARDIAN_WAIT_POLL_SECONDS,
+                next_args=args,
+                loop_state=loop_state,
+                waiting="approval",
+            )
+
+    # --- Step 4: MAX_TICKS ceiling check, OR the `force_conclude` flag, OR the pass budget.
     # `force_conclude` is set by Step 8 below on an EARLIER tick, once the
     # repeated-successful-call guard's thresholds trip -- deferred to "next
     # tick" rather than forced synchronously in the SAME tick that tripped it,
     # so the already-appended repeat-call note reaches the model as its own
-    # turn first. Both conditions produce the identical kind of exit (one
+    # turn first. These conditions produce the identical kind of exit (one
     # no-tools forced summary turn, then status="done"), so they share this
-    # one code path. Checked BEFORE the pending-approval short-circuit below:
-    # otherwise a stuck `Loop.pending` would return its own reschedule=True
-    # and EXIT before this check ever ran, so a loop parked on an approval that
-    # never resolves would reschedule forever, never hitting the ceiling.
-    # Checking this first guarantees the tick terminates regardless of
-    # `pending`'s state.
+    # one code path. A pending approval has been settled just above (Step 3.9), so the summary never meets
+    # one: it waited, or it was run, denied or expired, and the summary follows what happened.
     force_conclude_reason = loop_state.get("force_conclude_reason")
-    if tick >= settings["max_ticks"] - 1 or loop_state.get("force_conclude"):
+    if tick >= settings["max_ticks"] - 1 or loop_state.get("force_conclude") or pass_budget_spent:
+        # A question that is still unanswered is dropped: the summary offers no tools and no one is left to ask.
+        if loop_state.get("awaiting_analyst"):
+            loop_state["awaiting_analyst"] = None
+            loop_state["awaiting_ticks"] = 0
         # No `tools` offered on a forced no-tools summary turn, so
         # `parallel_tool_calls` is moot here (nothing to parallelize) --
         # still threaded through for consistency.
@@ -8593,6 +9134,10 @@ def guardian_reasoning_tick_run(args):
                 "" if (force_conclude_reason or "").startswith("the model ") else " (repeated-call loop broken)",
                 force_conclude_reason or "a tool call was repeated too many times",
             )
+        elif tick < settings["max_ticks"] - 1:
+            head = "Guardian Agent Loop used {} of its {} passes (waits included) at tick {}.".format(
+                passes, loop_state["pass_limit"], tick
+            )
         else:
             head = "Guardian Agent Loop reached its tick ceiling (MAX_TICKS={}) at tick {}.".format(
                 settings["max_ticks"], tick
@@ -8606,186 +9151,51 @@ def guardian_reasoning_tick_run(args):
             loop_state=loop_state,
         )
 
-    # --- Step 5: pending-approval short-circuit (the approval gate) ----------
-    # Bounded by GUARDIAN_MAX_PENDING_TICKS so a `pending` that never resolves
-    # cannot hold the loop open indefinitely even below the MAX_TICKS ceiling
-    # checked above. Every tick this fires, `guardian_approvals_ledger` is
-    # re-read FRESH (a real List read via `getList`, not `demisto.context()` --
-    # no staleness problem here, unlike the sub-automation-Context-write case
-    # documented in the "Component callers" comment block) to notice a human
-    # resolution.
-    if loop_state.get("pending"):
-        pending_info = loop_state["pending"]
-        approval_id = pending_info.get("approval_id")
-        ledger_result = guardian_tick_load_approvals_ledger()
-        row = guardian_tick_find_approval(ledger_result["data"], approval_id)
-        row_status = row.get("status") if isinstance(row, dict) else None
-
-        if row_status == "approved":
-            # APPROVE -> re-dispatch through GuardianToolBridge with the
-            # single-use token (single tool) or every step's own token
-            # (plan) so it actually executes now, exactly once. Falls
-            # through to Steps 6/7 below -- an ORDINARY model turn in THIS
-            # SAME tick (mirrors Step 5b's cap-exhaustion fallthrough) so the
-            # model reacts to the outcome as soon as possible, no extra idle
-            # tick.
-            if (row.get("kind") or "tool") == "plan":
-                note = guardian_tick_redispatch_approved_plan(row, tick, run_id, loop_state)
-            else:
-                note = guardian_tick_redispatch_approved_tool(row, tick, run_id, loop_state)
-            messages.append({"role": "user", "content": note})
-            loop_state["pending"] = None
-            loop_state["pending_ticks"] = 0
-        elif row_status == "denied":
-            # DENY -> feed the denial back to the model, never execute.
-            # Falls through to Steps 6/7, same as the approved branch.
-            messages.append({"role": "user", "content": guardian_tick_build_denial_note(row)})
-            loop_state["pending"] = None
-            loop_state["pending_ticks"] = 0
-        else:
-            # Still pending (or the ledger row/List was momentarily
-            # unreadable -- treated identically to "still pending", logged,
-            # never a reason to guess/execute) -- reschedule bounded by the
-            # cap, no model turn this tick.
-            if row_status is None:
-                demisto.error(
-                    "GuardianReasoningTick: pending approval_id={} not found/unreadable in {} -- "
-                    "treating as still pending.".format(approval_id, GUARDIAN_APPROVALS_LEDGER_LIST_NAME)
-                )
-            pending_ticks = pending_info.get("pending_ticks", loop_state.get("pending_ticks", 0)) + 1
-            loop_state["pending_ticks"] = pending_ticks
-            if pending_ticks >= GUARDIAN_MAX_PENDING_TICKS:
-                # A human resolution can land in the exact window between THIS
-                # tick's OWN read at the top of Step 5 (which produced
-                # `row_status` above, and found it still unresolved) and this
-                # cap-breach branch running a moment later -- so re-check the
-                # ledger ONE more time, fresh, right here, before deciding to
-                # expire. Without this, a resolution landing in that window
-                # would be silently discarded: `pending` gets cleared and the
-                # loop STOPPED (terminal), orphaning a genuinely APPROVED
-                # action forever -- nothing left in `loop_state` would ever
-                # point back at this `approval_id` again, and a stopped loop
-                # never re-checks it. This narrows -- does not eliminate -- an
-                # unavoidable last-instant race (mirrors
-                # `guardian_tick_expire_approval`'s own "only ever touches a
-                # row still pending" guard on the WRITE side, applied one step
-                # earlier, before the decision to expire is even made).
-                refreshed_ledger = guardian_tick_load_approvals_ledger()
-                refreshed_row = guardian_tick_find_approval(refreshed_ledger["data"], approval_id)
-                refreshed_status = refreshed_row.get("status") if isinstance(refreshed_row, dict) else None
-
-                if refreshed_status == "approved":
-                    # Resolved to APPROVED in that exact window -- do NOT
-                    # expire/discard it. Redispatch right now, exactly like
-                    # the ordinary top-of-Step-5 "approved" branch above, so
-                    # the action still executes THIS tick instead of being
-                    # orphaned by a loop that's about to stop for good.
-                    if (refreshed_row.get("kind") or "tool") == "plan":
-                        note = guardian_tick_redispatch_approved_plan(refreshed_row, tick, run_id, loop_state)
-                    else:
-                        note = guardian_tick_redispatch_approved_tool(refreshed_row, tick, run_id, loop_state)
-                    messages.append({"role": "user", "content": note})
-                    loop_state["pending"] = None
-                    loop_state["pending_ticks"] = 0
-                    # Falls through below to Steps 6/7 -- an ordinary model
-                    # turn, exactly like the top-of-Step-5 "approved" branch.
-                elif refreshed_status == "denied":
-                    # Resolved to DENIED in that same window -- feed the
-                    # denial back, exactly like the ordinary "denied" branch
-                    # above, instead of overwriting it with "expired".
-                    messages.append({"role": "user", "content": guardian_tick_build_denial_note(refreshed_row)})
-                    loop_state["pending"] = None
-                    loop_state["pending_ticks"] = 0
-                    # Falls through below, same as the "denied" branch.
-                else:
-                    # Genuinely still pending (or the ledger/List was
-                    # momentarily unreadable on THIS re-check too) -- true
-                    # SLA/cap breach. Policy DEFAULT is hold+escalate (a War
-                    # Room note -- this tick's own `narration`, which
-                    # `main()` returns as the command's readable_output --
-                    # plus best-effort marking the ledger row `"expired"`)
-                    # then CONCLUDE (status="stopped", no reschedule). NEVER
-                    # auto-execute the pending action regardless of what it
-                    # was.
-                    if approval_id:
-                        guardian_tick_expire_approval(approval_id)
-                    loop_state["status"] = "stopped"
-                    loop_state["pending"] = None
-                    _persist(loop_state)
-                    return _finish(
-                        "tick {}: ESCALATED -- approval_id={} has been pending human approval for {} tick(s) "
-                        "(limit {}) with no resolution. Stopping the loop rather than waiting indefinitely or "
-                        "auto-executing; the ledger row has been marked expired. A human can still resolve the "
-                        "underlying request out of band. The request was not run. To continue, send !guardian-chat with what to "
-                        "do next, then run GuardianAgentLoop or GuardianInvestigateIssue again if this session was started by one of them; any other Guardian "
-                        "playbook run again starts a new session.".format(tick, approval_id, pending_ticks, GUARDIAN_MAX_PENDING_TICKS),
-                        reschedule=False,
-                        loop_state=loop_state,
-                    )
-            else:
-                _persist(loop_state)
-                return _finish(
-                    "tick {}: a prior tool call (approval_id={}) is still pending human approval -- no model "
-                    "turn this tick.".format(tick, approval_id),
-                    reschedule=True,
-                    cadence=settings["cadence_seconds"],
-                    next_args=args,
-                    loop_state=loop_state,
-                )
-            # else (implicit): `pending_ticks >= GUARDIAN_MAX_PENDING_TICKS`
-            # AND the fresh re-check above found it "approved"/"denied" --
-            # already handled (redispatched/denial-noted, `pending` cleared)
-            # above; falls through here to Steps 5b/6/7 for an ordinary
-            # model turn THIS tick, same as the top-of-Step-5 approved/
-            # denied branches. The only return in the cap-breach `if` block
-            # is the genuine "still pending" expire-and-stop path.
-
     # --- Step 5b: awaiting-analyst short-circuit -----------------------------
-    # Mirrors Step 5 above in SHAPE (reschedule without a model turn while
-    # something is unresolved) but NOT in failure mode -- see this module's
-    # docstring, "ANALYST <-> AGENT COLLABORATION", for the fail-closed
-    # (pending) vs. fail-open (awaiting_analyst) contrast. By the time execution reaches
-    # here, Step 3.5 has already cleared `awaiting_analyst` if fresh analyst
-    # input arrived THIS tick -- so this only fires when the pause is still
+    # Mirrors Step 5 above in SHAPE (reschedule without a model turn while something is unresolved) but NOT in failure
+    # mode -- see this module's docstring, "ANALYST <-> AGENT COLLABORATION", for the fail-closed (pending) vs.
+    # fail-open (awaiting_analyst) contrast. By the time execution reaches here, Step 3.5 has already cleared
+    # `awaiting_analyst` if fresh analyst input arrived THIS tick -- so this only fires when the pause is still
     # genuinely unanswered.
     if loop_state.get("awaiting_analyst"):
+        awaiting = loop_state["awaiting_analyst"]
+        guardian_tick_stamp_wait(awaiting, run_started, settings["awaiting_minutes"])
         awaiting_ticks = loop_state.get("awaiting_ticks", 0) + 1
         loop_state["awaiting_ticks"] = awaiting_ticks
-        if awaiting_ticks < settings["max_awaiting_ticks"]:
+        if run_started < awaiting["deadline_epoch"]:
+            notice = guardian_tick_wait_notice(
+                loop_state, awaiting,
+                'tick {}: awaiting an analyst response to "{}" (asked at tick {}) -- no model turn this '
+                "tick.".format(tick, awaiting.get("question"), awaiting.get("since_tick")),
+                run_started)
             _persist(loop_state)
             return _finish(
-                'tick {}: awaiting an analyst response to "{}" (asked at tick {}) -- no model turn this '
-                "tick.".format(
-                    tick,
-                    (loop_state.get("awaiting_analyst") or {}).get("question"),
-                    (loop_state.get("awaiting_analyst") or {}).get("since_tick"),
-                ),
+                notice,
                 reschedule=True,
-                cadence=settings["cadence_seconds"],
+                cadence=GUARDIAN_WAIT_POLL_SECONDS,
                 next_args=args,
                 loop_state=loop_state,
+                waiting="analyst",
             )
-        # Cap exhausted -- give up waiting rather than hard-stopping (see the
-        # docstring section referenced above): clear the pause, note it in
-        # both the transcript (so the model itself sees why it's proceeding
-        # without an answer) and the narration, then fall through to an
-        # ORDINARY model turn below (Steps 6/7) -- never a second "stopped"
-        # exit path for a case that was never actually unsafe to continue.
-        stale_question = (loop_state.get("awaiting_analyst") or {}).get("question")
+        # Deadline passed -- give up waiting rather than hard-stopping (see the docstring section referenced above):
+        # clear the pause, note it in both the transcript (so the model itself sees why it's proceeding without an
+        # answer) and the narration, then fall through to an ORDINARY model turn below (Steps 6/7) -- never a second
+        # "stopped" exit path for a case that was never actually unsafe to continue.
+        stale_question = awaiting.get("question")
         loop_state["awaiting_analyst"] = None
         loop_state["awaiting_ticks"] = 0
         messages.append(
             {
                 "role": "user",
                 "content": (
-                    '[System]: No analyst response arrived after {} tick(s) waiting on your question ("{}"). '
+                    '[System]: No analyst response arrived after {} minute(s) waiting on your question ("{}"). '
                     "Proceed using your best judgement with the evidence already gathered, or conclude if "
-                    "you already have enough to do so.".format(awaiting_ticks, stale_question)
+                    "you already have enough to do so.".format(settings["awaiting_minutes"], stale_question)
                 ),
             }
         )
         prefix_lines.append(
-            "**No analyst response** after {} tick(s) waiting -- proceeding without one.".format(awaiting_ticks)
+            "**No analyst response** after {} minute(s) waiting -- proceeding without one.".format(settings["awaiting_minutes"])
         )
 
     # --- Step 6: ensure the tool catalogue is available ----------------------
@@ -9155,9 +9565,12 @@ def guardian_reasoning_tick_run(args):
                         }
                     else:
                         loop_state["ask_analyst_count"] = ask_analyst_count + 1
+                        asked_at = guardian_tick_now()
                         loop_state["awaiting_analyst"] = {
                             "question": ask_payload.get("question"),
                             "since_tick": tick,
+                            "since_epoch": asked_at,
+                            "deadline_epoch": asked_at + settings["awaiting_minutes"] * 60,
                         }
 
             # A require_approval park -- either GuardianToolBridge's
@@ -9173,11 +9586,15 @@ def guardian_reasoning_tick_run(args):
             if not loop_state.get("pending"):
                 pending_payload = guardian_tick_extract_pending(tool_result)
                 if pending_payload:
+                    parked_at = guardian_tick_now()
                     loop_state["pending"] = {
                         "approval_id": pending_payload.get("approval_id"),
                         "kind": pending_payload.get("kind") or "tool",
                         "risk_tier": pending_payload.get("risk_tier"),
+                        "tool_name": pending_payload.get("tool_name"),
                         "since_tick": tick,
+                        "since_epoch": parked_at,
+                        "deadline_epoch": parked_at + settings["approval_sla_minutes"] * 60,
                     }
 
             if tool_result.get("status") != "ok":
@@ -9537,11 +9954,15 @@ def main():
 
     scheduled_command = None
     if outcome["reschedule"]:
+        next_args = dict(outcome["next_args"])
+        chain_token = outcome.get("chain_token") or (outcome.get("loop_state") or {}).get("chain_token")
+        if chain_token:
+            next_args["chain_token"] = chain_token
         scheduled_command = ScheduledCommand(
             command=GUARDIAN_TICK_SELF_COMMAND,
             next_run_in_seconds=outcome["cadence"] or GUARDIAN_MIN_CADENCE_SECONDS,
-            args=outcome["next_args"],
-            timeout_in_seconds=guardian_tick_poll_timeout(outcome.get("loop_state"), outcome["cadence"]),
+            args=next_args,
+            timeout_in_seconds=outcome.get("poll_timeout") or guardian_tick_poll_timeout(outcome.get("loop_state"), outcome["cadence"]),
         )
     elif outcome.get("report_job_guard", True):
         # The run just concluded (no further ticks). Report to

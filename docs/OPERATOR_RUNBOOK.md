@@ -276,7 +276,7 @@ new names.
 | `GuardianReasoningTurn` | The automation: one model turn. Also `session_action=reset`, `publish` and `ping`. |
 | `Guardian Session Turn (no scheduling)` | One pass: a check that the script loads, then one model turn. |
 | `Guardian Session (no scheduling)` | Resets the stored state, repeats the pass, publishes the finished state into `Guardian.Loop` and checks that it landed. It takes the arguments of the tick. |
-| `GuardianTriageAndInvestigateIncident (no scheduling)` and the seven `GuardianTriage<Type> (no scheduling)` | Copies of the triage-and-investigate playbooks. Each differs from its original only in the session task, which calls `Guardian Session (no scheduling)`; the main copy calls the type copies. |
+| `GuardianTriageAndInvestigateIncident (no scheduling)` and the seven `GuardianTriage<Type> (no scheduling)` | Copies of the triage-and-investigate playbooks. Each has the same tasks as its original except the session task, which calls `Guardian Session (no scheduling)`; the main copy calls the type copies. Every task has an id of its own (the server keeps one task definition per task id across all playbooks, so a shared id would give one playbook the other's task). |
 | `Guardian Investigate This Incident (no scheduling)` | Investigates one incident, started by hand. |
 
 **To switch an incident type**, set its default playbook (Settings > Objects Setup > Incidents > Types) to
@@ -334,8 +334,12 @@ request to the War Room + the approvals queue.
 - **You cannot approve as the agent** — approvals are operator-only (self-resolve is blocked). Restrict
   `!guardian-approve`/`!guardian-deny` to your approver roles via XSOAR RBAC before production.
 
-If no one responds within the SLA the action is **held and escalated** (never auto-executed); the
-housekeeping sweep also reaps stale pending approvals.
+A live session waits `approval_sla_minutes` (60 by default) for an approval. If no one responds in that time the
+request counts as **denied**: it is never auto-executed, the ledger row is marked expired, the model is told the
+request was not approved and was not run, and it goes on to its conclusion (the session does not stop). A late
+`!guardian-approve` then finds the row already resolved. The housekeeping sweep also marks stale pending approvals
+as expired. A question that the agent asks an analyst waits `awaiting_minutes` (30 by default); after that the model
+goes on with its own judgement.
 
 ---
 

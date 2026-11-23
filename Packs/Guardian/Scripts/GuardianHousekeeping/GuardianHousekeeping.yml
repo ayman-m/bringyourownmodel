@@ -12,8 +12,8 @@ comment: >-
   `guardian_audit` rows older than `audit_retention_days` (default 30) into per-day archive Lists. (3) Marks
   approvals still pending after `approval_sla_minutes` (default 60) as expired. (4) Removes `guardian_memory`
   rows past their time to live. (5) Stalled-run watchdog: finds agent runs still marked running whose incident
-  has not changed for `stalled_run_minutes` (default 15), and either restarts the loop or stops it and
-  releases any pending approval, as set by `watchdog_policy`. Runs from the GuardianHousekeeping job, or on
+  has not changed for `stalled_run_minutes` (default 15), and either leaves it alone (a run that waits for
+  an approval or an analyst polls for itself) or stops it and releases any pending approval, as set by `watchdog_policy`. Runs from the GuardianHousekeeping job, or on
   demand from anywhere, including the Playground.
 commonfields:
   id: GuardianHousekeeping
@@ -40,7 +40,7 @@ outputs:
   description: "Result of removing expired memory rows."
   type: Unknown
 - contextPath: Guardian.Housekeeping.ops.watchdog
-  description: "Result of the stalled-run watchdog (restarted, stopped, skipped and errors)."
+  description: "Result of the stalled-run watchdog (waiting and left alone, stopped, skipped and errors)."
   type: Unknown
 script: '-'
 system: false
