@@ -5,8 +5,10 @@ description: 'Continues the Guardian session that is stored for THIS incident, w
   then runs ''Guardian Session'' with resume=only and ends at a task that says whether the session finished. It clears nothing,
   so the stored session is what runs. A session that was stopped or ended in error is re-opened; a session that ended done
   is re-opened only when it has a chat message (!guardian-chat) that it has not applied yet, and without one, or with no stored
-  session, nothing starts. It never starts a new session. Start it with !setPlaybook name="Guardian Resume Session"; it replaces
-  the playbook that is attached to the incident now. Do not start it while another Guardian session runs on the incident.'
+  session, nothing starts and the playbook ends at ''Ended - nothing was continued'' (not at ''Done'', which means a session
+  that was continued and finished). It never starts a new session. Start it with !setPlaybook name="Guardian Resume Session";
+  it replaces the playbook that is attached to the incident now. Do not start it while another Guardian session runs on the
+  incident.'
 starttaskid: '0'
 tasks:
   '0':
@@ -114,7 +116,7 @@ tasks:
     view: |-
       {
         "position": {
-          "x": 1250,
+          "x": 1650,
           "y": 575
         }
       }
@@ -129,15 +131,16 @@ tasks:
       description: 'Runs ''Guardian Session'' with resume=only: the session that is stored for this incident continues with
         its transcript (a session that was stopped or ended in error is re-opened; a session that ended done is re-opened
         only when it has a chat message it has not applied yet). With no stored session, or a finished one and no message,
-        nothing starts: the session does not begin and the next task says so. The prompt is ignored when a session exists;
-        it is a placeholder because the argument must not be empty.'
+        nothing starts: the session does not begin and the next task says so (the next task, ''Was a session continued?'',
+        tells the two apart: it reads Guardian.Session.ok, which this run''s begin task wrote). The prompt is ignored when
+        a session exists; it is a placeholder because the argument must not be empty.'
       playbookName: Guardian Session
       type: playbook
       iscommand: false
       brand: ''
     nexttasks:
       '#none#':
-      - '5'
+      - '7'
     scriptarguments:
       prompt:
         simple: (continue the stored session)
@@ -153,6 +156,67 @@ tasks:
         "position": {
           "x": 450,
           "y": 575
+        }
+      }
+  '7':
+    id: '7'
+    taskid: a8dc6b2f-83e9-5234-a630-b5de8ecdd0d8
+    type: condition
+    task:
+      id: a8dc6b2f-83e9-5234-a630-b5de8ecdd0d8
+      version: -1
+      name: Was a session continued?
+      description: Continues to the check of the session's status only when this run's begin task said that the session was
+        taken up (Guardian.Session.ok is true). Otherwise nothing was continued, and Guardian.Loop still holds whatever an
+        earlier session left there, which must not be read as the result of this run.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      continued:
+      - '5'
+      '#default#':
+      - '92'
+    separatecontext: false
+    conditions:
+    - label: continued
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Session.ok
+            iscontext: true
+          right:
+            value:
+              simple: 'true'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 750
+        }
+      }
+  '92':
+    id: '92'
+    taskid: d07d36f1-fd03-55af-9395-ed4835772602
+    type: title
+    task:
+      id: d07d36f1-fd03-55af-9395-ed4835772602
+      version: -1
+      name: Ended - nothing was continued
+      description: There is no stored session on this incident, or the stored session has finished and no chat message is
+        waiting for it, or its state could not be read. The line the session posted to the War Room says which. No model call
+        was made.
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1250,
+          "y": 925
         }
       }
   '5':
@@ -190,7 +254,7 @@ tasks:
       {
         "position": {
           "x": 450,
-          "y": 750
+          "y": 925
         }
       }
   '91':
@@ -211,7 +275,7 @@ tasks:
       {
         "position": {
           "x": 850,
-          "y": 925
+          "y": 1100
         }
       }
   '6':
@@ -230,7 +294,7 @@ tasks:
       {
         "position": {
           "x": 450,
-          "y": 925
+          "y": 1100
         }
       }
 view: |-
@@ -238,8 +302,8 @@ view: |-
     "linkLabelsPosition": {},
     "paper": {
       "dimensions": {
-        "height": 1050,
-        "width": 1180,
+        "height": 1225,
+        "width": 1580,
         "x": 450,
         "y": 50
       }

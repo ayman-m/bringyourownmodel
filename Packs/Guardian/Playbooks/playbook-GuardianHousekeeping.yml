@@ -40,8 +40,11 @@ tasks:
       description: >-
         Runs the full hourly sweep: consolidate per-incident audit ledgers,
         rotate/shard guardian_audit, reap stale pending approvals + expired
-        memory, and the stalled-run watchdog (re-arm or reap stuck
-        Guardian Agent Run incidents). Best-effort per operation -- see
+        memory, and the stalled-run watchdog (marks a session with no heartbeat
+        as stalled and closes it, wakes a waiting session whose approval was
+        resolved, whose wait is over, that has a stop waiting for it, or that
+        waits for an analyst whose answer has come, and deletes the session
+        state Lists of closed incidents). Best-effort per operation -- see
         GuardianHousekeeping.py's module docstring for the full design.
       script: 'GuardianHousekeeping'
       type: regular

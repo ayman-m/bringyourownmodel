@@ -278,6 +278,11 @@ def test_the_resume_playbook_has_the_kill_switch_check_clears_nothing_and_contin
     assert session["task"]["playbookName"] == gp.SESSION_PLAYBOOK and session["scriptarguments"] == {
         "prompt": {"simple": "(continue the stored session)"}, "scope_to_incident": {"simple": "true"}, "resume": {"simple": "only"}}
     assert tasks["5"]["nexttasks"] == {"done": ["6"], "#default#": ["91"]} and tasks["6"]["task"]["name"] == "Done"
+    # nothing continued (no stored session, a finished one with no message, an unreadable one) is not "Done": its own end
+    assert session["nexttasks"] == {"#none#": ["7"]} and tasks["7"]["nexttasks"] == {"continued": ["5"], "#default#": ["92"]}
+    assert tasks["7"]["conditions"][0]["condition"][0][0]["left"]["value"]["simple"] == "Guardian.Session.ok"
+    assert tasks["92"]["task"]["name"] == "Ended - nothing was continued" and not tasks["92"].get("nexttasks")
+    assert "Ended - nothing was continued" in spec["description"]
     assert spec["inputs"] == [] and "setPlaybook" in spec["description"] and "clears nothing" in spec["description"]
     assert "resume=only" in spec["description"] and "never starts a new session" in spec["description"]
     # every other playbook that continues a session passes resume=true (what GuardianAgentLoop does)

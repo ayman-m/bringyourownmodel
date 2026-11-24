@@ -298,7 +298,7 @@ summary and the report; `stopped` and `error` end the Guardian part with one not
   nothing stored it says "there is no session to continue on this incident" and starts nothing: it never starts a new session.
 
 A stored state with no transcript (a session that was stopped, stalled or killed before its first pass) counts as nothing stored for both
-kinds. A reopened session keeps its turn count, its pass count starts again, and a pending approval stays under the age rule. A person cannot give
+kinds. A reopened session keeps its turn count, its pass count starts again, and a pending approval stays under the age rule. It also gets `reopened_from` in `Guardian.Loop` (the status, the reason and the time of the end it was re-opened from; one record, replaced by the next re-open) and no `stall_reason`, so a session that ends `done` after a watchdog stop does not still show the watchdog's reason; the begin line in the War Room says what was re-opened. A person cannot give
 `!setPlaybook` an input, so there is a playbook for it: **`Guardian Resume Session`** checks the kill switch, then runs `Guardian
 Session` with `resume=only` and clears nothing. To continue a session on an incident:
 
@@ -306,7 +306,7 @@ Session` with `resume=only` and clears nothing. To continue a session on an inci
 !setPlaybook name="Guardian Resume Session"
 ```
 
-It replaces the playbook that is attached to the incident now. Under the `scheduled` driver, running the playbook that started the
+It replaces the playbook that is attached to the incident now. The playbook ends at **Done** only when a session was continued and finished. When nothing was continued (no stored session, a finished session with no chat message waiting, or a state that could not be read) it ends at **Ended - nothing was continued**; the line the session posted to the War Room says which. Under the `scheduled` driver, running the playbook that started the
 session again (for example `GuardianAgentLoop`) also continues an ended session, but only when a chat message is waiting that the session
 has not applied: send the message with `!guardian-chat` first (a run with no message waiting is refused, as before), and the run
 re-opens the session and applies the message. The same line is what `!guardian-chat`, the Reply button, the Resume

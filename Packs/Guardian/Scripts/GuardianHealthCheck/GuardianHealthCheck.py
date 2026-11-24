@@ -3508,10 +3508,15 @@ GUARDIAN_HC_PROBLEMS = {
         "A Guardian Job is not on the server (Jobs are not created by a pack upload alone).",
         "Create the Jobs as the install guide describes (scripts/deploy_jobs.py, or by hand from the Jobs folder)."),
     "audit_large": (
-        "The shared audit List has grown large. Only GuardianHousekeeping trims it, and it has not (the Job is disabled, "
-        "failing or not scheduled on this tenant).",
+        "The shared audit List has grown large, and this check did not find the GuardianHousekeeping Job enabled (it is disabled, "
+        "not on the server, or the Jobs check could not tell). Only GuardianHousekeeping moves rows out of that List.",
         "Run !GuardianHousekeeping once (from the Playground or an incident's War Room), then enable the GuardianHousekeeping Job "
         "and check its last run on the Jobs page."),
+    "audit_large_housekeeping_runs": (
+        "The shared audit List is large although the GuardianHousekeeping Job is enabled: housekeeping moves a row out of it only when "
+        "the row is older than audit_retention_days (30 by default), so the rows of the last days stay.",
+        "Lower audit_retention_days in the pack's guardian_settings file and upload the List again, run !GuardianHousekeeping once, "
+        "and check in its report (the rotate_audit line) that rows were moved out."),
     "kill_switch_on": (
         "The Guardian kill switch is ON, so no run proceeds and the bridge refuses every tool call.",
         "Press Resume Agent in the SOC Agent layout when it is safe to run again."),
@@ -3829,7 +3834,7 @@ GUARDIAN_HC_TYPE_URIS = ("/incidenttype", "/incidenttypes/export")
 
 def guardian_hc_deprecated_playbook_results(section, rows):
     """A WARN for each incident type (of `rows`, the type objects of the answers) whose `playbookId` is one of the deprecated
-    playbooks, naming the playbook to use in its place."""
+    playbooks, naming the playbook to use in its place. With none, and at least one type object read (and deprecated playbooks to look for), a PASS says that it was looked at."""
     results, seen = [], set()
     for row in rows:
         playbook = row.get("playbookId")
@@ -3839,6 +3844,8 @@ def guardian_hc_deprecated_playbook_results(section, rows):
             results.append(guardian_hc_result(
                 section, "Incident type playbook", "WARN", "the incident type '{}' runs '{}', a deprecated playbook; use '{}'".format(
                     name, playbook, playbook[:-len(GUARDIAN_HC_DEPRECATED_SUFFIX)]), "deprecated_playbook"))
+    if not results and rows and GUARDIAN_HC_DEPRECATED_PLAYBOOKS:  # said only of type objects that were read
+        results.append(guardian_hc_result(section, "Incident type playbook", "PASS", "no incident type runs a deprecated playbook"))
     return results
 
 
@@ -3924,6 +3931,9 @@ def guardian_hc_jobs(section, state):
                                    "cannot be told from one on a later page".format(total, len(rows)), "unverified")]
     results = guardian_hc_compare(section, "Jobs", GUARDIAN_HC_JOBS, found, "job_missing")
     results.append(guardian_hc_housekeeping_result(section, found))
+    # what the audit List size check needs to know: True when the Job was found enabled, False when it is disabled or missing
+    housekeeping = found.get(GUARDIAN_HC_HOUSEKEEPING)
+    state["housekeeping_enabled"] = (guardian_hc_job_enabled(housekeeping) if housekeeping else False)
     return results
 
 
@@ -3963,9 +3973,28 @@ def guardian_hc_section_content(state):
     return out
 
 
+#: What each valid `session_driver` means, for the PASS line (``None``: the key is not in the List).
+GUARDIAN_HC_SESSION_DRIVER_TEXT = {
+    "loop": "session_driver is loop: a session runs as passes of the playbook 'Guardian Session Turn'",
+    "scheduled": "session_driver is scheduled: the reasoning script schedules its own turns",
+    None: "session_driver is not set: the loop driver is used"}
+
+
+def guardian_hc_run_status_fields_result(section, settings):
+    """The "Run status fields" line for the settings of the pack: a WARN when the fields are switched off, otherwise a PASS that says
+    what is in force."""
+    if settings.get("incident_fields_enabled") is False:
+        return [guardian_hc_result(section, "Run status fields", "WARN",
+                                   "incident_fields_enabled is false: no run status or heartbeat is written, so the watchdog "
+                                   "finds no session and the run status field is empty", "incident_fields_off")]
+    return [guardian_hc_result(section, "Run status fields", "PASS", "the run status and the heartbeat are written to each incident; "
+                                                                      "the hourly watchdog finds sessions by them")]
+
+
 def guardian_hc_audit_size(state):
-    """A WARN when the shared audit List is large, whether or not a housekeeping Job exists: only `GuardianHousekeeping` trims it, and a
-    Job that is disabled or failing trims nothing."""
+    """A WARN when the shared audit List is large. Only `GuardianHousekeeping` moves rows out of it, and only rows older than
+    `audit_retention_days`: with the Job found enabled (``state["housekeeping_enabled"]``, left by the Jobs check) the cause is that the
+    rows are too young; otherwise it is that the Job does not run, as far as this check can tell."""
     section = "Package content"
     entry = guardian_hc_get_list(state, "guardian_audit")
     if not entry["ok"]:
@@ -3973,8 +4002,11 @@ def guardian_hc_audit_size(state):
             if not entry["exists"] else [guardian_hc_result(section, "Audit list size", "WARN", "it could not be read: {}".format(entry["error"]), "unverified")]
     size = len((entry["text"] or "").encode("utf-8"))
     if size > GUARDIAN_HC_AUDIT_WARN_BYTES:
+        # only a Jobs check that found the Job enabled makes the cause "rows are too young to leave"; a disabled or missing Job, a
+        # Jobs check that could not tell and an edition with no Jobs keep the first cause
+        key = "audit_large_housekeeping_runs" if state.get("housekeeping_enabled") is True else "audit_large"
         return [guardian_hc_result(section, "Audit list size", "WARN", "guardian_audit holds {:,} KB (over {:,} KB)".format(
-            size // 1024, GUARDIAN_HC_AUDIT_WARN_BYTES // 1024), "audit_large")]
+            size // 1024, GUARDIAN_HC_AUDIT_WARN_BYTES // 1024), key)]
     return [guardian_hc_result(section, "Audit list size", "PASS", "guardian_audit holds {:,} KB".format(size // 1024))]
 
 
@@ -4060,10 +4092,10 @@ def guardian_hc_section_lists(state):
                 results.append(guardian_hc_result(section, "Session driver", "WARN",
                                                   "session_driver is '{}', which is neither loop nor scheduled; the loop driver is used".format(
                                                       str(driver)[:40]), "session_driver_invalid"))
-            if settings["data"].get("incident_fields_enabled") is False:
-                results.append(guardian_hc_result(section, "Run status fields", "WARN",
-                                                  "incident_fields_enabled is false: no run status or heartbeat is written, so the watchdog "
-                                                  "finds no session and the run status field is empty", "incident_fields_off"))
+            else:
+                driver_text = GUARDIAN_HC_SESSION_DRIVER_TEXT.get(str(driver).strip().lower() if "session_driver" in settings["data"] else None)
+                results.append(guardian_hc_result(section, "Session driver", "PASS", driver_text))
+            results += guardian_hc_run_status_fields_result(section, settings["data"])
         return results
     out += guardian_hc_guard(section, "Settings, policy and approvals", settings_policy)
 

@@ -1593,6 +1593,97 @@ def test_begin_that_reopens_a_stopped_session_writes_queued(ns, monkeypatch):
     assert server.run_statuses() == ["queued"]
 
 
+def reopened_state(ns, server, driver):
+    """The state a `begin` left: the List for the loop driver, the context copy for the scheduled one."""
+    if driver == "loop":
+        return ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    return [v for k, v in server.ctx_writes if k == "Guardian.Loop"][-1]
+
+
+WATCHDOG_REASON = "stalled: no heartbeat for 11 minutes"
+
+
+@pytest.mark.parametrize("driver", ["loop", "scheduled"])
+@pytest.mark.parametrize("status", ["stopped", "error", "done"])
+def test_a_re_opened_session_carries_the_reason_of_its_earlier_end_as_reopened_from_and_has_no_stall_reason(ns, monkeypatch, driver, status):
+    stored = state_of(7, status=status, stall_reason=WATCHDOG_REASON, reopened_from={"status": "error", "reason": "older", "at": "2026-01-01T00:00:00Z"})
+    server = begin_stored(ns, monkeypatch, driver, stored, [CHAT], "true")
+    state = reopened_state(ns, server, driver)
+    assert state["status"] == "running" and state["stall_reason"] is None and state["tick"] == 7
+    assert state["reopened_from"] == {"status": status, "reason": WATCHDOG_REASON, "at": HEARTBEAT}  # one record: the older one is replaced
+    if driver == "loop":
+        assert server.final_loop_write()["stall_reason"] is None and server.final_loop_write()["reopened_from"]["reason"] == WATCHDOG_REASON
+
+
+@pytest.mark.parametrize("driver", ["loop", "scheduled"])
+def test_a_re_opened_session_with_no_reason_text_records_an_empty_reason(ns, monkeypatch, driver):
+    server = begin_stored(ns, monkeypatch, driver, state_of(7, status="done"), [CHAT], "true")
+    assert reopened_state(ns, server, driver)["reopened_from"] == {"status": "done", "reason": "", "at": HEARTBEAT}
+
+
+@pytest.mark.parametrize("driver", ["loop", "scheduled"])
+def test_a_session_that_was_still_running_is_continued_with_neither_reopened_from_nor_a_cleared_reason(ns, monkeypatch, driver):
+    older = {"status": "stopped", "reason": "older", "at": "2026-01-01T00:00:00Z"}
+    server = begin_stored(ns, monkeypatch, driver, state_of(7, stall_reason="kept as it was", reopened_from=older), [], "only")
+    if driver == "loop":
+        state = reopened_state(ns, server, driver)
+        assert state["stall_reason"] == "kept as it was" and state["reopened_from"] == older
+    else:
+        assert [v for k, v in server.ctx_writes if k == "Guardian.Loop"] == []  # nothing was changed in the context copy
+
+
+@pytest.mark.parametrize("driver", ["loop", "scheduled"])
+def test_the_begin_line_says_what_was_re_opened_in_three_forms(ns, monkeypatch, driver):
+    # with the reason, with no reason text, and (no second sentence) for a session that was still running
+    cases = [(state_of(7, status="stopped", stall_reason=WATCHDOG_REASON), "only",
+              "Guardian session begun with the {} driver (resumed). It had ended stopped: {}.".format(driver, WATCHDOG_REASON)),
+             (state_of(7, status="error"), "only", "Guardian session begun with the {} driver (resumed). It had ended error.".format(driver)),
+             (state_of(7, status="running", stall_reason="x"), "only", "Guardian session begun with the {} driver (resumed).".format(driver))]
+    for stored, mode, line in cases:
+        server = begin_stored(ns, monkeypatch, driver, stored, [], mode)
+        assert line in entries(server), entries(server)
+
+
+def test_the_begin_line_of_a_new_session_and_of_a_resume_that_began_a_new_one_names_no_earlier_end(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=None)
+    run_action(ns, monkeypatch, "begin", driver="loop")
+    assert "Guardian session begun with the loop driver." in entries(server)
+    server = begin_stored(ns, monkeypatch, "loop", None, [], "true")
+    assert not any("It had ended" in line for line in entries(server))
+
+
+def test_a_pass_of_a_re_opened_session_does_not_bring_the_old_reason_back(ns, monkeypatch):
+    # the committed copy is what begin wrote: running, no reason; the pass ends the session done
+    reopened = state_of(8, status="done", stall_reason=None, reopened_from={"status": "stopped", "reason": WATCHDOG_REASON, "at": HEARTBEAT})
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(7)),
+                        committed=state_of(7, stall_reason=None, reopened_from=reopened["reopened_from"]))
+    run_turn(ns, server, monkeypatch, reopened, status_after="done")
+    stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert stored["status"] == "done" and not stored.get("stall_reason") and stored["reopened_from"]["reason"] == WATCHDOG_REASON
+    assert not server.final_loop_write().get("stall_reason")
+
+
+def test_a_re_opened_session_that_ends_error_or_stopped_later_shows_only_the_new_reason(ns, monkeypatch):
+    earlier = {"status": "stopped", "reason": WATCHDOG_REASON, "at": HEARTBEAT}
+    errored = state_of(8, status="error", stall_reason="the model call failed", reopened_from=earlier)
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(7)), committed=state_of(7, stall_reason=None, reopened_from=earlier))
+    run_turn(ns, server, monkeypatch, errored, status_after="error")
+    stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert ns["guardian_turn_ended_line"](stored) == "Guardian session ended with status error: the model call failed"
+    # a stop that came in during the pass: its reason is the committed one, not the earlier end's
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(7)),
+                        committed={"status": "stopped", "stall_reason": "stopped by dana: wrong case", "session_token": "tok-1"})
+    run_turn(ns, server, monkeypatch, state_of(8, stall_reason=None, reopened_from=earlier))
+    stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert ns["guardian_turn_ended_line"](stored) == "Guardian session ended with status stopped: stopped by dana: wrong case"
+    # a stop with no reason text does not bring the old one back either
+    server = FakeServer(monkeypatch, context_loop=None, list_text=owned(ns, state_of(7)),
+                        committed={"status": "stopped", "stall_reason": None, "session_token": "tok-1"})
+    run_turn(ns, server, monkeypatch, state_of(8, stall_reason=None, reopened_from=earlier))
+    stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert ns["guardian_turn_ended_line"](stored) == "Guardian session ended with status stopped: no reason recorded"
+
+
 def test_a_begin_that_fails_writes_no_status(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=state_of(3), list_text="x", list_write_fails=True)
     run_action(ns, monkeypatch, "begin")

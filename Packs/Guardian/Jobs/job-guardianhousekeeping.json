@@ -2,7 +2,7 @@
     "id": "GuardianHousekeeping",
     "version": -1,
     "name": "GuardianHousekeeping",
-    "details": "Hourly maintenance: consolidates per-incident audit ledgers, rotates guardian_audit, reaps stale pending approvals and expired memory, and runs the stalled-run watchdog, which re-arms or stops a Guardian Agent Run whose loop stopped scheduling itself. Runs a playbook that calls !GuardianHousekeeping.",
+    "details": "Hourly maintenance: consolidates per-incident audit ledgers, rotates guardian_audit, reaps stale pending approvals and expired memory, and runs the stalled-run watchdog, which marks a Guardian session with no heartbeat as stalled and closes it, wakes a waiting session whose approval was resolved, whose wait is over, that has a stop waiting for it, or that waits for an analyst whose answer has come, and deletes the session state Lists of closed incidents. Runs a playbook that calls !GuardianHousekeeping.",
     "type": "Unclassified",
     "playbookId": "GuardianHousekeeping",
     "labels": [

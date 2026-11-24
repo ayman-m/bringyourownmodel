@@ -1392,13 +1392,30 @@ def test_a_search_that_could_not_be_trusted_still_checks_the_classes(tenant):
     assert rows["Layouts"]["status"] == "PASS"  # not skipped: whether the edition has layouts is not known
 
 
-def test_a_large_audit_list_is_a_warn_that_names_the_manual_run(tenant):
+def test_a_large_audit_list_is_a_warn_with_the_cause_the_jobs_check_allows(tenant):
     tenant.lists["guardian_audit"] = json.dumps([{"ts": "2026-10-01T00:00:00Z", "action": "x" * 200}] * 1500)
-    for state in ("enabled", "disabled"):                 # a Job that is disabled or failing trims nothing, so the size is what counts
+    for state, key in (("enabled", "audit_large_housekeeping_runs"), ("disabled", "audit_large")):
         tenant.jobs["GuardianHousekeeping"] = state
         rows = by_name(run({})[0])
-        assert rows["Audit list size"]["status"] == "WARN" and rows["Audit list size"]["problem"] == "audit_large", state
+        assert rows["Audit list size"]["status"] == "WARN" and rows["Audit list size"]["problem"] == key, state
     assert "GuardianHousekeeping" in hc.GUARDIAN_HC_PROBLEMS["audit_large"][1]
+    # the Job is not on the server, or the server does not say whether it is enabled: only the first cause is known to be true
+    del tenant.jobs["GuardianHousekeeping"]
+    assert by_name(run({})[0])["Audit list size"]["problem"] == "audit_large"
+    tenant.jobs["GuardianHousekeeping"] = "enabled"
+    tenant.post_errors["/jobs/search"] = "boom"
+    row = by_name(run({})[0])["Audit list size"]
+    assert row["status"] == "WARN" and row["problem"] == "audit_large"
+
+
+def test_the_two_audit_causes_say_only_what_the_check_knows_and_the_fix_names_the_setting(tenant):
+    jobs_off, jobs_on = hc.GUARDIAN_HC_PROBLEMS["audit_large"], hc.GUARDIAN_HC_PROBLEMS["audit_large_housekeeping_runs"]
+    assert "is disabled, failing or not scheduled" not in jobs_off[0] and "did not find the GuardianHousekeeping Job enabled" in jobs_off[0]
+    assert "although the GuardianHousekeeping Job is enabled" in jobs_on[0] and "older than audit_retention_days (30 by default)" in jobs_on[0]
+    assert "audit_retention_days" in jobs_on[1] and "guardian_settings" in jobs_on[1] and "!GuardianHousekeeping" in jobs_on[1] and "rotate_audit" in jobs_on[1]
+    assert "slow" not in (jobs_on[0] + jobs_off[0]).lower()
+    tenant.lists["guardian_audit"] = json.dumps([{"ts": "2026-10-01T00:00:00Z", "action": "x" * 200}] * 1500)
+    make_problem_keys_known(run({})[0])
     tenant.lists["guardian_audit"] = "[]"
     assert by_name(run({})[0])["Audit list size"]["status"] == "PASS"
     del tenant.lists["guardian_audit"]
@@ -1507,8 +1524,19 @@ def test_the_settings_must_carry_the_wait_time_of_a_question(tenant):
     assert row["status"] == "FAIL" and "awaiting_minutes" in row["detail"]
 
 
+def test_run_status_fields_that_are_in_force_are_a_pass_that_says_what_they_do(tenant):
+    for value in (True, None):  # on, and a List that does not say (the fields are on unless the List switches them off)
+        data = json.loads(tenant.lists["guardian_settings"])
+        data.pop("incident_fields_enabled", None)
+        if value is not None:
+            data["incident_fields_enabled"] = value
+        tenant.lists["guardian_settings"] = json.dumps(data)
+        row = by_name(run({})[0])["Run status fields"]
+        assert row["status"] == "PASS" and row["detail"] == ("the run status and the heartbeat are written to each issue; "
+                                                            "the hourly watchdog finds sessions by them")
+
+
 def test_issue_fields_that_are_switched_off_are_a_warn_that_names_the_consequence(tenant):
-    assert "Run status fields" not in by_name(run({})[0])
     _settings_with(tenant, incident_fields_enabled=False)
     row = by_name(run({})[0])["Run status fields"]
     assert row["status"] == "WARN" and row["problem"] == "incident_fields_off"
@@ -1521,4 +1549,5 @@ def test_issue_fields_that_are_switched_off_are_a_warn_that_names_the_consequenc
 
 def test_this_edition_has_no_deprecated_playbooks_to_warn_about(tenant):
     assert hc.GUARDIAN_HC_DEPRECATED_PLAYBOOKS == ()
-    assert "Session driver" not in by_name(run({})[0])
+    rows = by_name(run({})[0])
+    assert "Session driver" not in rows and "Incident type playbook" not in rows  # one driver here; no deprecated names to look for

@@ -570,13 +570,30 @@ def test_an_answer_in_an_unknown_shape_is_a_warn(tenant):
     assert results["Automations"]["status"] == "WARN" and results["Lists"]["status"] == "WARN" and results["Incident fields"]["status"] == "WARN"
 
 
-def test_a_large_audit_list_is_a_warn_whether_or_not_housekeeping_is_enabled(tenant):
+def test_a_large_audit_list_is_a_warn_with_the_cause_the_jobs_check_allows(tenant):
     tenant.lists["guardian_audit"] = json.dumps([{"ts": "2026-10-01T00:00:00Z", "action": "x" * 200}] * 1500)
-    for state in ("enabled", "disabled"):
+    for state, key in (("enabled", "audit_large_housekeeping_runs"), ("disabled", "audit_large")):
         tenant.jobs["GuardianHousekeeping"] = state
         row = by_name(run({})[0])["Audit list size"]
-        assert row["status"] == "WARN" and row["problem"] == "audit_large", state
+        assert row["status"] == "WARN" and row["problem"] == key, state
     assert "GuardianHousekeeping" in hc.GUARDIAN_HC_PROBLEMS["audit_large"][1]
+    # the Job is not on the server, or the server does not say whether it is enabled: only the first cause is known to be true
+    del tenant.jobs["GuardianHousekeeping"]
+    assert by_name(run({})[0])["Audit list size"]["problem"] == "audit_large"
+    tenant.jobs["GuardianHousekeeping"] = "enabled"
+    tenant.post_errors["/jobs/search"] = "boom"
+    row = by_name(run({})[0])["Audit list size"]
+    assert row["status"] == "WARN" and row["problem"] == "audit_large"
+
+
+def test_the_two_audit_causes_say_only_what_the_check_knows_and_the_fix_names_the_setting(tenant):
+    jobs_off, jobs_on = hc.GUARDIAN_HC_PROBLEMS["audit_large"], hc.GUARDIAN_HC_PROBLEMS["audit_large_housekeeping_runs"]
+    assert "is disabled, failing or not scheduled" not in jobs_off[0] and "did not find the GuardianHousekeeping Job enabled" in jobs_off[0]
+    assert "although the GuardianHousekeeping Job is enabled" in jobs_on[0] and "older than audit_retention_days (30 by default)" in jobs_on[0]
+    assert "audit_retention_days" in jobs_on[1] and "guardian_settings" in jobs_on[1] and "!GuardianHousekeeping" in jobs_on[1] and "rotate_audit" in jobs_on[1]
+    assert "slow" not in (jobs_on[0] + jobs_off[0]).lower()
+    tenant.lists["guardian_audit"] = json.dumps([{"ts": "2026-10-01T00:00:00Z", "action": "x" * 200}] * 1500)
+    make_problem_keys_known(run({})[0])
     tenant.lists["guardian_audit"] = "[]"
     assert by_name(run({})[0])["Audit list size"]["status"] == "PASS"
     del tenant.lists["guardian_audit"]
@@ -1381,8 +1398,19 @@ def test_the_settings_must_carry_the_wait_time_of_a_question(tenant):
     assert row["status"] == "FAIL" and "awaiting_minutes" in row["detail"]
 
 
+def test_run_status_fields_that_are_in_force_are_a_pass_that_says_what_they_do(tenant):
+    for value in (True, None):  # on, and a List that does not say (the fields are on unless the List switches them off)
+        data = json.loads(tenant.lists["guardian_settings"])
+        data.pop("incident_fields_enabled", None)
+        if value is not None:
+            data["incident_fields_enabled"] = value
+        tenant.lists["guardian_settings"] = json.dumps(data)
+        row = by_name(run({})[0])["Run status fields"]
+        assert row["status"] == "PASS" and row["detail"] == ("the run status and the heartbeat are written to each incident; "
+                                                            "the hourly watchdog finds sessions by them")
+
+
 def test_issue_fields_that_are_switched_off_are_a_warn_that_names_the_consequence(tenant):
-    assert "Run status fields" not in by_name(run({})[0])
     _settings_with(tenant, incident_fields_enabled=False)
     row = by_name(run({})[0])["Run status fields"]
     assert row["status"] == "WARN" and row["problem"] == "incident_fields_off"
@@ -1400,9 +1428,20 @@ def test_the_state_lists_of_sessions_are_not_unknown_lists(tenant):
 
 
 @pytest.mark.parametrize("value", ["loop", "scheduled", "LOOP"])
-def test_a_valid_session_driver_is_not_a_warn(tenant, value):
+def test_a_valid_session_driver_is_a_pass_that_says_what_it_means(tenant, value):
     _settings_with(tenant, session_driver=value)
-    assert "Session driver" not in by_name(run({})[0])
+    row = by_name(run({})[0])["Session driver"]
+    expected = {"loop": "session_driver is loop: a session runs as passes of the playbook 'Guardian Session Turn'",
+                "scheduled": "session_driver is scheduled: the reasoning script schedules its own turns"}[value.lower()]
+    assert row["status"] == "PASS" and row["detail"] == expected
+
+
+def test_a_settings_list_without_a_session_driver_says_that_the_loop_driver_is_used(tenant):
+    data = json.loads(tenant.lists["guardian_settings"])
+    del data["session_driver"]
+    tenant.lists["guardian_settings"] = json.dumps(data)
+    row = by_name(run({})[0])["Session driver"]
+    assert row["status"] == "PASS" and row["detail"] == "session_driver is not set: the loop driver is used"
 
 
 @pytest.mark.parametrize("value", ["turbo", "", "polling"])
@@ -1437,7 +1476,23 @@ def test_an_incident_type_that_runs_a_deprecated_playbook_is_a_warn_naming_the_r
 
 def test_all_eleven_deprecated_playbooks_are_known_and_the_current_ones_are_not_a_warn(tenant):
     assert len(hc.GUARDIAN_HC_DEPRECATED_PLAYBOOKS) == 11
-    assert _types_running(tenant, Phishing="GuardianTriageOther", Hunt="Guardian Session", Other="Some Other Playbook", Plain=None) == []
+    rows = _types_running(tenant, Phishing="GuardianTriageOther", Hunt="Guardian Session", Other="Some Other Playbook", Plain=None)
+    assert [(r["status"], r["detail"]) for r in rows] == [("PASS", "no incident type runs a deprecated playbook")]
+
+
+def test_the_incident_type_playbook_pass_is_not_printed_when_names_were_read_but_no_type_object(tenant):
+    # a shape in which the names parse (a list of plain names) but no type object with a playbook is there to look at
+    tenant.get_override["/incidenttype"] = list(tenant.types)
+    tenant.get_override["/incidenttypes/export"] = list(tenant.types)
+    rows = run({})[0]
+    assert by_name(rows)["Incident types"]["status"] == "PASS"
+    assert [r for r in rows if r["name"] == "Incident type playbook"] == []
+
+
+def test_the_incident_type_playbook_pass_is_not_printed_when_the_types_could_not_be_read(tenant):
+    tenant.get_errors["/incidenttype"] = "boom"
+    tenant.get_errors["/incidenttypes/export"] = "boom"
+    assert [r for r in run({})[0] if r["name"] == "Incident type playbook"] == []
 
 
 def test_a_type_listed_by_both_urls_is_named_once(tenant):

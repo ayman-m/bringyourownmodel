@@ -100,6 +100,7 @@ A tenant that works, with an extra automation, a routed model that is not in the
 ## 2. Lists valid
 - PASS JSON control lists: 16 of 16 parse and are the lists' own content
 - PASS Settings, policy and approvals: settings, policy, preapproved, allowlist and denylist have their required keys
+- PASS Run status fields: the run status and the heartbeat are written to each issue; the hourly watchdog finds sessions by them
 - PASS Allowlist against denylist: 64 allowed commands, none of them on the denylist
 - PASS Skills index and routes: 11 skills indexed, each with its List; every route names an enabled skill
 - WARN Routing models in the catalogue: not in guardian_model_catalog (their limits will be guessed): my-finetune-v2

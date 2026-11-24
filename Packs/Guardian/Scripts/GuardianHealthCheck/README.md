@@ -88,6 +88,7 @@ A tenant that works, with an extra automation and a routed model that is not in 
 - PASS Lists: all 20 present
 - PASS Incident fields: all 15 present
 - PASS Incident types: all 2 present
+- PASS Incident type playbook: no incident type runs a deprecated playbook
 - PASS Layouts: all 2 present
 - PASS Jobs: all 6 present
 - PASS Jobs enabled: GuardianHousekeeping is enabled
@@ -96,6 +97,8 @@ A tenant that works, with an extra automation and a routed model that is not in 
 ## 2. Lists valid
 - PASS JSON control lists: 15 of 15 parse and are the lists' own content
 - PASS Settings, policy and approvals: settings, policy, preapproved, allowlist and denylist have their required keys
+- PASS Session driver: session_driver is loop: a session runs as passes of the playbook 'Guardian Session Turn'
+- PASS Run status fields: the run status and the heartbeat are written to each incident; the hourly watchdog finds sessions by them
 - PASS Allowlist against denylist: 34 allowed commands, none of them on the denylist
 - PASS Skills index and routes: 5 skills indexed, each with its List; every route names an enabled skill
 - WARN Routing models in the catalogue: not in guardian_model_catalog (their limits will be guessed): my-finetune-v2

@@ -56,6 +56,9 @@ INVESTIGATE_PLAYBOOK = "Guardian Investigate This Incident"
 RESUME_PLAYBOOK = "Guardian Resume Session"
 #: The prompt of a resumed session. A session that exists ignores a prompt, and the argument must not be empty.
 RESUME_PROMPT = "(continue the stored session)"
+#: The condition and the title of the resume playbook that tell a continued session from one that never began.
+CONTINUED_ID = "7"
+NOT_CONTINUED_ID = "92"
 MAIN = "GuardianTriageAndInvestigateIncident"
 TYPES = ["GuardianTriageDataExposure", "GuardianTriageEndpointThreat", "GuardianTriageIdentityThreat", "GuardianTriageNetworkThreat",
          "GuardianTriageOther", "GuardianTriagePhishing", "GuardianTriageVulnerability"]
@@ -483,12 +486,23 @@ def build_resume_playbook(source: dict, name: str = RESUME_PLAYBOOK, description
                                       "transcript (a session that was stopped or ended in error is re-opened; a session that ended done "
                                       "is re-opened only when it has a chat message it has not applied yet). With no stored session, or a "
                                       "finished one and no message, nothing starts: the session does not begin and the next task says "
-                                      "so. The prompt is ignored when a session exists; it is a placeholder because the argument must "
-                                      "not be empty." % SESSION_PLAYBOOK,
+                                      "so (the next task, 'Was a session continued?', tells the two apart: it reads Guardian.Session.ok, "
+                                      "which this run's begin task wrote). The prompt is ignored when a session exists; it is a "
+                                      "placeholder because the argument must not be empty." % SESSION_PLAYBOOK,
                        "playbookName": SESSION_PLAYBOOK, "type": "playbook", "iscommand": False, "brand": ""},
-              "nexttasks": {"#none#": ["5"]},
+              "nexttasks": {"#none#": [CONTINUED_ID]},
               "scriptarguments": {"prompt": {"simple": RESUME_PROMPT}, "scope_to_incident": {"simple": "true"}, "resume": {"simple": "only"}},
               "separatecontext": False, "continueonerror": True, "continueonerrortype": "continue", "view": ""},
+        CONTINUED_ID: _condition_task(
+            CONTINUED_ID, "Was a session continued?",
+            "Continues to the check of the session's status only when this run's begin task said that the session was taken up "
+            "(Guardian.Session.ok is true). Otherwise nothing was continued, and Guardian.Loop still holds whatever an earlier session "
+            "left there, which must not be read as the result of this run.",
+            [("continued", "Guardian.Session.ok", "true", "5")], NOT_CONTINUED_ID),
+        NOT_CONTINUED_ID: _title(
+            NOT_CONTINUED_ID, "Ended - nothing was continued",
+            "There is no stored session on this incident, or the stored session has finished and no chat message is waiting for it, "
+            "or its state could not be read. The line the session posted to the War Room says which. No model call was made."),
         "5": _status_check("5", "6", "91"),
         "91": _title("91", "Ended - the session did not finish",
                      "The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the session."),
@@ -533,7 +547,8 @@ RESUME_DESCRIPTION = (
     "Continues the Guardian session that is stored for THIS incident, with its transcript: checks the kill switch, then runs '%s' with "
     "resume=only and ends at a task that says whether the session finished. It clears nothing, so the stored session is what runs. A "
     "session that was stopped or ended in error is re-opened; a session that ended done is re-opened only when it has a chat message "
-    "(!guardian-chat) that it has not applied yet, and without one, or with no stored session, nothing starts. It never starts a new "
+    "(!guardian-chat) that it has not applied yet, and without one, or with no stored session, nothing starts and the playbook ends at "
+    "'Ended - nothing was continued' (not at 'Done', which means a session that was continued and finished). It never starts a new "
     "session. Start it with !setPlaybook name=\"%s\"; it replaces the playbook that is attached "
     "to the incident now. Do not start it while another Guardian session runs on the incident."
     % (SESSION_PLAYBOOK, RESUME_PLAYBOOK))

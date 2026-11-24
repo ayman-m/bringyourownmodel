@@ -5096,6 +5096,20 @@ def guardian_tick_inbox_seed_seen(loop_state, value, start_epoch):
 GUARDIAN_TICK_REOPEN_FIELDS = {"force_conclude": False, "force_conclude_reason": None, "awaiting_analyst": None, "awaiting_ticks": 0}
 
 
+def guardian_tick_reopen(loop_state):
+    """Take an ended session (done, stopped or error) back to `running`: GUARDIAN_TICK_REOPEN_FIELDS are cleared and the reason of
+    its earlier end moves out of `stall_reason`, which describes the end it has now (none yet), into `reopened_from` ({status, reason,
+    at}: one record, replaced by the next re-open, not a history). A session that is still running is not touched."""
+    if loop_state.get("status") not in GUARDIAN_TICK_FINAL_STATUSES:
+        return loop_state
+    loop_state["reopened_from"] = {"status": loop_state["status"], "reason": str(loop_state.get("stall_reason") or ""),
+                                   "at": guardian_tick_heartbeat_text()}
+    loop_state["stall_reason"] = None
+    loop_state["status"] = "running"
+    loop_state.update(GUARDIAN_TICK_REOPEN_FIELDS)
+    return loop_state
+
+
 def guardian_tick_reopen_for_chat(loop_state, inbox_value):
     """Re-open a session that has ended (done, stopped or error) when, and only when, the inbox holds a `chat` event with text that
     the session has not applied yet: its status goes back to `running` and GUARDIAN_TICK_REOPEN_FIELDS are cleared, so that the run goes on
@@ -5105,8 +5119,7 @@ def guardian_tick_reopen_for_chat(loop_state, inbox_value):
         return False
     if not any(event["kind"] == "chat" and event["text"].strip() for event in guardian_tick_inbox_unseen(loop_state, inbox_value)):
         return False
-    loop_state["status"] = "running"
-    loop_state.update(GUARDIAN_TICK_REOPEN_FIELDS)
+    guardian_tick_reopen(loop_state)
     return True
 
 

@@ -195,11 +195,37 @@ def test_the_resume_playbook_continues_the_stored_session_so_it_clears_nothing_a
     key, session = _only_session(doc)
     arguments = {name: value["simple"] for name, value in session["scriptarguments"].items()}
     assert arguments == {"prompt": "(continue the stored session)", "scope_to_incident": "true", "resume": "only"}
-    check, label, value, branches = _status_check(doc, session)
-    assert (label, value) == ("done", "done") and doc["tasks"][branches["done"][0]]["task"]["name"] == "Done"
-    assert doc["tasks"][branches["#default#"][0]]["task"]["name"] == "Ended - the session did not finish"
+    # the session task leads to "Was a session continued?" (this run's Guardian.Session.ok), and only that leads to the status check
+    (ask,) = session["nexttasks"]["#none#"]
+    continued = doc["tasks"][ask]
+    assert continued["task"]["name"] == "Was a session continued?" and continued["type"] == "condition"
+    (branch,) = continued["conditions"]
+    (group,) = branch["condition"]
+    (test,) = group
+    assert test["operator"] == "isEqualString" and test["left"] == {"value": {"simple": "Guardian.Session.ok"}, "iscontext": True}
+    assert test["right"]["value"]["simple"] == "true" and continued["nexttasks"]["continued"] == ["5"]
+    not_continued = doc["tasks"][continued["nexttasks"]["#default#"][0]]
+    assert not_continued["type"] == "title" and not_continued["task"]["name"] == "Ended - nothing was continued"
+    assert not not_continued.get("nexttasks") and "No model call was made" in not_continued["task"]["description"]
+    check = doc["tasks"]["5"]
+    assert check["task"]["name"] == "Did the session finish?" and (check["conditions"][0]["label"], check["nexttasks"]["done"]) == ("done", ["6"])
+    assert doc["tasks"]["6"]["task"]["name"] == "Done"
+    assert doc["tasks"][check["nexttasks"]["#default#"][0]]["task"]["name"] == "Ended - the session did not finish"
     # the kill switch is checked first, as in the playbook that starts an investigation by hand
     assert doc["tasks"][doc["tasks"]["0"]["nexttasks"]["#none#"][0]]["task"]["script"] == "GuardianKillSwitchCheck"
+
+
+def test_the_resume_playbook_keeps_the_ids_of_the_tasks_that_existed_before_the_continued_check_and_has_two_branches_after_it():
+    doc = _playbook("GuardianResumeSession")
+    before = {"0": "325d3581-a6f4-56df-8682-b8f1d095983f", "1": "d3dade19-dc58-5f11-8d54-699794dce9e6",
+              "2": "2417a329-8a64-55d0-b8f6-6ae75d932840", "4": "66faf505-9e0d-5b43-92ac-c8bb1e738bd0",
+              "5": "38f8e697-2a7b-5a65-87ea-a8178af2e779", "6": "1e4fde17-3133-5901-bc4d-4884ffeb2378",
+              "90": "843313de-efab-52a9-9bf4-b8fea9533505", "91": "ef36b35b-2680-573e-9024-04f9eac3a92b"}
+    assert {key: doc["tasks"][key]["taskid"] for key in before} == before
+    assert sorted(doc["tasks"], key=int) == ["0", "1", "2", "4", "5", "6", "7", "90", "91", "92"]
+    places = [tuple(json.loads(task["view"])["position"].values()) for task in doc["tasks"].values()]
+    assert len(set(places)) == len(places)  # laid out by the generator: no two tasks share a place
+    assert doc["tasks"]["7"]["nexttasks"] == {"continued": ["5"], "#default#": ["92"]}
 
 
 def test_the_resume_playbook_has_task_ids_that_no_other_playbook_uses():
@@ -274,3 +300,14 @@ def test_the_exit_conditions_of_the_session_loop_are_the_four_listed_here():
     assert [(c["left"]["value"]["simple"], c["operator"], c["right"]["value"]["simple"], c["ignorecase"]) for c in group] == [
         ("Guardian.Loop.status", "isEqualString", "done", True), ("Guardian.Loop.status", "isEqualString", "stopped", True),
         ("Guardian.Loop.status", "isEqualString", "error", True), ("Guardian.Loop.step.continue", "isEqualString", "false", True)]
+
+
+def test_the_housekeeping_texts_say_what_the_watchdog_does_now_and_not_that_it_re_arms_anything():
+    job_text = json.loads((PACK / "Jobs" / "job-guardianhousekeeping.json").read_text())["details"]
+    task_text = _playbook("GuardianHousekeeping")["tasks"]["1"]["task"]["description"]
+    for text in (job_text, task_text):
+        assert "re-arm" not in text and "stopped scheduling itself" not in text and "reap stuck" not in text
+        assert "session with no heartbeat as stalled and closes it" in text
+        assert ("wakes a waiting session whose approval was resolved, whose wait is over, that has a stop waiting for it, "
+                "or that waits for an analyst whose answer has come") in " ".join(text.split())
+        assert "deletes the session state Lists of closed incidents" in text

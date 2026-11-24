@@ -4989,6 +4989,20 @@ def guardian_tick_inbox_seed_seen(loop_state, value, start_epoch):
 GUARDIAN_TICK_REOPEN_FIELDS = {"force_conclude": False, "force_conclude_reason": None, "awaiting_analyst": None, "awaiting_ticks": 0}
 
 
+def guardian_tick_reopen(loop_state):
+    """Take an ended session (done, stopped or error) back to `running`: GUARDIAN_TICK_REOPEN_FIELDS are cleared and the reason of
+    its earlier end moves out of `stall_reason`, which describes the end it has now (none yet), into `reopened_from` ({status, reason,
+    at}: one record, replaced by the next re-open, not a history). A session that is still running is not touched."""
+    if loop_state.get("status") not in GUARDIAN_TICK_FINAL_STATUSES:
+        return loop_state
+    loop_state["reopened_from"] = {"status": loop_state["status"], "reason": str(loop_state.get("stall_reason") or ""),
+                                   "at": guardian_tick_heartbeat_text()}
+    loop_state["stall_reason"] = None
+    loop_state["status"] = "running"
+    loop_state.update(GUARDIAN_TICK_REOPEN_FIELDS)
+    return loop_state
+
+
 def guardian_tick_reopen_for_chat(loop_state, inbox_value):
     """Re-open a session that has ended (done, stopped or error) when, and only when, the inbox holds a `chat` event with text that
     the session has not applied yet: its status goes back to `running` and GUARDIAN_TICK_REOPEN_FIELDS are cleared, so that the run goes on
@@ -4998,8 +5012,7 @@ def guardian_tick_reopen_for_chat(loop_state, inbox_value):
         return False
     if not any(event["kind"] == "chat" and event["text"].strip() for event in guardian_tick_inbox_unseen(loop_state, inbox_value)):
         return False
-    loop_state["status"] = "running"
-    loop_state.update(GUARDIAN_TICK_REOPEN_FIELDS)
+    guardian_tick_reopen(loop_state)
     return True
 
 
@@ -9664,9 +9677,6 @@ GUARDIAN_TURN_DEFAULT_DRIVER = "loop"
 #: before the loop would: a loop that reaches its `max` ends the playbook as failed.
 GUARDIAN_TURN_DEFAULT_LOOP_MAX = 100
 GUARDIAN_TURN_LOOP_MAX_MARGIN = 50
-#: Guardian.Loop fields cleared when a stopped or errored session is taken up again (the fields GuardianChatCommand clears when
-#: it re-opens one); `pending` is kept, so that an approval that came in meanwhile is still run.
-GUARDIAN_TURN_REOPEN_FIELDS = {"force_conclude": False, "force_conclude_reason": None, "awaiting_analyst": None, "awaiting_ticks": 0}
 GUARDIAN_TURN_PUBLISH_ATTEMPTS = 3
 GUARDIAN_TURN_PUBLISH_PAUSE_SECONDS = 5
 #: The tick's own functions, captured before this script re-points the names.
@@ -10096,7 +10106,8 @@ def guardian_turn_resume_state(state, mode):
     (``(None, None)``) for ``"true"`` and a refusal for ``"only"``, which never starts one. A session that has ended (done, stopped or error) is re-opened (status running, the
     re-open fields cleared, the turn count kept, `pending` kept) when the inbox holds a chat message that it has not applied yet. Without
     one, ``"true"`` leaves it as it is (so a session that `!guardian-stop`, the watchdog, the kill switch or an error ended is not
-    revived by running its playbook again), and ``"only"`` re-opens a stopped or errored one and refuses a done one. The state is a copy."""
+    revived by running its playbook again), and ``"only"`` re-opens a stopped or errored one and refuses a done one. The state is a copy.
+    A re-opened session carries `reopened_from` and no `stall_reason` (see guardian_tick_reopen); one that was only continued is untouched."""
     if not isinstance(state, dict) or not state.get("status") or not state.get("messages"):
         # a state with no transcript (a session stopped or stalled before its first pass, or whose first turn was killed twice) holds
         # nothing to continue: the tick would build a new session from the prompt argument, which a resume does not have
@@ -10106,12 +10117,23 @@ def guardian_turn_resume_state(state, mode):
     if status not in GUARDIAN_TURN_FINAL_STATUSES:
         return state, None
     if guardian_turn_unapplied_chat(state) or (mode == "only" and status in ("stopped", "error")):
-        state["status"] = "running"
-        state.update(GUARDIAN_TURN_REOPEN_FIELDS)
+        guardian_tick_reopen(state)
         return state, None
     if mode == "only":
         return None, GUARDIAN_TURN_FINISHED_REASON
     return state, None
+
+
+def guardian_turn_reopened_note(before, after):
+    """The sentence `begin` adds when the session it took up had ended: ``" It had ended stopped: <reason>."`` (only ``" It had ended
+    <status>."`` with no reason text). Empty for a session that was running, or that was not re-opened. ``before`` and ``after`` are
+    the stored state as it was and as the resume left it."""
+    if (not isinstance(before, dict) or before.get("status") not in GUARDIAN_TURN_FINAL_STATUSES
+            or not isinstance(after, dict) or after.get("status") != "running" or not isinstance(after.get("reopened_from"), dict)):
+        return ""
+    old = after["reopened_from"]
+    reason = str(old.get("reason") or "").strip().rstrip(".")
+    return " It had ended {}{}.".format(old.get("status"), ": " + reason if reason else "")
 
 
 def guardian_turn_begin(args, incident_id):
@@ -10137,6 +10159,7 @@ def guardian_turn_begin(args, incident_id):
         resume = mode is not None
         begun_at = guardian_turn_now_iso()
         reopened = None
+        reopened_note = ""
         if driver == "scheduled":
             context_loop = _GUARDIAN_TURN_TICK_READ(GUARDIAN_LOOP_CONTEXT_KEY)
             if resume:
@@ -10145,6 +10168,7 @@ def guardian_turn_begin(args, incident_id):
                     return guardian_turn_begin_failed(driver, refusal, notes)
                 if resumed is not None and resumed.get("status") != context_loop.get("status"):
                     reopened = resumed
+                reopened_note = guardian_turn_reopened_note(context_loop, resumed)
             if reopened is not None:
                 # the context copy may be the loop driver's: its pass count, pass limit and token mean nothing to the scheduled tick
                 for key in ("passes", "pass_limit", "session_token", "step"):
@@ -10161,9 +10185,11 @@ def guardian_turn_begin(args, incident_id):
                 if state is None:
                     context_loop = _GUARDIAN_TURN_TICK_READ(GUARDIAN_LOOP_CONTEXT_KEY)
                     state = context_loop if isinstance(context_loop, dict) and context_loop.get("messages") else None
+                stored = state
                 state, refusal = guardian_turn_resume_state(state, mode)
                 if refusal:
                     return guardian_turn_begin_failed(driver, refusal, notes)
+                reopened_note = guardian_turn_reopened_note(stored, state)
                 if state is None:
                     notes.append("There was no session to resume: a new one begins.")
             if state is not None:
@@ -10187,7 +10213,8 @@ def guardian_turn_begin(args, incident_id):
         # a session that ends where it began (a resumed one that was done) keeps its final status; every other one is queued
         began_status = began_with.get("status") if isinstance(began_with, dict) else None
         guardian_turn_write_run_status(began_status if began_status in GUARDIAN_TURN_FINAL_STATUSES else "queued", always=True)
-        return " ".join(notes + ["Guardian session begun with the {} driver{}.".format(driver, " (resumed)" if resume else "")])
+        return " ".join(notes + ["Guardian session begun with the {} driver{}.{}".format(
+            driver, " (resumed)" if resume else "", reopened_note)])
     except Exception as ex:
         return guardian_turn_begin_failed(driver, "an error stopped it: {}".format(guardian_scrub_secrets(str(ex))[:200]), notes)
 

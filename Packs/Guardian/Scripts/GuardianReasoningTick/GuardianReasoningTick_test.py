@@ -9573,6 +9573,36 @@ def test_the_reopen_clears_the_old_fields_and_keeps_a_pending_approval():
     assert state["pending"] == {"approval_id": "a-1"} and state["tick"] == 7 and state["messages"] == ["m"]
 
 
+def test_the_reopen_moves_the_reason_of_the_earlier_end_into_reopened_from_and_clears_stall_reason(monkeypatch):
+    monkeypatch.setattr(tick, "guardian_tick_now", lambda: 1_800_000_000)
+    older = {"status": "error", "reason": "older", "at": "2026-01-01T00:00:00Z"}
+    state = {"status": "stopped", "stall_reason": "stalled: no heartbeat for 11 minutes", "reopened_from": older, "tick": 7, "messages": ["m"], "inbox_seen": []}
+    assert tick.guardian_tick_reopen_for_chat(state, [_event("c1", "chat", "hello")]) is True
+    assert state["status"] == "running" and state["stall_reason"] is None and state["tick"] == 7
+    assert state["reopened_from"] == {"status": "stopped", "reason": "stalled: no heartbeat for 11 minutes", "at": "2027-01-15T08:00:00Z"}  # replaces the older one
+    done = {"status": "done", "inbox_seen": []}
+    tick.guardian_tick_reopen_for_chat(done, [_event("c1", "chat", "hello")])
+    assert done["reopened_from"]["status"] == "done" and done["reopened_from"]["reason"] == "" and done["stall_reason"] is None
+
+
+def test_a_session_that_is_still_running_gets_neither_reopened_from_nor_a_cleared_reason(monkeypatch):
+    state = {"status": "running", "stall_reason": "kept", "inbox_seen": []}
+    assert tick.guardian_tick_reopen_for_chat(state, [_event("c1", "chat", "hello")]) is False
+    tick.guardian_tick_reopen(state)
+    assert state == {"status": "running", "stall_reason": "kept", "inbox_seen": []}
+
+
+def test_a_session_re_opened_for_a_chat_message_ends_done_without_the_reason_of_its_earlier_end(monkeypatch):
+    handlers = _first_turn_handlers([_completion(content="All done.")])
+    ctx = _install(monkeypatch, command_handlers=handlers)
+    ctx["Guardian"] = _loop_with(status="stopped", stall_reason="stalled: no heartbeat for 11 minutes", inbox_seen=["old"])
+    ctx["Guardian"]["Inbox"] = [_event("c1", "chat", "one more thing", "alice", "2026-11-23T10:00:00.000000Z")]
+    tick.guardian_reasoning_tick_run({"prompt": "x"})
+    loop = ctx["Guardian"]["Loop"]
+    assert loop["status"] == "done" and not loop.get("stall_reason")
+    assert loop["reopened_from"]["status"] == "stopped" and loop["reopened_from"]["reason"] == "stalled: no heartbeat for 11 minutes"
+
+
 def _refused(monkeypatch, state_fields, inbox, args=None):
     handlers = _first_turn_handlers([_completion(content="never asked")])
     ctx = _install(monkeypatch, command_handlers=handlers)

@@ -425,3 +425,62 @@ def test_the_verification_of_a_package_fails_on_a_shared_task_id(tmp_path, monke
     assert f"playbooks 'A' and 'B' share the taskid {ident}" in capsys.readouterr().err
     files["Playbooks/playbook-B.yml"] = _id_playbook("B", _task("0", "7f1b0c1e-0000-4000-8000-000000000021"))
     assert br.verify_zip("Guardian", "xsoar", _write(tmp_path, files, "ok.zip"), [])["Playbooks"] == 2
+
+
+def test_the_report_shows_a_path_inside_the_repository_relative_and_one_outside_it_absolute(tmp_path):
+    inside = br.ROOT / "release" / "Guardian-X.zip"
+    assert br.display_path(inside) == str(Path("release") / "Guardian-X.zip")
+    outside = tmp_path / "out" / "Guardian-X.zip"
+    assert br.display_path(outside) == str(outside) and Path(br.display_path(outside)).is_absolute()
+    # --out is joined to the repository root, so a relative value stays inside it and an absolute one replaces it
+    assert br.display_path((br.ROOT / "release").resolve() / "a.zip") == str(Path("release") / "a.zip")
+    assert (br.ROOT / str(tmp_path / "out")).resolve() == (tmp_path / "out").resolve()
+
+
+# --- the output folder is never deleted as a tree -----------------------------------------------------------------------------
+
+def test_a_missing_or_empty_output_folder_is_fine_and_the_missing_one_is_created(tmp_path):
+    assert br.out_folder_problem(tmp_path / "new") is None
+    (tmp_path / "empty").mkdir()
+    assert br.out_folder_problem(tmp_path / "empty") is None
+    br.prepare_out_folder(tmp_path / "new" / "deeper")
+    assert (tmp_path / "new" / "deeper").is_dir()
+
+
+def test_a_folder_with_old_packages_is_reused_and_only_those_files_are_deleted_one_by_one(tmp_path, monkeypatch):
+    for name in ("Guardian-XSOAR-v1.zip", "Guardian-XSOAR-v1.zip.sha256", "Guardian-Cortex-Manual-Upload-v2.zip"):
+        (tmp_path / name).write_text("old")
+    assert br.out_folder_problem(tmp_path) is None
+    monkeypatch.setattr(br.shutil, "rmtree", lambda *a, **k: pytest.fail("a folder tree must never be removed"))
+    br.prepare_out_folder(tmp_path)
+    assert tmp_path.is_dir() and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "Guardian-notes.txt", "release.zip", "Guardian-X.zip.bak"])
+def test_a_folder_with_a_foreign_file_fails_by_naming_it_before_anything_is_deleted(tmp_path, name):
+    (tmp_path / "Guardian-XSOAR-v1.zip").write_text("old")
+    (tmp_path / name).write_text("mine")
+    problem = br.out_folder_problem(tmp_path)
+    assert problem and str(tmp_path / name) in problem and "empty or a new folder" in problem
+    assert (tmp_path / "Guardian-XSOAR-v1.zip").exists() and (tmp_path / name).exists()
+
+
+def test_a_folder_with_a_sub_folder_a_link_or_a_path_that_is_a_file_fails(tmp_path):
+    (tmp_path / "Guardian-sub.zip").mkdir()  # a folder with a package's name is still a folder
+    assert str(tmp_path / "Guardian-sub.zip") in br.out_folder_problem(tmp_path)
+    (tmp_path / "Guardian-sub.zip").rmdir()
+    (tmp_path / "target.txt").write_text("x")
+    (tmp_path / "Guardian-link.zip").symlink_to(tmp_path / "target.txt")
+    assert str(tmp_path / "Guardian-link.zip") in br.out_folder_problem(tmp_path)  # a link is refused, whatever its name
+    plain = tmp_path / "plainfile"
+    plain.write_text("x")
+    assert "is not a folder" in br.out_folder_problem(plain)
+
+
+def test_the_build_checks_the_output_folder_before_it_runs_anything(tmp_path, monkeypatch, capsys):
+    (tmp_path / "keep.txt").write_text("mine")
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--out", str(tmp_path)])
+    monkeypatch.setattr(br, "run_build_steps", lambda **k: pytest.fail("the build steps ran before the folder was checked"))
+    with pytest.raises(SystemExit):
+        br.main()
+    assert "keep.txt" in capsys.readouterr().err and (tmp_path / "keep.txt").exists()

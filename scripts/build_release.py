@@ -39,6 +39,8 @@ generated file. With --skip-inject the three steps only check: nothing in the tr
 
 Usage: python3 scripts/build_release.py [--out release] [--edition xsoar|xsiam|platform|all] [--skip-inject] [--sdk PATH]
        (demisto-sdk: --sdk, else $DEMISTO_SDK, else .venv/bin/demisto-sdk, else demisto-sdk on the PATH)
+       (--out may be any folder, inside the repository or not: it must be new, empty, or hold only the Guardian-*.zip and
+        Guardian-*.zip.sha256 files an earlier build wrote, which are deleted one by one; any other entry fails the build before it starts)
 """
 from __future__ import annotations
 
@@ -561,6 +563,40 @@ def run_build_steps(check_only: bool) -> None:
             fail(f"{step} --check: generated content is out of date\n{result.stdout[-1500:]}{result.stderr[-500:]}")
 
 
+def out_folder_problem(out: Path) -> str | None:
+    """Why `out` cannot be the output folder, or None. A folder that does not exist yet is fine; so is one that holds nothing but what this
+    script writes (`Guardian-*.zip` and `Guardian-*.zip.sha256`, regular files). Anything else (a sub-folder, a link, any other file
+    name) is refused by name, because the folder is cleaned before the build and a wrong path must never lose someone's files."""
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        return f"{out} exists and is not a folder; choose an empty or a new folder with --out"
+    if not out.exists():
+        return None
+    for entry in sorted(out.iterdir(), key=lambda p: p.name):
+        mine = entry.name.startswith("Guardian-") and entry.name.endswith((".zip", ".zip.sha256"))
+        if entry.is_symlink() or not entry.is_file() or not mine:
+            return (f"{entry} in the output folder is not a package this script wrote (Guardian-*.zip or Guardian-*.zip.sha256); "
+                    "choose an empty or a new folder with --out")
+    return None
+
+
+def prepare_out_folder(out: Path) -> None:
+    """Delete the packages an earlier build left in `out` (one file at a time: no folder is ever removed) and create the folder
+    when it is missing. Call out_folder_problem first."""
+    if out.exists():
+        for entry in out.iterdir():
+            entry.unlink()
+    else:
+        out.mkdir(parents=True)
+
+
+def display_path(path: Path) -> str:
+    """The path as the report shows it: relative to the repository when it is inside it, absolute when `--out` points elsewhere."""
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--out", default="release", help="output folder (default: release)")
@@ -573,10 +609,11 @@ def main() -> None:
     patterns = forbidden_patterns()
     editions = list(EDITIONS) if args.edition == "all" else [args.edition]
 
+    problem = out_folder_problem(out)
+    if problem:
+        fail(problem)
     run_build_steps(check_only=args.skip_inject)
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
+    prepare_out_folder(out)
 
     packages = []
     summary = []
@@ -646,7 +683,7 @@ def main() -> None:
             summary.append((ed["label"], item_counts(pack_zip), sum(1 for f in manual_stage.rglob("*") if f.is_file() and f.name != "SHA256SUMS")))
 
     for bundle, digest in packages:
-        print(f"\nRelease package: {bundle.relative_to(ROOT)} ({bundle.stat().st_size / 1024:.0f} KB)")
+        print(f"\nRelease package: {display_path(bundle)} ({bundle.stat().st_size / 1024:.0f} KB)")
         print(f"sha256 {digest}")
     print("\nItems per pack (folder in the pack zip: items), and files in the manual-upload package")
     for label, counts, manual_files in summary:

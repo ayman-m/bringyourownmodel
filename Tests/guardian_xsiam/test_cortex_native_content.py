@@ -138,3 +138,12 @@ def test_the_investigation_playbook_graph_is_connected():
     for task in tasks.values():
         for targets in (task.get("nexttasks") or {}).values():
             assert all(t in tasks for t in targets)
+
+
+def test_the_housekeeping_texts_say_what_the_watchdog_does_here_and_not_that_it_re_arms_anything():
+    job_text = json.loads((PACK / "Jobs" / "job-guardianhousekeeping.json").read_text())["details"]
+    task_text = yaml.safe_load((PACK / "Playbooks" / "playbook-GuardianHousekeeping.yml").read_text())["tasks"]["1"]["task"]["description"]
+    for text in (job_text, task_text):
+        assert "re-arm" not in text and "stopped scheduling itself" not in text and "reap stuck" not in text
+        assert "session with no heartbeat as stalled and closes it" in text
+        assert "wakes" not in text and "deletes the session state" not in text  # no parked sessions and no state Lists on this edition
