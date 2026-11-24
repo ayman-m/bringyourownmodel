@@ -50,7 +50,7 @@ def main():
         return_error(result["error"])
         return
     readable = "Agent paused." if choice == "pause" else "Agent resumed."
-    return_results(CommandResults(readable_output=readable, outputs_prefix="Guardian.SocAgent.State", outputs=result, raw_response=result))
+    return_results(CommandResults(readable_output=readable, outputs_prefix="Guardian.SocAgent.State", outputs=result, raw_response=result, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

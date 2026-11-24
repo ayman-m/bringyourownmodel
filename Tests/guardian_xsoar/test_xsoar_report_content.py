@@ -87,8 +87,9 @@ def test_no_other_playbook_builds_a_report():
     for path in PLAYBOOKS.glob("playbook-*.yml"):
         doc = yaml.safe_load(path.read_text())
         count = sum(1 for t in doc["tasks"].values() if t["task"].get("script") == "GuardianReportBuild")
-        # the no-scheduling copy of the parent playbook is the parent with a different session task: it builds the report too
-        assert count == (1 if doc["name"] in (LOOP, PARENT, PARENT + " (no scheduling)") else 0), doc["name"]
+        # the no-scheduling copy of the parent playbook is the parent with a different session task: it builds the report too, and the
+        # hand-run investigation builds it after its session, as the parent does after its investigation
+        assert count == (1 if doc["name"] in (LOOP, PARENT, PARENT + " (no scheduling)", "Guardian Investigate This Incident") else 0), doc["name"]
 
 
 # --- the script, its Lists and the settings --------------------------------------------------------------------------
@@ -109,7 +110,7 @@ def test_the_script_is_well_formed():
     assert doc["dockerimage"].startswith("demisto/python3:") and doc["fromversion"] == "6.10.0"
     assert {o["contextPath"] for o in doc["outputs"]} == {"Guardian.Report." + k for k in (
         "v", "run_id", "tick", "fingerprint", "generated_at", "model", "calls", "tokens", "cost_usd", "seconds", "report", "refs", "errors",
-        "attack_corrections", "timeline_from_alert", "verdict_techniques")}
+        "attack_corrections", "timeline_from_alert", "verdict_techniques", "war_room_note")}
     assert (folder / "README.md").exists() and (folder / "GuardianReportBuild_test.py").exists()
     source = (folder / "GuardianReportBuild.py").read_text()
     assert source.count("# <GUARDIAN_COMMON_INJECT>") == 1 and source.count("# </GUARDIAN_COMMON>") == 1
@@ -222,3 +223,9 @@ def test_the_two_wrapper_scripts_are_listed_in_the_health_check_and_ship_in_both
         assert '"{}"'.format(name) in source
         assert yaml.safe_load((SCRIPTS / name / (name + ".yml")).read_text())["tags"] == ["dynamic-section"]
         assert (ROOT / "Packs" / "GuardianXSIAM" / "Scripts" / name).is_dir()
+
+
+def test_the_settings_list_carries_the_note_switch_with_its_comment():
+    settings = _data("guardian_settings")
+    assert settings["report_note_enabled"] is True and "guardian-report" in settings["_comment_report_note_enabled"]
+    assert settings["report_enabled"] is True  # the two switches are independent

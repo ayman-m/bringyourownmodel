@@ -2379,6 +2379,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3723,8 +3724,8 @@ GUARDIAN_EVIDENCE_ENRICH_HEAD = "\n\n## enrichment: "
 GUARDIAN_EVIDENCE_ENRICH_MAX_PATHS = 12
 GUARDIAN_EVIDENCE_ENRICH_PATH_PATTERN = r"[A-Za-z][A-Za-z0-9_\-]{0,60}(\.[A-Za-z0-9_\-]{1,60}){0,8}"
 #: Inside the Guardian namespace only these roots may be appended (the run's control state, the prompt and the packet
-#: itself are not enrichment).
-GUARDIAN_EVIDENCE_ENRICH_GUARDIAN_ROOTS = ("Guardian.Enrich", "Guardian.Triage")
+#: itself are not enrichment). `Guardian.LookupData` is what the run's own lookups returned (see GuardianLookup).
+GUARDIAN_EVIDENCE_ENRICH_GUARDIAN_ROOTS = ("Guardian.Enrich", "Guardian.Triage", "Guardian.LookupData")
 
 
 def guardian_evidence_enrich_path_ok(path):
@@ -3763,6 +3764,31 @@ def guardian_evidence_context_get(context, path):
         if not nodes:
             return None
     return nodes[0] if len(nodes) == 1 else nodes
+
+
+def guardian_evidence_join_lookup_data(value, whole=True):
+    """What the lookups of this run left at `Guardian.LookupData` (``{command: data}``, ``whole``) or at one
+    `Guardian.LookupData.<command>`, as one dict per command. A lookup writes its own result into the context of its entry, so a command that was looked up twice holds a list
+    of two dicts (the server appends when a path is written twice): they are joined here, a key that both hold becomes the lists
+    joined, or a list of the two values (two dicts under one key are never merged field by field: two vendors' `DBotScore` for one
+    indicator must both survive), and anything that is not a dict is left out. The commands come in name order, so the packet does not depend on which of the side by
+    side lookups of a playbook finished first. ``None`` when nothing is left."""
+    def join(item):
+        parts = [part for part in (item if isinstance(item, list) else [item]) if isinstance(part, dict)]
+        merged = {}
+        for part in parts:
+            for key, entry in part.items():
+                if key not in merged:
+                    merged[key] = list(entry) if isinstance(entry, list) else dict(entry) if isinstance(entry, dict) else entry
+                elif isinstance(merged[key], list) and isinstance(entry, list):
+                    merged[key].extend(entry)
+                else:
+                    merged[key] = (merged[key] if isinstance(merged[key], list) else [merged[key]]) + (entry if isinstance(entry, list) else [entry])
+        return merged
+    if whole and isinstance(value, dict):
+        joined = {command: join(value[command]) for command in sorted(value)}
+        return {command: data for command, data in joined.items() if data} or None
+    return join(value) or None
 
 
 def guardian_evidence_split_rendered(rendered):
@@ -3828,6 +3854,8 @@ def guardian_evidence_append(packet, context, paths, params=None, now=None):
     values = {}
     for path in wanted:
         value = guardian_evidence_context_get(context, path)
+        if path == "Guardian.LookupData" or path.startswith("Guardian.LookupData."):
+            value = guardian_evidence_join_lookup_data(value, whole=path == "Guardian.LookupData")
         if value in (None, "", [], {}) or guardian_evidence_compact(value) is None:
             report["missing"].append(path)
             bullets.append("enrichment:{} (context): nothing in context at this path".format(path))
@@ -3889,7 +3917,7 @@ def guardian_evidence_append_main(args):
         lines.append("Not allowed or too many, skipped: {}.".format(", ".join(report["rejected"])))
     summary = {k: v for k, v in updated.items() if k != "rendered"}
     return_results(CommandResults(readable_output="\n".join(lines), outputs_prefix=GUARDIAN_EVIDENCE_CONTEXT_PATH,
-                                  outputs_key_field="incident_id", outputs=summary, raw_response=summary))
+                                  outputs_key_field="incident_id", outputs=summary, raw_response=summary, ignore_auto_extract=True))
 
 
 def main():
@@ -3923,7 +3951,7 @@ def main():
             outputs_prefix=GUARDIAN_EVIDENCE_CONTEXT_PATH,
             outputs_key_field="incident_id",
             outputs={k: v for k, v in packet.items() if k != "rendered"},
-            raw_response={k: v for k, v in packet.items() if k != "rendered"},
+            raw_response={k: v for k, v in packet.items() if k != "rendered"}, ignore_auto_extract=True,
         )
     )
 

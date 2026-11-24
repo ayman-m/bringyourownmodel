@@ -2385,6 +2385,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3882,7 +3883,7 @@ def main():
         result = guardian_html_or_fallback(
             lambda: guardian_recommended_render_html(incident, loop, load_result, sla_minutes),
             lambda: CommandResults(
-                readable_output=guardian_recommended_render(incident, loop, pending_load_fn=lambda: load_result)
+                readable_output=guardian_recommended_render(incident, loop, pending_load_fn=lambda: load_result), ignore_auto_extract=True
             ),
         )
         return_results(result)

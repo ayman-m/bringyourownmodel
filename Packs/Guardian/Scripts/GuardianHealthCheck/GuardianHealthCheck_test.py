@@ -1498,3 +1498,13 @@ def test_the_incident_type_playbook_pass_is_not_printed_when_the_types_could_not
 def test_a_type_listed_by_both_urls_is_named_once(tenant):
     tenant.get_override["/incidenttypes/export"] = [{"id": "Hunt", "name": "Hunt", "playbookId": "Guardian Session (no scheduling)"}]
     assert len(_types_running(tenant, Hunt="Guardian Session (no scheduling)")) == 1
+
+
+def test_the_report_note_switch_must_be_in_the_settings(tenant):
+    assert "report_note_enabled" in hc.GUARDIAN_HC_SETTINGS_KEYS
+    data = json.loads(tenant.lists["guardian_settings"])
+    assert data["report_note_enabled"] is True
+    del data["report_note_enabled"]
+    tenant.lists["guardian_settings"] = json.dumps(data)
+    row = by_name(run({})[0])["Settings, policy and approvals"]
+    assert row["status"] == "FAIL" and "report_note_enabled" in row["detail"]

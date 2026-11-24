@@ -54,7 +54,7 @@ def guardian_containment_simulate(args):
         readable_output=note,
         content_format="text",  # plain text, never markdown (defense-in-depth; sanitize is the primary control)
         outputs_prefix="Guardian.SimulatedContainment",
-        outputs=outputs,
+        outputs=outputs, ignore_auto_extract=True,
     )
 
 

@@ -444,7 +444,7 @@ def test_every_stop_that_does_something_is_an_audit_row_and_a_stop_that_does_not
     server, result = _dead_session(monkeypatch, None)
     assert result["audited"] is True and server.audits == [{
         "action": "guardian-stop", "target": "77", "status": "ok", "actor": "analyst", "run_id": "77",
-        "detail": {"how": "written", "reason": "why", "session_status": "stopped", "named_by_the_platform": False}}]
+        "detail": {"how": "written", "reason": "why", "status_before": "stopped", "named_by_the_platform": False}}]
     live = FakeServer(monkeypatch, context={"Guardian": {"Loop": state_of(driver="scheduled", heartbeat=HEARTBEAT_FRESH)}})
     ok, result = stop.guardian_stop_run("enough")
     assert result["how"] == "pass" and result["audited"] is True and [a["detail"]["how"] for a in live.audits] == ["pass"]
@@ -511,3 +511,13 @@ def test_the_final_state_marks_every_event_in_the_inbox_as_applied_and_a_message
     assert state["inbox_seen"] == ["c0", "c1", "c2", result["event"]["id"]]
     # what the tick's reopen rule and `resume` look at: an earlier message no longer re-opens the session, a later one does
     assert _unapplied_chats(state, inbox) == [] and _unapplied_chats(state, inbox + [_chat_event("c3")]) == ["c3"]
+
+
+def test_the_audit_detail_of_a_stop_survives_the_redactor_and_the_scrubber_that_the_audit_write_applies(monkeypatch):
+    # `session_status` was masked as `***` (the word "session" marks a key as secret-ish); a detail must come out as it went in
+    server, result = _dead_session(monkeypatch, None)
+    (audit,) = server.audits
+    assert "session_status" not in audit["detail"] and "status_before" in audit["detail"]
+    assert stop.guardian_redact(audit["detail"]) == audit["detail"]
+    text = json.dumps(audit["detail"])
+    assert stop.guardian_scrub_secrets(text) == text

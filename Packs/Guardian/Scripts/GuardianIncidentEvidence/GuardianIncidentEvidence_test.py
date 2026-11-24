@@ -296,6 +296,85 @@ def test_appended_lookups_corroborate_but_the_triage_record_and_incident_searche
     assert updated["corroborated"] is True
 
 
+def test_guardian_lookupdata_may_be_appended_and_the_other_guardian_roots_still_may_not():
+    assert ev.guardian_evidence_enrich_path_ok("Guardian.LookupData") and ev.guardian_evidence_enrich_path_ok("Guardian.LookupData.ip")
+    assert not ev.guardian_evidence_enrich_path_ok("Guardian.Loop") and not ev.guardian_evidence_enrich_path_ok("Guardian.Evidence")
+
+
+def test_only_this_runs_lookups_are_pinned_not_what_an_earlier_run_left_under_the_shared_paths(tenant):
+    packet = _base_packet(tenant)
+    old_ip = {"Address": "198.51.100.77", "Geo": {"Country": "ZZ"}}
+    # an earlier playbook or run left an IP object in the shared path; this run looked nothing up
+    context = {"IP": old_ip, "DBotScore": [{"Indicator": "198.51.100.77", "Score": 3}], "Guardian": {}}
+    updated, report = ev.guardian_evidence_append(packet, context, ["Guardian.LookupData"], None)
+    assert report["added"] == [] and report["missing"] == ["Guardian.LookupData"] and report["error"] == ""
+    assert "198.51.100.77" not in updated["rendered"] and updated["items"][-1]["ok"] is False
+    # this run looked up one IP: that one is pinned, and the old one is not
+    context["Guardian"]["LookupData"] = {"ip": {"IP": [{"Address": "203.0.113.9", "Score": 1}]}}
+    updated, report = ev.guardian_evidence_append(packet, context, ["Guardian.LookupData"], None)
+    assert report["added"] == ["Guardian.LookupData"] and report["missing"] == []
+    assert "203.0.113.9" in updated["rendered"] and "198.51.100.77" not in updated["rendered"]
+    assert "## enrichment: Guardian.LookupData" in updated["rendered"]
+    assert updated["corroborated"] is True  # a lookup of this run is an independent read, as before
+
+
+def test_a_command_looked_up_twice_leaves_a_list_of_dicts_and_the_packet_joins_them(tenant):
+    packet = _base_packet(tenant)
+    one = {"IP": [{"Address": "203.0.113.9", "Score": 1}], "DBotScore": [{"Indicator": "203.0.113.9", "Score": 1}]}
+    two = {"IP": [{"Address": "203.0.113.10", "Score": 3}]}
+    context = {"Guardian": {"LookupData": {"ip": [one, two], "file": {"File": [{"SHA256": "a" * 64}]}}}}
+    updated, report = ev.guardian_evidence_append(packet, context, ["Guardian.LookupData"], None)
+    text = updated["rendered"].split("## enrichment: Guardian.LookupData")[1]
+    assert report["added"] == ["Guardian.LookupData"] and "203.0.113.9" in text and "203.0.113.10" in text and "a" * 64 in text
+    assert ev.guardian_evidence_join_lookup_data(context["Guardian"]["LookupData"]) == {
+        "file": {"File": [{"SHA256": "a" * 64}]},
+        "ip": {"IP": [{"Address": "203.0.113.9", "Score": 1}, {"Address": "203.0.113.10", "Score": 3}],
+               "DBotScore": [{"Indicator": "203.0.113.9", "Score": 1}]}}
+
+
+def test_two_vendors_answers_for_one_indicator_both_reach_the_packet(tenant):
+    packet = _base_packet(tenant)
+    vendor_a = {"DBotScore": {"Indicator": "203.0.113.9", "Vendor": "VendorA", "Score": 3}}
+    vendor_b = {"DBotScore": {"Indicator": "203.0.113.9", "Vendor": "VendorB", "Score": 1}}
+    context = {"Guardian": {"LookupData": {"ip": [vendor_a, vendor_b]}}}
+    joined = ev.guardian_evidence_join_lookup_data(context["Guardian"]["LookupData"])
+    assert joined == {"ip": {"DBotScore": [vendor_a["DBotScore"], vendor_b["DBotScore"]]}}  # a list of the two, not one merged dict
+    assert ev.guardian_evidence_join_lookup_data([{"K": [{"a": 1}]}, {"K": {"a": 2}}], whole=False) == {"K": [{"a": 1}, {"a": 2}]}
+    updated, report = ev.guardian_evidence_append(packet, context, ["Guardian.LookupData"], None)
+    text = updated["rendered"].split("## enrichment: Guardian.LookupData")[1]
+    assert report["added"] == ["Guardian.LookupData"] and "VendorA" in text and "VendorB" in text
+    assert text.count("Score") >= 2
+
+
+def test_the_packet_does_not_depend_on_which_of_two_side_by_side_lookups_finished_first(tenant):
+    packet = _base_packet(tenant)
+    a = {"IP": [{"Address": "203.0.113.9"}]}
+    b = {"File": [{"SHA256": "b" * 64}]}
+    first = ev.guardian_evidence_append(packet, {"Guardian": {"LookupData": {"ip": a, "file": b}}}, ["Guardian.LookupData"], None, now=1)[0]
+    second = ev.guardian_evidence_append(packet, {"Guardian": {"LookupData": {"file": b, "ip": a}}}, ["Guardian.LookupData"], None, now=1)[0]
+    assert first["rendered"] == second["rendered"]
+
+
+def test_one_command_of_the_lookup_data_can_be_appended_and_an_absent_key_pins_nothing_without_an_error(tenant):
+    packet = _base_packet(tenant)
+    context = {"Guardian": {"LookupData": {"ip": [{"IP": [{"Address": "203.0.113.9"}]}, {"IP": [{"Address": "203.0.113.10"}]}]}}}
+    updated, report = ev.guardian_evidence_append(packet, context, ["Guardian.LookupData.ip", "Guardian.LookupData.file"], None)
+    assert report["added"] == ["Guardian.LookupData.ip"] and report["missing"] == ["Guardian.LookupData.file"] and report["error"] == ""
+    assert "203.0.113.9" in updated["rendered"] and "203.0.113.10" in updated["rendered"]
+    for context in ({}, {"Guardian": {}}, {"Guardian": {"LookupData": {}}}, {"Guardian": {"LookupData": {"ip": "not a dict"}}},
+                    {"Guardian": {"LookupData": {"ip": [None, 3, "x"]}}}):
+        updated, report = ev.guardian_evidence_append(packet, context, ["Guardian.LookupData"], None)
+        assert report["added"] == [] and report["missing"] == ["Guardian.LookupData"] and report["error"] == "", context
+
+
+def test_the_section_of_the_lookup_data_is_cut_to_the_packets_own_budget_and_not_by_the_lookup(tenant):
+    packet = _base_packet(tenant)
+    big = {"DBotScore": [{"Indicator": "203.0.113.%d" % (i % 250), "Pad": "x" * 300} for i in range(400)]}
+    updated, report = ev.guardian_evidence_append(packet, {"Guardian": {"LookupData": {"ip": big}}}, ["Guardian.LookupData"], None)
+    section = updated["rendered"].split("## enrichment: Guardian.LookupData")[1]
+    assert report["added"] == ["Guardian.LookupData"] and len(section) < len(json.dumps(big)) / 2
+
+
 def test_an_empty_or_missing_section_does_not_corroborate(tenant):
     packet = _base_packet(tenant)
     packet["corroborated"] = False

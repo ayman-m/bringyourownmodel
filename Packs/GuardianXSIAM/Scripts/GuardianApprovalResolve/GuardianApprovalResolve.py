@@ -2399,6 +2399,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3104,6 +3105,38 @@ def guardian_resolve_get_server_time():
     return None, "GetTime unavailable ({}).".format(result["error"])
 
 
+GUARDIAN_RESOLVE_RE_REQUEST_TEXT = "If it is still wanted, ask the agent to request it again with !guardian-chat."
+#: How the reason of a row that was approved and then expired without being run begins (the engines write it with `expired_by`).
+GUARDIAN_RESOLVE_UNRUN_REASON = "approved but not run"
+
+
+def guardian_resolve_closed_text(approval_id, row):
+    """Why a request cannot be resolved any more: the row's status, since when, by whom and why, and what that means for the action. An
+    approval that expired (not resolved in time, or its session stopped) is an ordinary outcome, and the analyst who answers late needs to
+    know that the action was not run."""
+    status = row.get("status")
+    if status == "expired" and (row.get("expired_by") or str(row.get("reason") or "").startswith(GUARDIAN_RESOLVE_UNRUN_REASON)):
+        # a person approved it and the action never ran: `resolved_by` and `resolved_ts` are the approval, not the expiry
+        approved_by = row.get("resolved_by") or "an analyst"
+        approved_at = row.get("resolved_ts") or "a time that was not recorded"
+        why = " ".join(guardian_scrub_secrets(str(row.get("reason") or "")).split())[:200]
+        return ("approval_id '{}' is already resolved (status={!r}) -- cannot resolve twice. It was approved by {} at {} and was not run{}. "
+                "The approval was never used, so the action did not happen. {}".format(
+                    approval_id, status, approved_by, approved_at, ": " + why if why else "", GUARDIAN_RESOLVE_RE_REQUEST_TEXT))
+    since = row.get("resolved_ts") or "a time that was not recorded"
+    who = row.get("resolved_by") or row.get("expired_by") or "not recorded"
+    why = " ".join(guardian_scrub_secrets(str(row.get("reason") or "")).split())[:200] or "none given"
+    head = "approval_id '{}' is already resolved (status={!r}) -- cannot resolve twice. Its status is {} since {}, set by {}; reason: {}.".format(
+        approval_id, status, status, since, who, why)
+    if status == "expired":
+        return "{} The request was counted as denied and the action was not run. {}".format(head, GUARDIAN_RESOLVE_RE_REQUEST_TEXT)
+    if status == "denied":
+        return "{} It was denied, so the action was not run. {}".format(head, GUARDIAN_RESOLVE_RE_REQUEST_TEXT)
+    if status == "approved":
+        return "{} It was approved: the agent runs an approved request once at its next pass, or has run it already, so there is nothing left to resolve.".format(head)
+    return head
+
+
 def guardian_resolve_load_ledger():
     """Read + JSON-parse `guardian_approvals_ledger` via `getList`. Never
     self-bootstraps (that is GuardianToolBridge's/GuardianBootstrap's job) --
@@ -3250,11 +3283,7 @@ def guardian_approval_resolve_run(approval_id, action=None, reason=None, confirm
 
     row = rows[matched_index]
     if row.get("status") != "pending":
-        return False, {
-            "error": "approval_id '{}' is already resolved (status={!r}) -- cannot resolve twice.".format(
-                approval_id, row.get("status")
-            )
-        }
+        return False, {"error": guardian_resolve_closed_text(approval_id, row)}
 
     # Self-resolve, second layer: reject if `actor` matches WHO requested it
     # (currently always "agent" -- see this module's docstring) -- written as a
@@ -3372,7 +3401,7 @@ def main():
             readable_output="\n".join(lines),
             outputs_prefix="Guardian.ApprovalResolve",
             outputs=result,
-            raw_response=result,
+            raw_response=result, ignore_auto_extract=True,
         )
     )
 

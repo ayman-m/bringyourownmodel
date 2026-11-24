@@ -1,11 +1,13 @@
 id: Guardian Investigate This Incident
 version: -1
 name: Guardian Investigate This Incident
-description: 'Investigates THIS incident with a Guardian model session: checks the kill switch, clears the old session state,
-  runs ''Guardian Session'' and ends at a task that says whether the session finished. The prompt, the skill and the verdict
-  block are those of the pack''s per-incident investigation playbook (GuardianEvalInvestigate); scope_to_incident is true,
-  so the session reads only this incident. Start it with !setPlaybook name="Guardian Investigate This Incident". Do not start
-  it while another Guardian session runs on the incident.'
+description: 'Investigates THIS incident end to end, by hand, with the stages of the investigation half of ''GuardianTriageAndInvestigateIncident'':
+  checks the kill switch and the Job guard, routes the incident to a skill, chooses the model and resolves its profile, gathers
+  the evidence packet, builds the system prompt and the tool list, loads the routed skill and runs ''Guardian Session'', and
+  when the session finished remembers the outcome, writes the investigation conclusion and builds the Guardian report. There
+  is no triage step and no severity write. The tasks are copies of that playbook''s own, made when the pack is built, so the
+  two cannot drift. A session that did not finish ends at a task that says so. Start it with !setPlaybook name="Guardian Investigate
+  This Incident". Do not start it while another Guardian session runs on the incident.'
 starttaskid: '0'
 tasks:
   '0':
@@ -38,8 +40,7 @@ tasks:
       id: 7b5fa260-dc9e-57f8-a335-59b2e9a3b870
       version: -1
       name: Check kill switch
-      description: Reads guardian_kill_switch. Read-only; a failed read lets the run continue (fail-open). The reasoning loop
-        re-checks the switch on every tick, so a switch thrown mid-run still halts it.
+      description: Reads the kill switch. When it is on, the run stops before any model call.
       script: GuardianKillSwitchCheck
       type: regular
       iscommand: false
@@ -73,7 +74,7 @@ tasks:
       proceed:
       - '3'
       '#default#':
-      - '90'
+      - '32'
     separatecontext: false
     conditions:
     - label: proceed
@@ -94,29 +95,6 @@ tasks:
           "y": 400
         }
       }
-  '90':
-    id: '90'
-    taskid: 85bf8faf-843b-5039-8db8-ae18e626bf37
-    type: title
-    task:
-      id: 85bf8faf-843b-5039-8db8-ae18e626bf37
-      version: -1
-      name: Halted - kill switch is on or could not be checked
-      type: title
-      iscommand: false
-      brand: ''
-      description: 'The Guardian kill switch is on, or the check could not be completed, so no model session was started.
-        Open the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch state=off
-        (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task''s error says what) and
-        start a new run.'
-    separatecontext: false
-    view: |-
-      {
-        "position": {
-          "x": 1250,
-          "y": 575
-        }
-      }
   '3':
     id: '3'
     taskid: 265daf36-5e75-57f4-ab85-924b52611082
@@ -124,22 +102,15 @@ tasks:
     task:
       id: 265daf36-5e75-57f4-ab85-924b52611082
       version: -1
-      name: Clear the previous session state
-      description: Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident. Without this
-        the status check after the session could take an earlier session's status for this one's, and the reasoning script
-        refuses to start on an incident whose earlier session has a final status.
-      script: DeleteContext
+      name: Check job guard
+      description: Stops a run started by a Guardian Job that was auto-disabled.
+      script: GuardianJobGuardCheck
       type: regular
       iscommand: false
       brand: ''
     nexttasks:
       '#none#':
       - '4'
-    scriptarguments:
-      key:
-        simple: Guardian.Loop,Guardian.Step
-      subplaybook:
-        simple: 'no'
     separatecontext: false
     continueonerror: true
     continueonerrortype: continue
@@ -153,38 +124,33 @@ tasks:
   '4':
     id: '4'
     taskid: 340acf81-416c-59ea-9160-bcc9fa62b54c
-    type: playbook
+    type: condition
     task:
       id: 340acf81-416c-59ea-9160-bcc9fa62b54c
       version: -1
-      name: Run the investigation session
-      description: Runs the model session of this incident through 'Guardian Session', which chooses the driver and ends the
-        session by itself.
-      playbookName: Guardian Session
-      type: playbook
+      name: Job disabled?
+      description: Ends the playbook at the Halted task when the Job guard says stop.
+      type: condition
       iscommand: false
       brand: ''
     nexttasks:
-      '#none#':
+      proceed:
       - '5'
-    scriptarguments:
-      prompt:
-        simple: ${inputs.prompt}
-      skill:
-        simple: ${inputs.skill}
-      scope_to_incident:
-        simple: ${inputs.scope_to_incident}
-      use_prebuilt:
-        simple: ${inputs.use_prebuilt}
-      assessment_mode:
-        simple: ${inputs.assessment_mode}
-      max_ticks:
-        simple: ${inputs.max_ticks}
-      continue_run_totals:
-        simple: ${inputs.continue_run_totals}
+      '#default#':
+      - '33'
     separatecontext: false
-    continueonerror: true
-    continueonerrortype: continue
+    conditions:
+    - label: proceed
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Preflight.JobGuard.proceed
+            iscontext: true
+          right:
+            value:
+              simple: 'true'
+          ignorecase: true
     view: |-
       {
         "position": {
@@ -195,9 +161,366 @@ tasks:
   '5':
     id: '5'
     taskid: 8543ea63-980d-5c97-9dce-2eb5ee7a1c2c
-    type: condition
+    type: regular
     task:
       id: 8543ea63-980d-5c97-9dce-2eb5ee7a1c2c
+      version: -1
+      name: Route incident
+      description: Decides the incident's family and domain (GuardianIncidentRoute) from its type, category, source, name
+        and labels, and picks the evidence plan. Read-only.
+      script: GuardianIncidentRoute
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '6'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 925
+        }
+      }
+  '6':
+    id: '6'
+    taskid: 4271946d-ef3d-5a3a-a217-ff8347d4ff41
+    type: condition
+    task:
+      id: 4271946d-ef3d-5a3a-a217-ff8347d4ff41
+      version: -1
+      name: Needs a model session?
+      description: Guardian's own run and eval incidents, simulations and jobs get a short note and no model session. Every
+        other family continues. A failed route (no Guardian.Route) also continues.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      nomodel:
+      - '7'
+      '#default#':
+      - '38'
+    separatecontext: false
+    conditions:
+    - label: nomodel
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              simple: Guardian.Route.run_model
+            iscontext: true
+          right:
+            value:
+              simple: 'false'
+          ignorecase: true
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1100
+        }
+      }
+  '7':
+    id: '7'
+    taskid: c11d63a7-f57d-5cda-ad2d-834b91cf5bee
+    type: regular
+    task:
+      id: c11d63a7-f57d-5cda-ad2d-834b91cf5bee
+      version: -1
+      name: Note - no model session needed
+      description: Writes one note saying why no model session ran.
+      script: GuardianCaseNote
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '31'
+    scriptarguments:
+      content:
+        simple: 'Guardian did not run a triage session: this is a ${Guardian.Route.family} incident, which the routing table
+          handles without a model session.'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1275
+        }
+      }
+  '38':
+    id: '38'
+    taskid: e1a58010-f694-5549-9bfd-8e0126b9fa87
+    type: regular
+    task:
+      id: e1a58010-f694-5549-9bfd-8e0126b9fa87
+      version: -1
+      name: Choose the investigation model
+      description: Chooses the model and turn limit of the investigation from guardian_model_routing. This playbook has no
+        triage result, so the level is medium; the level's model and max_ticks come from guardian_model_routing, and the input
+        investigate_max_ticks, when set, wins over the level's max_ticks. The result is at Guardian.ModelChoiceCurrent.
+      script: GuardianModelChoice
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '39'
+    scriptarguments:
+      stage:
+        simple: investigation
+      investigate_max_ticks:
+        simple: ${inputs.investigate_max_ticks}
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 1275
+        }
+      }
+  '39':
+    id: '39'
+    taskid: ab2764eb-00fa-524a-bf40-d0340610e341
+    type: regular
+    task:
+      id: ab2764eb-00fa-524a-bf40-d0340610e341
+      version: -1
+      name: Resolve the investigation model profile
+      description: Works out the model numbers for the investigation (size, input budget, tool-list budget, turn limit) again,
+        for the model chosen above (Guardian.ModelChoiceCurrent.model), and replaces the snapshot at Guardian.ModelProfile.
+        The snapshot records the model and that it was routed, so the investigation session passes that model to the provider.
+        With no model chosen it is the same check as before the triage. Never blocks the run.
+      script: GuardianModelProfileCheck
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '42'
+    scriptarguments:
+      model:
+        simple: ${Guardian.ModelChoiceCurrent.model}
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 1450
+        }
+      }
+  '42':
+    id: '42'
+    taskid: f6ec54e0-7037-537f-b042-4a84e5164111
+    type: regular
+    task:
+      id: f6ec54e0-7037-537f-b042-4a84e5164111
+      version: -1
+      name: Gather evidence for the investigation model
+      description: Gathers the evidence packet and leaves it at Guardian.Evidence, sized by the numbers that "Resolve the
+        investigation model profile" just wrote, so a smaller investigation model never pins a packet larger than its own
+        budget. The same read-only, audited commands as the triage parent run. When it fails, the run goes on without a packet.
+      script: GuardianIncidentEvidence
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '40'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 1625
+        }
+      }
+  '40':
+    id: '40'
+    taskid: 0df06ae0-42ca-5d46-8acf-c2bfbdc3de4c
+    type: regular
+    task:
+      id: 0df06ae0-42ca-5d46-8acf-c2bfbdc3de4c
+      version: -1
+      name: Build the investigation system prompt
+      description: Assembles the agent's system prompt again (persona, action policy, approval mode, skills index) and leaves
+        it in context at Guardian.SystemPrompt, so it is built with the numbers of the investigation model. No model is involved.
+      script: GuardianPromptBuilder
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '41'
+    scriptarguments:
+      summary_only:
+        simple: 'true'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 1800
+        }
+      }
+  '41':
+    id: '41'
+    taskid: 62fecf44-c440-5afd-b3bb-81fea2afc642
+    type: regular
+    task:
+      id: 62fecf44-c440-5afd-b3bb-81fea2afc642
+      version: -1
+      name: Build the investigation tool list
+      description: Builds the list of tools offered to the model again, trimmed to the tool-list budget of the investigation
+        model (see "Resolve the investigation model profile"), and leaves it in context at Guardian.ToolCatalog. No model
+        is involved.
+      script: GuardianToolCatalogBuilder
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '13'
+    scriptarguments:
+      use_snapshot:
+        simple: 'true'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 1975
+        }
+      }
+  '13':
+    id: '3'
+    taskid: 862bd0af-8035-5868-a567-63712dfab246
+    type: regular
+    task:
+      id: 862bd0af-8035-5868-a567-63712dfab246
+      version: -1
+      name: Clear the earlier session state
+      description: Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident, so that the
+        session below starts its own loop and the status check after it cannot take an earlier session's status for this one's.
+      script: DeleteContext
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '12'
+    scriptarguments:
+      key:
+        simple: Guardian.Loop,Guardian.Step
+      subplaybook:
+        simple: 'no'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 2150
+        }
+      }
+  '12':
+    id: '4'
+    taskid: f837db4c-c792-5ef0-b0df-00e386e03eca
+    type: regular
+    task:
+      id: f837db4c-c792-5ef0-b0df-00e386e03eca
+      version: -1
+      name: Load the skill
+      description: Loads the skill the incident route chose (Guardian.Route.skill) so the model session can carry it in its
+        system prompt. A skill that cannot be loaded never stops the run.
+      script: GuardianSkillRead
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '14'
+    scriptarguments:
+      name:
+        simple: ${Guardian.Route.skill}
+      summary_only:
+        simple: 'true'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 2325
+        }
+      }
+  '14':
+    id: '5'
+    taskid: c94c601a-9c3c-54d4-83fe-868c07b5a7ff
+    type: playbook
+    task:
+      id: c94c601a-9c3c-54d4-83fe-868c07b5a7ff
+      version: -1
+      name: Run the investigation session
+      description: 'A full investigation of this incident, with the same judging rules, calibration and memory rule as the
+        typed branches: the model reads the evidence packet, follows the skill, checks what is still open, writes one case
+        note and ends with the verdict block. Every tool call goes through the security gate; containment and other state
+        changes wait for a human. It continues the incident''s run totals, so the incident shows the whole playbook run.'
+      playbookName: Guardian Session
+      type: playbook
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '16'
+    scriptarguments:
+      prompt:
+        simple: ${inputs.prompt}
+      skill:
+        simple: ${Guardian.Route.skill}
+      use_prebuilt:
+        simple: 'true'
+      scope_to_incident:
+        simple: 'true'
+      assessment_mode:
+        simple: ${Guardian.Route.assessment_mode}
+      max_ticks:
+        simple: ${inputs.max_ticks}
+      continue_run_totals:
+        simple: 'true'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 2500
+        }
+      }
+  '16':
+    id: '16'
+    taskid: 6047cccf-7833-5ec6-8531-3302627815e0
+    type: condition
+    task:
+      id: 6047cccf-7833-5ec6-8531-3302627815e0
       version: -1
       name: Did the session finish?
       description: Continues only when the session ended done. A session that was stopped, ended in error or could not start
@@ -207,7 +530,7 @@ tasks:
       brand: ''
     nexttasks:
       done:
-      - '6'
+      - '17'
       '#default#':
       - '91'
     separatecontext: false
@@ -226,8 +549,121 @@ tasks:
     view: |-
       {
         "position": {
+          "x": 850,
+          "y": 2675
+        }
+      }
+  '17':
+    id: '6'
+    taskid: 2ccab76a-7f13-5d5d-ae45-83598583e12a
+    type: regular
+    task:
+      id: 2ccab76a-7f13-5d5d-ae45-83598583e12a
+      version: -1
+      name: Remember the outcome
+      description: Stores one memory row for the finished run (key run:<incident id>) with the family, the alert, the verdict
+        and the summary, so a later incident with the same name opens with this outcome in front of it. Writes nothing when
+        the run ended without a verdict.
+      script: GuardianRunCapture
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '36'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 2850
+        }
+      }
+  '36':
+    id: '36'
+    taskid: 8492e4cc-6245-5804-85ba-e69926453805
+    type: regular
+    task:
+      id: 8492e4cc-6245-5804-85ba-e69926453805
+      version: -1
+      name: Write the investigation conclusion
+      description: 'Writes the investigation conclusion (GuardianIncidentSummary stage=investigation): a short "Guardian investigation"
+        War Room note (the model it ran on, verdict, confidence, techniques, summary) and the Investigation line of the Guardian
+        section in the incident''s details. The model''s own case note stays the full report. It skips a run that ended without
+        a verdict. With apply_changes=false it writes nothing.'
+      script: GuardianIncidentSummary
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '47'
+    scriptarguments:
+      stage:
+        simple: investigation
+      apply_changes:
+        simple: ${inputs.apply_changes}
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 3025
+        }
+      }
+  '47':
+    id: '47'
+    taskid: bab3c6ec-7393-5290-a20a-1685a83dc7df
+    type: regular
+    task:
+      id: bab3c6ec-7393-5290-a20a-1685a83dc7df
+      version: -1
+      name: Build the Guardian report
+      description: Asks the model of the investigation for the structured report the Guardian tab draws (headline, entities
+        and relationships, attack chain, timeline, process tree, findings, recommended actions and gaps) in three calls over
+        the investigation's tool results and conclusion, checks every item against them and saves the result as Guardian.Report.
+        The verdict, confidence and severity stay the run's own. It leaves the investigation as it is, never fails the playbook
+        (without a report the tab shows the assessment card), and does nothing when report_enabled is false in guardian_settings
+        or the kill switch is on. Operator-owned and denylisted for the model.
+      script: GuardianReportBuild
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '31'
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: continue
+    view: |-
+      {
+        "position": {
+          "x": 850,
+          "y": 3200
+        }
+      }
+  '31':
+    id: '31'
+    taskid: 46e848f6-6708-5b25-ac64-d331ecbcdadb
+    type: title
+    task:
+      id: 46e848f6-6708-5b25-ac64-d331ecbcdadb
+      version: -1
+      name: Done
+      description: ''
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
           "x": 450,
-          "y": 925
+          "y": 3375
         }
       }
   '91':
@@ -247,18 +683,22 @@ tasks:
     view: |-
       {
         "position": {
-          "x": 850,
-          "y": 1100
+          "x": 1250,
+          "y": 2850
         }
       }
-  '6':
-    id: '6'
-    taskid: 4271946d-ef3d-5a3a-a217-ff8347d4ff41
+  '32':
+    id: '32'
+    taskid: a834be0b-8607-5c93-94cf-97c5b7210b37
     type: title
     task:
-      id: 4271946d-ef3d-5a3a-a217-ff8347d4ff41
+      id: a834be0b-8607-5c93-94cf-97c5b7210b37
       version: -1
-      name: Done
+      name: Halted - kill switch is on or could not be checked
+      description: 'The Guardian kill switch is on, or the check could not be completed, so no model session was started.
+        Open the output of the Check kill switch task: if the switch is on, turn it off with !guardian-killswitch state=off
+        (or Resume Agent) and start a new run; if the check itself failed, fix the cause (the task''s error says what) and
+        start a new run.'
       type: title
       iscommand: false
       brand: ''
@@ -266,8 +706,30 @@ tasks:
     view: |-
       {
         "position": {
-          "x": 450,
-          "y": 1100
+          "x": 2050,
+          "y": 575
+        }
+      }
+  '33':
+    id: '33'
+    taskid: a55589e8-a787-5c86-b347-1a4a84ac92a8
+    type: title
+    task:
+      id: a55589e8-a787-5c86-b347-1a4a84ac92a8
+      version: -1
+      name: Halted - Job is auto-disabled or could not be checked
+      description: 'GuardianJobGuard auto-disabled the Job that started this run after repeated failures, or the check could
+        not be completed, so no model session was started. Open the output of the Check job guard task: fix the cause and
+        re-enable the Job, or fix the failed check, and start a new run.'
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    view: |-
+      {
+        "position": {
+          "x": 1650,
+          "y": 925
         }
       }
 view: |-
@@ -275,8 +737,8 @@ view: |-
     "linkLabelsPosition": {},
     "paper": {
       "dimensions": {
-        "height": 1225,
-        "width": 1180,
+        "height": 3500,
+        "width": 1980,
         "x": 450,
         "y": 50
       }
@@ -293,41 +755,22 @@ inputs:
   description: The investigation task of the session. The first turn of a session starts from it; a later turn resumes the
     stored session.
   playbookInputQuery: null
-- key: skill
-  value:
-    simple: xsoar_case_investigation
-  required: false
-  description: Optional skill name for the session (see guardian_skills_index).
-  playbookInputQuery: null
-- key: scope_to_incident
-  value:
-    simple: 'true'
-  required: false
-  description: When true the session may read only its own incident (getIncidents and getEntries for another incident are
-    refused). With true, the conclusion also asks for a case note and a memory entry when those tools are offered.
-  playbookInputQuery: null
-- key: assessment_mode
-  value: {}
-  required: false
-  description: 'Optional: triage or verdict. Passed to the reasoning script as it is.'
-  playbookInputQuery: null
 - key: max_ticks
   value: {}
   required: false
   description: 'Optional: the turn limit of the session. Empty uses the model size''s default.'
   playbookInputQuery: null
-- key: continue_run_totals
+- key: apply_changes
+  value:
+    simple: 'true'
+  required: false
+  description: Passed to the investigation conclusion (GuardianIncidentSummary stage=investigation), as the triage parent
+    passes it.
+  playbookInputQuery: null
+- key: investigate_max_ticks
   value: {}
   required: false
-  description: 'true: the session continues the incident''s run totals (ticks, cost, tool activity) instead of starting them
-    at zero. Used for an investigation session that follows a triage session on the same incident.'
-  playbookInputQuery: null
-- key: use_prebuilt
-  value:
-    simple: 'false'
-  required: false
-  description: 'true: the first turn uses the system prompt and the tool list that earlier tasks of the calling playbook built.
-    false or empty: the first turn builds them itself. A playbook that has no such tasks leaves it false.'
+  description: 'Optional: the turn limit of the investigation model, passed to the model choice. Empty uses the size''s default.'
   playbookInputQuery: null
 outputs:
 - contextPath: Guardian.Loop

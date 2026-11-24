@@ -461,7 +461,10 @@ def test_every_lookup_is_guarded_by_its_input_and_continues_on_error():
             assert rule["label"] == "yes" and rule["condition"][0][0]["operator"] == "isNotEmpty"
 
 
-def test_each_sub_playbook_appends_exactly_what_it_fetches_and_clears_only_its_search():
+def test_each_sub_playbook_pins_only_this_runs_lookups_and_clears_only_what_is_guardians_own():
+    """The GuardianLookup tasks leave their results under `Guardian.LookupData` (and still in the shared paths, for other content);
+    the evidence task pins that key, and the transient incident search `foundIncidents`, never the shared paths. The playbook clears
+    `Guardian.LookupData` (Guardian's own key) and `foundIncidents` before its first lookup; a shared key (IP, File ...) is never deleted."""
     for name in _sub_names():
         if name == "GuardianTriageOther":
             continue
@@ -469,23 +472,41 @@ def test_each_sub_playbook_appends_exactly_what_it_fetches_and_clears_only_its_s
         tasks = _tasks(doc, "regular")
         appends = [t for t in tasks if _command_of(t) == "GuardianIncidentEvidence"]
         assert len(appends) == 1 and _arg(appends[0], "mode") == "append"
-        written = []
-        for _k, task in _lookups(doc):
-            for path in COMMAND_CONTEXT[_command_of(task)]:
-                if path not in written:
-                    written.append(path)
+        searches = any(_command_of(t) == "SearchIncidentsV2" for _k, t in _lookups(doc))
         paths = _arg(appends[0], "paths").split(",")
-        assert paths == written, (name, paths, written)
+        assert paths == ["Guardian.LookupData"] + (["foundIncidents"] if searches else []), (name, paths)
+        assert not set(paths) & {"IP", "File", "DBotScore", "Endpoint", "EndpointData", "Domain", "URL", "UserData", "CVE"}, name
         clears = [t for t in tasks if _command_of(t) == "DeleteContext" and _arg(t, "key") != "Guardian.Loop"]
-        # shared enrichment keys (IP, Endpoint ...) belong to the incident and are never deleted; only the transient search
-        assert [_arg(t, "key") for t in clears] == (["foundIncidents"] if "foundIncidents" in paths else []), name
+        assert [_arg(t, "key").split(",") for t in clears] == [(["foundIncidents"] if searches else []) + ["Guardian.LookupData"]], name
         order = _flow_order(doc)
         fetches = [k for k, _ in _lookups(doc)]
         append_key = [k for k, t in doc["tasks"].items() if t is appends[0]][0]
         assert order.index(append_key) > max(order.index(k) for k in fetches)
-        if clears:
-            clear_key = [k for k, t in doc["tasks"].items() if t is clears[0]][0]
-            assert order.index(clear_key) < min(order.index(k) for k in fetches)
+        clear_key = [k for k, t in doc["tasks"].items() if t is clears[0]][0]
+        assert order.index(clear_key) < min(order.index(k) for k in fetches)
+
+
+def test_the_playbooks_that_had_no_first_clear_get_one_for_the_lookup_data_and_the_others_extend_theirs():
+    """Phishing, identity and network already began with 'Clear the earlier incident search': its key gains Guardian.LookupData (an
+    argument change). Endpoint, data exposure and vulnerability had no such task: each gets one new task (id 20, placed beside the
+    start task) between the start and what used to be its first task, which keeps its id and place."""
+    extended = {"GuardianTriagePhishing", "GuardianTriageIdentityThreat", "GuardianTriageNetworkThreat"}
+    added = {"GuardianTriageEndpointThreat", "GuardianTriageDataExposure", "GuardianTriageVulnerability"}
+    for name in sorted(extended | added):
+        doc = _playbook(name)
+        start = doc["tasks"][str(doc["starttaskid"])]
+        if name in extended:
+            assert start["nexttasks"]["#none#"] == ["1"] and "20" not in doc["tasks"], name
+            assert doc["tasks"]["1"]["task"]["name"] == "Clear the earlier incident search"
+            assert _arg(doc["tasks"]["1"], "key") == "foundIncidents,Guardian.LookupData"
+        else:
+            clear = doc["tasks"]["20"]
+            assert start["nexttasks"]["#none#"] == ["20"] and clear["nexttasks"]["#none#"] == ["1"], name
+            assert _script(clear) == "DeleteContext" and _arg(clear, "key") == "Guardian.LookupData" and clear["continueonerror"] is True
+            assert json.loads(clear["view"])["position"] == {"x": 800, "y": 50}
+    for name in sorted(extended | added):
+        prompt = {i["key"]: i["value"]["simple"] for i in _playbook(name)["inputs"]}["prompt"]
+        assert "in one section named `Guardian.LookupData`" in prompt and "Only this run's lookups are in it" in prompt, name
 
 
 def test_the_searches_by_entity_only_use_shape_checked_inputs():
@@ -618,7 +639,7 @@ def test_the_parent_flow_runs_the_preparation_then_triage_then_apply_then_the_br
 PREFLIGHT_CHECKS = {"GuardianKillSwitchCheck": "Guardian.Preflight.KillSwitch.proceed", "GuardianJobGuardCheck": "Guardian.Preflight.JobGuard.proceed"}
 #: Every playbook that runs one of them, and how many times.
 CHECKED_PLAYBOOKS = {"GuardianAgentLoop": 2, "GuardianEvalInvestigate": 2, "GuardianModelAdaptation": 1, "GuardianTriageAndInvestigateIncident": 3,
-         "GuardianTriageAndInvestigateIncidentNoScheduling": 3, "Guardian Investigate This Incident": 1,
+         "GuardianTriageAndInvestigateIncidentNoScheduling": 3, "Guardian Investigate This Incident": 2,
          "Guardian Investigate This IncidentNoScheduling": 1, "Guardian Resume Session": 1}
 
 

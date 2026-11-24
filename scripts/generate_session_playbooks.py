@@ -116,6 +116,8 @@ INPUT_DESCRIPTIONS = {
               "one only for an unapplied chat message, and with nothing stored nothing starts. Empty or false starts a new session.",
     "loop_max": "The most passes the loop that calls this playbook may make (its max). The turn script ends the session before the "
                 "loop would reach it.",
+    "apply_changes": "Passed to the investigation conclusion (GuardianIncidentSummary stage=investigation), as the triage parent passes it.",
+    "investigate_max_ticks": "Optional: the turn limit of the investigation model, passed to the model choice. Empty uses the size's default.",
 }
 TURN_ID = "1"
 CHECK_ID = "11"
@@ -426,8 +428,10 @@ def build_session_playbook(name: str = SESSION_PLAYBOOK, description: str | None
     return _finish(spec)
 
 
-def build_investigate_playbook(defaults: dict, source: dict, name: str = INVESTIGATE_PLAYBOOK, description: str | None = None) -> dict:
-    """``source`` is GuardianAgentLoop: its kill switch check, the condition after it and the Halted task are copied."""
+def build_basic_investigate_playbook(defaults: dict, source: dict, name: str, description: str) -> dict:
+    """The short hand-run playbook of the first release (kill switch check, clear the state, one session, a status check): what the
+    deprecated copy `Guardian Investigate This Incident (no scheduling)` keeps. ``source`` is GuardianAgentLoop: its kill switch check,
+    the condition after it and the Halted task are copied."""
     check, condition, halted = (copy.deepcopy(source["tasks"][key]) for key in ("1", "2", "90"))
     check["nexttasks"] = {"#none#": ["2"]}
     condition["nexttasks"] = {"proceed": ["3"], "#default#": ["90"]}
@@ -458,8 +462,94 @@ def build_investigate_playbook(defaults: dict, source: dict, name: str = INVESTI
         "6": _done("6"),
     }
     spec = {
-        "id": name, "version": -1, "name": name, "description": description or INVESTIGATE_DESCRIPTION, "starttaskid": "0",
+        "id": name, "version": -1, "name": name, "description": description, "starttaskid": "0",
         "tasks": tasks, "view": "", "inputs": _inputs(INPUT_ORDER, dict(defaults, scope_to_incident="true", use_prebuilt="false")),
+        "outputs": [
+            {"contextPath": "Guardian.Loop", "description": "The state of the session: status (running, done, stopped, error), the "
+             "conversation, the cost and the verdict.", "type": "unknown"},
+            {"contextPath": "Guardian.Step", "description": "The last pass's result: run_id, status, turns_run, continue, reason and "
+             "elapsed_seconds.", "type": "unknown"}],
+        "fromversion": "6.10.0", "marketplaces": ["xsoar"]}
+    return _finish(spec)
+
+
+def _task_of(playbook: dict, key: str, nexttasks: dict | None = None) -> dict:
+    """A copy of a task of an original playbook, with its links replaced when ``nexttasks`` is given. The ids are derived again by
+    ``_finish``; nothing else of the task changes, so its arguments cannot drift from the original's."""
+    task = copy.deepcopy(playbook["tasks"][key])
+    if nexttasks is not None:
+        task["nexttasks"] = nexttasks
+    return task
+
+
+#: Where a copied task's own description speaks of the triage: ``{key: (new name or None, description)}``.
+INVESTIGATE_TASK_TEXTS = {
+    "13": ("Clear the earlier session state",
+           "Deletes Guardian.Loop and Guardian.Step, the state of an earlier session on this incident, so that the session below starts its "
+           "own loop and the status check after it cannot take an earlier session's status for this one's."),
+    "38": (None, "Chooses the model and turn limit of the investigation from guardian_model_routing. This playbook has no triage result, so "
+                 "the level is medium; the level's model and max_ticks come from guardian_model_routing, and the input investigate_max_ticks, "
+                 "when set, wins over the level's max_ticks. The result is at Guardian.ModelChoiceCurrent."),
+    "42": (None, "Gathers the evidence packet and leaves it at Guardian.Evidence, sized by the numbers that \"Resolve the investigation model "
+                 "profile\" just wrote, so a smaller investigation model never pins a packet larger than its own budget. The same read-only, "
+                 "audited commands as the triage parent run. When it fails, the run goes on without a packet."),
+    "12": (None, "Loads the skill the incident route chose (Guardian.Route.skill) so the model session can carry it in its system prompt. "
+                 "A skill that cannot be loaded never stops the run."),
+}
+#: The inputs of the hand-run investigation that are not the session's own: the two the copied tasks read.
+INVESTIGATE_EXTRA_INPUTS = ("apply_changes", "investigate_max_ticks")
+
+
+def build_investigate_playbook(defaults: dict, converted: dict, name: str = INVESTIGATE_PLAYBOOK, description: str | None = None) -> dict:
+    """The hand-run investigation of one incident: the stages of the investigation half of the triage parent, with no triage step and
+    no severity write. Every task but the session task and the two status/halt tasks is a copy of a task of the parent (``MAIN``) or of
+    the playbook that investigates on the route's skill (``GuardianTriageOther``), so that the arguments cannot drift:
+
+    kill switch check and condition, job guard check and condition, route, "needs a model session?" (a note and the end when not),
+    choose the investigation model, resolve its profile, gather the evidence, build the system prompt and the tool list, clear the
+    earlier session state, load the routed skill, run the session (`Guardian Session`, on the routed skill), a status check, and on done
+    the run capture, the investigation conclusion and the report."""
+    parent, other = converted[MAIN], converted["GuardianTriageOther"]
+    tasks = {
+        "0": _start("1"),
+        "1": _task_of(parent, "1", {"#none#": ["2"]}),
+        "2": _task_of(parent, "2", {"proceed": ["3"], "#default#": ["32"]}),
+        "3": _task_of(parent, "3", {"#none#": ["4"]}),
+        "4": _task_of(parent, "4", {"proceed": ["5"], "#default#": ["33"]}),
+        "5": _task_of(parent, "5", {"#none#": ["6"]}),
+        "6": _task_of(parent, "6", {"nomodel": ["7"], "#default#": ["38"]}),
+        "7": _task_of(parent, "7", {"#none#": ["31"]}),
+        "38": _task_of(parent, "38", {"#none#": ["39"]}),
+        "39": _task_of(parent, "39", {"#none#": ["42"]}),
+        "42": _task_of(parent, "42", {"#none#": ["40"]}),
+        "40": _task_of(parent, "40", {"#none#": ["41"]}),
+        "41": _task_of(parent, "41", {"#none#": ["13"]}),
+        "13": _task_of(other, "3", {"#none#": ["12"]}),
+        "12": _task_of(other, "4", {"#none#": ["14"]}),
+        "14": _task_of(other, "5", {"#none#": ["16"]}),
+        "16": _status_check("16", "17", "91"),
+        "17": _task_of(other, "6", {"#none#": ["36"]}),
+        "36": _task_of(parent, "36", {"#none#": ["47"]}),
+        "47": _task_of(parent, "47", {"#none#": ["31"]}),
+        "31": _task_of(parent, "31"),
+        "91": _title("91", "Ended - the session did not finish",
+                     "The session was stopped, ended in error or could not start. The reason is in the War Room, posted by the session."),
+        "32": _task_of(parent, "32"),
+        "33": _task_of(parent, "33"),
+    }
+    # The arguments of every copied task are the original's. Where a description speaks of the triage that this playbook does not run,
+    # it says what the task does here instead; the session's earlier state is cleared with its step, as the first release of this
+    # playbook did.
+    tasks["13"]["scriptarguments"]["key"] = {"simple": "Guardian.Loop,Guardian.Step"}
+    for key, (title, text) in INVESTIGATE_TASK_TEXTS.items():
+        tasks[key]["task"]["name"] = title or tasks[key]["task"]["name"]
+        tasks[key]["task"]["description"] = text
+    parent_inputs = {item["key"]: (item.get("value") or {}).get("simple") for item in parent["inputs"]}
+    inputs = _inputs(("prompt", "max_ticks") + INVESTIGATE_EXTRA_INPUTS, dict(
+        defaults, max_ticks="", **{key: parent_inputs.get(key) for key in INVESTIGATE_EXTRA_INPUTS}))
+    spec = {
+        "id": name, "version": -1, "name": name, "description": description or INVESTIGATE_DESCRIPTION, "starttaskid": "0",
+        "tasks": tasks, "view": "", "inputs": inputs,
         "outputs": [
             {"contextPath": "Guardian.Loop", "description": "The state of the session: status (running, done, stopped, error), the "
              "conversation, the cost and the verdict.", "type": "unknown"},
@@ -535,12 +625,22 @@ SESSION_DESCRIPTION = (
     "could not begin does not run. It does not clear the old Guardian.Loop; the calling playbook does that before it, and checks "
     "Guardian.Loop.status after it." % (TURN_PLAYBOOK, LOOP_MAX_PASSES))
 
-INVESTIGATE_DESCRIPTION = (
+INVESTIGATE_BASIC_DESCRIPTION = (
     "Investigates THIS incident with a Guardian model session: checks the kill switch, clears the old session state, runs '%s' and ends "
     "at a task that says whether the session finished. The prompt, the skill and the verdict block are those of the pack's per-incident "
     "investigation playbook (GuardianEvalInvestigate); scope_to_incident is true, so the session reads only this incident. Start it "
     "with !setPlaybook name=\"%s\". Do not start it while another Guardian session runs on the incident."
     % (SESSION_PLAYBOOK, INVESTIGATE_PLAYBOOK))
+
+
+INVESTIGATE_DESCRIPTION = (
+    "Investigates THIS incident end to end, by hand, with the stages of the investigation half of '%s': checks the kill switch and the "
+    "Job guard, routes the incident to a skill, chooses the model and resolves its profile, gathers the evidence packet, builds the "
+    "system prompt and the tool list, loads the routed skill and runs '%s', and when the session finished remembers the outcome, writes "
+    "the investigation conclusion and builds the Guardian report. There is no triage step and no severity write. The tasks are copies of "
+    "that playbook's own, made when the pack is built, so the two cannot drift. A session that did not finish ends at a task that "
+    "says so. Start it with !setPlaybook name=\"%s\". Do not start it while another Guardian session runs on the incident."
+    % (MAIN, SESSION_PLAYBOOK, INVESTIGATE_PLAYBOOK))
 
 
 RESUME_DESCRIPTION = (
@@ -659,7 +759,7 @@ def expected_files(root: pathlib.Path = REPO_ROOT) -> dict:
         files[path] = text
     investigate_defaults = input_defaults(converted["GuardianEvalInvestigate"])
     turn, session = build_turn_playbook(), build_session_playbook()
-    investigate = build_investigate_playbook(investigate_defaults, converted["GuardianAgentLoop"])
+    investigate = build_investigate_playbook(investigate_defaults, converted)
     resume = build_resume_playbook(converted["GuardianAgentLoop"])
     for new_name, spec in ((TURN_PLAYBOOK, turn), (SESSION_PLAYBOOK, session), (INVESTIGATE_PLAYBOOK, investigate), (RESUME_PLAYBOOK, resume)):
         files[directory / NEW_FILES[new_name]] = dump(spec)
@@ -667,9 +767,9 @@ def expected_files(root: pathlib.Path = REPO_ROOT) -> dict:
         deprecated_name(TURN_PLAYBOOK), deprecated_description(TURN_PLAYBOOK, TURN_DESCRIPTION)))
     files[directory / DEPRECATED_FILES[SESSION_PLAYBOOK]] = dump(build_session_playbook(
         deprecated_name(SESSION_PLAYBOOK), deprecated_description(SESSION_PLAYBOOK, SESSION_DESCRIPTION)))
-    files[directory / DEPRECATED_FILES[INVESTIGATE_PLAYBOOK]] = dump(build_investigate_playbook(
+    files[directory / DEPRECATED_FILES[INVESTIGATE_PLAYBOOK]] = dump(build_basic_investigate_playbook(
         investigate_defaults, converted["GuardianAgentLoop"], deprecated_name(INVESTIGATE_PLAYBOOK),
-        deprecated_description(INVESTIGATE_PLAYBOOK, INVESTIGATE_DESCRIPTION)))
+        deprecated_description(INVESTIGATE_PLAYBOOK, INVESTIGATE_BASIC_DESCRIPTION)))
     for name in [MAIN] + TYPES:
         files[directory / copy_file_name(name)] = dump(convert(converted[name], name, rename=True))
     return files

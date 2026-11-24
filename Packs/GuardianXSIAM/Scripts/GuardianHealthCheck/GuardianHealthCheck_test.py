@@ -1551,3 +1551,13 @@ def test_this_edition_has_no_deprecated_playbooks_to_warn_about(tenant):
     assert hc.GUARDIAN_HC_DEPRECATED_PLAYBOOKS == ()
     rows = by_name(run({})[0])
     assert "Session driver" not in rows and "Incident type playbook" not in rows  # one driver here; no deprecated names to look for
+
+
+def test_the_report_note_switch_must_be_in_the_settings(tenant):
+    assert "report_note_enabled" in hc.GUARDIAN_HC_SETTINGS_KEYS
+    data = json.loads(tenant.lists["guardian_settings"])
+    assert data["report_note_enabled"] is True
+    del data["report_note_enabled"]
+    tenant.lists["guardian_settings"] = json.dumps(data)
+    row = by_name(run({})[0])["Settings, policy and approvals"]
+    assert row["status"] == "FAIL" and "report_note_enabled" in row["detail"]

@@ -383,3 +383,69 @@ def test_the_resolution_note_is_posted_with_ignore_auto_extract(monkeypatch):
 
     assert ok is True
     assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True
+
+
+# --- a request that is no longer pending: what the analyst who answers late is told ---------------------------------------------
+
+def _closed_row(**overrides):
+    return _pending_row(**overrides)
+
+
+def test_a_request_that_expired_in_the_sweep_says_so_since_when_by_whom_and_why(monkeypatch):
+    row = _closed_row(status="expired", resolved_by="system:housekeeping", resolved_ts="2026-11-24T10:05:00Z", reason="sla_expired (pending 61.0m >= 60m SLA)")
+    _install(monkeypatch, ledger=[row])
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    text = result["error"]
+    assert ok is False and "is already resolved (status='expired')" in text and "cannot resolve twice" in text
+    assert "since 2026-11-24T10:05:00Z" in text and "set by system:housekeeping" in text and "reason: sla_expired (pending 61.0m >= 60m SLA)" in text
+    assert "counted as denied and the action was not run" in text and "ask the agent to request it again with !guardian-chat" in text
+
+
+def test_a_request_that_expired_because_the_session_was_stopped_says_so_and_a_missing_time_is_said(monkeypatch):
+    row = _closed_row(status="expired", resolved_by="system:stop", reason="stopped by an analyst: wrong case; no pass was running")
+    _install(monkeypatch, ledger=[row])
+    ok, result = resolve.guardian_approval_resolve_run("approval-1", action="deny")
+    text = result["error"]
+    assert ok is False and "since a time that was not recorded" in text and "set by system:stop" in text
+    assert "reason: stopped by an analyst: wrong case; no pass was running" in text and "the action was not run" in text and "!guardian-chat" in text
+
+
+def test_a_denied_request_says_it_was_denied_and_the_action_was_not_run(monkeypatch):
+    row = _closed_row(status="denied", resolved_by="dana", resolved_ts="2026-11-24T11:00:00Z", reason="not during the change window")
+    _install(monkeypatch, ledger=[row])
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    text = result["error"]
+    assert ok is False and "(status='denied')" in text and "set by dana" in text and "reason: not during the change window" in text
+    assert "It was denied, so the action was not run." in text and "!guardian-chat" in text
+
+
+def test_an_approved_request_says_the_agent_runs_it_and_nothing_is_left_to_resolve(monkeypatch):
+    row = _closed_row(status="approved", resolved_by="dana", resolved_ts="2026-11-24T11:00:00Z")
+    _install(monkeypatch, ledger=[row])
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    text = result["error"]
+    assert ok is False and "(status='approved')" in text and "reason: none given" in text
+    assert "the agent runs an approved request once at its next pass, or has run it already" in text and "!guardian-chat" not in text
+
+
+def test_the_reason_of_a_closed_request_is_scrubbed_and_cut_and_the_answer_stays_an_error(monkeypatch):
+    row = _closed_row(status="expired", resolved_by="system:stop", reason="x api_key=sk-FAKEFAKEFAKEFAKEFAKE0123456789 " + "y" * 400)
+    _install(monkeypatch, ledger=[row])
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    assert ok is False and "FAKEFAKE" not in result["error"] and len(result["error"]) < 900 and set(result) == {"error"}
+
+
+def test_a_request_that_was_approved_and_never_run_says_who_approved_it_when_and_that_it_did_not_run(monkeypatch):
+    row = _closed_row(status="expired", resolved_by="dana", resolved_ts="2026-11-24T11:00:00Z", expired_by="system",
+                      reason="approved but not run: the session was stopped before the action ran")
+    _install(monkeypatch, ledger=[row])
+    ok, result = resolve.guardian_approval_resolve_run("approval-1")
+    text = result["error"]
+    assert ok is False and "(status='expired')" in text and "cannot resolve twice" in text
+    assert "It was approved by dana at 2026-11-24T11:00:00Z and was not run: approved but not run: the session was stopped before the action ran." in text
+    assert "The approval was never used, so the action did not happen." in text and "!guardian-chat" in text
+    assert "counted as denied" not in text and "set by" not in text  # the expiry is not the approver's act
+    # a row with the reason only (no expired_by) is recognised too
+    row = _closed_row(status="expired", resolved_by="dana", resolved_ts="2026-11-24T11:00:00Z", reason="approved but not run: the session stalled before the action ran")
+    _install(monkeypatch, ledger=[row])
+    assert "was approved by dana at 2026-11-24T11:00:00Z and was not run" in resolve.guardian_approval_resolve_run("approval-1")[1]["error"]

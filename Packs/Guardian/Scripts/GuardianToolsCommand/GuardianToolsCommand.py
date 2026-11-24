@@ -2364,6 +2364,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3396,6 +3397,7 @@ def guardian_tools_run():
             "excluded_by_operator_boundary": catalog_payload.get("excluded_by_operator_boundary") or [],
             "description_truncated": catalog_payload.get("description_truncated") or [],
             "max_tool_def_tokens": catalog_payload.get("max_tool_def_tokens"),
+            "on_box": catalog_payload.get("on_box") if isinstance(catalog_payload.get("on_box"), dict) else None,
         },
     )
 
@@ -3437,7 +3439,37 @@ def guardian_tools_render(data):
         values = data.get(key) or []
         if values:
             lines.append("{}: {}".format(label, ", ".join(sorted(str(value) for value in values))))
+    lines.extend(guardian_tools_render_on_box(data.get("on_box")))
     return "\n".join(lines)
+
+
+def guardian_tools_render_on_box(on_box):
+    """The "on this server but not allowlisted" section: totals, then one line per brand with how many of its
+    commands are left out (read / write / unclear) and a few read-only examples. Pure."""
+    if not isinstance(on_box, dict):
+        return []
+    lines = [
+        "",
+        "### On this server but not allowlisted",
+        "",
+        "{} command(s) on {} brand(s) are installed; {} of them are on the allowlist and present, and **{}** are not "
+        "offered to the agent. Read-only ones can be added to `guardian_tool_allowlist` (a write needs `guardian_policy` "
+        "approval). The read/write label comes from the command name and `guardian_policy`; it is a hint, not a gate.".format(
+            on_box.get("total_commands", 0), on_box.get("brand_count", 0), on_box.get("allowlisted_present", 0),
+            on_box.get("not_allowlisted", 0)),
+        "",
+    ]
+    rows = on_box.get("brands") or []
+    if not rows:
+        lines.append("_(every installed command is already on the allowlist or excluded)_")
+        return lines
+    lines.append("| Brand | Left out | Read | Write | Unclear | Read-only examples |")
+    lines.append("|---|---|---|---|---|---|")
+    for row in rows:
+        lines.append("| {} | {} | {} | {} | {} | {} |".format(
+            row.get("brand"), row.get("commands"), row.get("read"), row.get("write"), row.get("unknown"),
+            ", ".join("`{}`".format(n) for n in row.get("read_examples") or []) or "-"))
+    return lines
 
 
 def main():
@@ -3458,7 +3490,7 @@ def main():
             readable_output=guardian_tools_render(data),
             outputs_prefix="Guardian.Tools",
             outputs=data,
-            raw_response=data,
+            raw_response=data, ignore_auto_extract=True,
         )
     )
 

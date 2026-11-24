@@ -194,9 +194,18 @@ def test_a_lookup_with_no_usable_answer_ends_in_a_note_not_a_stop(monkeypatch, r
     assert record["ok"] is False and record["error"] and entry["Type"] == 1 and len(tenant.calls) == 1
 
 
-def test_the_context_merge_joins_lists_merges_dicts_and_keeps_a_clash_as_a_list():
+def test_the_context_merge_joins_lists_and_keeps_a_clash_of_anything_else_as_a_list():
     merged = gl.guardian_lookup_merge_context([{"A": [1], "B": {"x": 1}, "C": "one"}, {"A": [2], "B": {"y": 2}, "C": "two"}, {}])
-    assert merged == {"A": [1, 2], "B": {"x": 1, "y": 2}, "C": ["one", "two"]}
+    assert merged == {"A": [1, 2], "B": [{"x": 1}, {"y": 2}], "C": ["one", "two"]}
+
+
+def test_two_answers_that_hold_a_dict_under_one_key_are_both_kept_and_never_merged_field_by_field(monkeypatch):
+    first = {"Type": 1, "Contents": {}, "EntryContext": {ISSUE_KEY: {"internal_id": "1001", "severity": "high"}}}
+    second = {"Type": 1, "Contents": {}, "EntryContext": {ISSUE_KEY: {"internal_id": "1001", "severity": "low"}}}
+    _tenant, entry = _run(monkeypatch, "core-get-issues", {"asset_ids": "a1"}, reply=[first, second])
+    assert [row["severity"] for row in entry["EntryContext"][ISSUE_KEY]] == ["high", "low"]
+    assert gl.guardian_lookup_merge_context([{"K": [{"a": 1}]}, {"K": {"a": 2}}, {"K": {"a": 3}}]) == {"K": [{"a": 1}, {"a": 2}, {"a": 3}]}
+    assert gl.guardian_lookup_merge_context([{"K": {"a": 1}}, {"K": [{"a": 2}, {"a": 3}]}]) == {"K": [{"a": 1}, {"a": 2}, {"a": 3}]}
 
 
 def test_an_overlong_value_is_cut():

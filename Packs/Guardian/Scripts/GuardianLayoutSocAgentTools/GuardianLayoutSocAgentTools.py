@@ -2353,6 +2353,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3601,7 +3602,7 @@ def main():
         return_results(
             guardian_html_or_fallback(
                 lambda: guardian_soc_agent_render_html(allowlist, snapshot),
-                lambda: CommandResults(readable_output=guardian_soc_agent_render(allowlist, snapshot)),
+                lambda: CommandResults(readable_output=guardian_soc_agent_render(allowlist, snapshot), ignore_auto_extract=True),
             )
         )
     except Exception as exc:

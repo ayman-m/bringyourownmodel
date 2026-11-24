@@ -27,7 +27,7 @@ def guardian_layout_part_entry():
         if entry.get("Type") != GUARDIAN_LAYOUT_ERROR_ENTRY_TYPE and isinstance(contents, str) and contents.strip():
             return entry
     return {"Type": 1, "ContentsFormat": "html",
-            "Contents": '<div style="opacity:.7;font-size:12px">{}</div>'.format(GUARDIAN_LAYOUT_NOTE)}
+            "Contents": '<div style="opacity:.7;font-size:12px">{}</div>'.format(GUARDIAN_LAYOUT_NOTE), "IgnoreAutoExtract": True}
 
 
 def main():
@@ -36,7 +36,7 @@ def main():
     except Exception as exc:  # a display section must never surface a traceback
         demisto.error("GuardianLayoutAssessmentStory failed: {}".format(exc))
         demisto.results({"Type": 1, "ContentsFormat": "html",
-                         "Contents": '<div style="opacity:.7;font-size:12px">{}</div>'.format(GUARDIAN_LAYOUT_NOTE)})
+                         "Contents": '<div style="opacity:.7;font-size:12px">{}</div>'.format(GUARDIAN_LAYOUT_NOTE), "IgnoreAutoExtract": True})
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

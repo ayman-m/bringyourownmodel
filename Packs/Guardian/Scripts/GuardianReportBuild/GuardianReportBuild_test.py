@@ -576,7 +576,7 @@ def test_report_max_calls_is_read_and_capped_at_the_three_groups(monkeypatch):
         _tenant(monkeypatch, lists={"guardian_settings": {} if raw is None else {"report_max_calls": raw}})
         assert rb.guardian_report_read_settings()["max_calls"] == expected, raw
     _tenant(monkeypatch, lists={})
-    assert rb.guardian_report_read_settings() == {"enabled": True, "max_calls": 3}
+    assert rb.guardian_report_read_settings() == {"enabled": True, "note_enabled": True, "max_calls": 3}
 
 
 def test_the_runs_routed_model_is_passed_and_dropped_for_a_provider_that_cannot_serve_it(monkeypatch):
@@ -1262,3 +1262,135 @@ def test_a_kill_switch_thrown_during_the_model_calls_stops_the_verdict_write(mon
     assert writes == [] and "Guardian.Loop.verdict.techniques" not in dict(log["context"])
     assert record["verdict_techniques"] == {} and any("kill switch is on" in e for e in record["errors"])
 
+
+
+# --- the report as one War Room note (tenants without the report page) -----------------------------------------------
+
+def _full_record():
+    story = dict(STORY, attack=[dict(STORY["attack"][0], tech="T1086", name="PowerShell", evidence="Beacon every 60 s")])
+    return _generate(Model(CORE, story, CLOSE))
+
+
+def test_the_report_note_has_the_sections_an_analyst_needs_and_no_html():
+    note = rb.guardian_report_note(_full_record())
+    for part in ("### Guardian report", "**Verdict:**", "#### Key findings", "#### ATT&CK techniques", "#### Timeline",
+                 "#### Recommended actions", "#### Gaps"):
+        assert part in note, part
+    assert "T1059.001 PowerShell" in note and "powershell.exe started" in note and "Block the domain" in note
+    assert "(t2 domain)" in note  # the finding says which tool call it rests on
+    assert "<" not in note.replace("\\<", "") and "</" not in note
+
+
+def test_untrusted_text_cannot_make_a_link_an_image_or_a_tag_in_the_note():
+    record = _full_record()
+    record["report"]["findings"] = [{"text": "see [x](http://example.org/a) ![i](http://example.org/b.png) <b>bold</b> `code` | cell *em*",
+                                     "ref": []}]
+    note = rb.guardian_report_note(record)
+    finding = next(line for line in note.splitlines() if line.startswith("- see"))
+    for char in "[]<>`|*!":
+        assert char not in finding.replace("\\" + char, ""), char
+
+
+def test_the_note_is_capped_in_bytes_and_says_so():
+    record = _full_record()
+    record["report"]["timeline"] = [{"t": "2026-10-27T21:31:00Z", "event": "\u00e9" * 220, "src": "EDR", "ref": []} for _ in range(25)]
+    record["report"]["findings"] = [{"text": "\u4e2d" * 300, "ref": []} for _ in range(10)]
+    note = rb.guardian_report_note(record)
+    assert len(note.encode("utf-8")) <= rb.GUARDIAN_REPORT_NOTE_MAX_BYTES == 20000
+    shorter = dict(record, report=dict(record["report"], timeline=record["report"]["timeline"][:2], findings=[], attack=[], actions=[]))
+    assert "was cut" not in rb.guardian_report_note(shorter)
+    capped = dict(record, report=dict(record["report"], timeline=record["report"]["timeline"] * 20))
+    assert capped["report"]["timeline"] and len(rb.guardian_report_note(capped).encode("utf-8")) <= 20000
+    assert "was cut" in rb.guardian_report_note(capped)
+
+
+def test_there_is_no_note_without_a_report():
+    assert rb.guardian_report_note({"report": None}) == "" and rb.guardian_report_note(None) == ""
+    assert rb.guardian_report_post_note({"report": None}) == "none"
+
+
+def test_run_all_posts_the_report_as_one_markdown_note_with_the_tag(monkeypatch):
+    log = _tenant(monkeypatch, context={"Loop": LOOP, "ToolCatalog": [{"function": {"name": n}} for n in TOOLS]}, replies=[CORE, STORY, CLOSE])
+    rb.guardian_report_run_all()
+    notes = [a for c, a in log["execute"] if c == "addEntries"]
+    assert len(notes) == 1
+    entry = notes[0]["entries"][0]
+    assert entry["ContentsFormat"] == "markdown" and entry["Note"] is True and entry["Tags"] == ["guardian-report"]
+    assert "### Guardian report" in entry["Contents"]
+    record = dict(log["context"])["Guardian.Report"]
+    assert record["war_room_note"] == "posted"
+    audit = [a for c, a in log["execute"] if c == "GuardianAuditWrite"][0]
+    assert json.loads(audit["detail"])["war_room_note"] == "posted"
+
+
+def test_run_all_posts_no_note_when_no_report_was_built(monkeypatch):
+    log = _tenant(monkeypatch, context={"Loop": LOOP, "ToolCatalog": []}, replies=["no json", "no json", "no json", "no json", "no json", "no json"])
+    rb.guardian_report_run_all()
+    assert [c for c, a in log["execute"] if c == "addEntries"] == [] and dict(log["context"])["Guardian.Report"]["war_room_note"] == "none"
+
+
+def test_a_failed_note_does_not_stop_the_step(monkeypatch):
+    log = _tenant(monkeypatch, context={"Loop": LOOP, "ToolCatalog": []}, replies=[CORE, STORY, CLOSE])
+    original = rb.guardian_execute
+
+    def execute(command, args, using=None):
+        if command == "addEntries":
+            return {"ok": False, "data": None, "error": "boom api_key=" + FAKE_KEY, "retryable": False, "is_auth_error": False}
+        return original(command, args, using)
+
+    monkeypatch.setattr(rb, "guardian_execute", execute)
+    rb.guardian_report_run_all()
+    status = dict(log["context"])["Guardian.Report"]["war_room_note"]
+    assert status.startswith("failed: boom") and FAKE_KEY not in status
+
+
+def test_the_report_note_defangs_links_in_tool_and_model_text():
+    record = _full_record()
+    record["report"]["headline"] = "Beacon to " + LINKY
+    record["report"]["findings"] = [{"text": LINKY, "ref": []}]
+    record["report"]["timeline"] = [{"t": "2026-10-27T21:31:00Z", "event": LINKY, "src": "www.src.example.org", "ref": []}]
+    record["report"]["gaps"] = [LINKY]
+    record["report"]["attack"] = [{"tech": "T1071.001", "name": "Web Protocols", "tactic": "Command and Control", "evidence": LINKY}]
+    record["report"]["actions"] = [{"p": 1, "action": LINKY, "owner": "analyst", "approval": True, "cmd": "domain url=http://evil.example.org"}]
+    note = rb.guardian_report_note(record)
+    for needle in ("http://", "https://", "ftp://", "www.", "@corp", "evil.example", "bad.example"):
+        assert needle not in note, needle
+    assert "hxxp" in note and "me\\[@\\]corp" in note
+
+
+def test_the_report_note_is_posted_with_ignore_auto_extract(monkeypatch):
+    log = _tenant(monkeypatch, context={"Loop": LOOP, "ToolCatalog": [{"function": {"name": n}} for n in TOOLS]}, replies=[CORE, STORY, CLOSE])
+    rb.guardian_report_run_all()
+    notes = [a for c, a in log["execute"] if c == "addEntries"]
+    assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True
+
+
+def _note_switch(monkeypatch, setting):
+    settings = {"report_enabled": True}
+    if setting is not None:
+        settings["report_note_enabled"] = setting
+    log = _tenant(monkeypatch, lists={"guardian_settings": settings}, replies=[CORE, STORY, CLOSE])
+    rb.guardian_report_run_all()
+    return log, dict(log["context"])["Guardian.Report"]
+
+
+@pytest.mark.parametrize("setting", [None, True, "true", "yes"])
+def test_the_note_is_posted_unless_report_note_enabled_says_otherwise(monkeypatch, setting):
+    log, record = _note_switch(monkeypatch, setting)
+    assert len([c for c, a in log["execute"] if c == "addEntries"]) == 1 and record["war_room_note"] == "posted"
+
+
+@pytest.mark.parametrize("setting", [False, "false", "no", "0", "off"])
+def test_report_note_enabled_false_skips_the_note_and_nothing_else(monkeypatch, setting):
+    log, record = _note_switch(monkeypatch, setting)
+    assert [c for c, a in log["execute"] if c == "addEntries"] == [] and record["war_room_note"] == "off"
+    assert record["report"] and record["calls"] >= 1  # the report is built and kept as before
+    assert json.loads([a for c, a in log["execute"] if c == "GuardianAuditWrite"][0]["detail"])["war_room_note"] == "off"
+
+
+def test_the_settings_reader_reports_the_note_switch_apart_from_the_report_switch(monkeypatch):
+    for data, expected in (({}, (True, True)), ({"report_note_enabled": False}, (True, False)),
+                           ({"report_enabled": False, "report_note_enabled": True}, (False, True))):
+        monkeypatch.setattr(rb, "guardian_report_load_list_json", lambda name, data=data: (data, ""))
+        settings = rb.guardian_report_read_settings()
+        assert (settings["enabled"], settings["note_enabled"]) == expected, data

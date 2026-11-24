@@ -151,9 +151,24 @@ def test_entries_that_are_not_errors_but_carry_no_context_still_count_as_an_answ
     assert entry["EntryContext"]["Guardian.Lookup.cve"]["ok"] is True and set(entry["EntryContext"]) == {"Guardian.Lookup.cve"}
 
 
-def test_the_context_merge_joins_lists_merges_dicts_and_keeps_a_clash_as_a_list():
+def test_the_context_merge_joins_lists_and_keeps_a_clash_of_anything_else_as_a_list():
     merged = gl.guardian_lookup_merge_context([{"A": [1], "B": {"x": 1}, "C": "one"}, {"A": [2], "B": {"y": 2}, "C": "two"}, {}])
-    assert merged == {"A": [1, 2], "B": {"x": 1, "y": 2}, "C": ["one", "two"]}
+    assert merged == {"A": [1, 2], "B": [{"x": 1}, {"y": 2}], "C": ["one", "two"]}
+
+VENDOR_A = {"Type": 1, "Contents": {}, "EntryContext": {"DBotScore(val.Indicator && val.Indicator == obj.Indicator && val.Vendor == obj.Vendor)": {
+    "Indicator": "203.0.113.50", "Vendor": "VendorA", "Score": 3}}}
+VENDOR_B = {"Type": 1, "Contents": {}, "EntryContext": {"DBotScore(val.Indicator && val.Indicator == obj.Indicator && val.Vendor == obj.Vendor)": {
+    "Indicator": "203.0.113.50", "Vendor": "VendorB", "Score": 1}}}
+
+
+def test_two_vendors_answers_for_one_indicator_are_both_kept_and_never_merged_field_by_field(monkeypatch):
+    _tenant, entry = _run(monkeypatch, "ip", {"ip": "203.0.113.50"}, reply=[VENDOR_A, VENDOR_B])
+    shared = entry["EntryContext"]["DBotScore(val.Indicator && val.Indicator == obj.Indicator && val.Vendor == obj.Vendor)"]
+    assert [(row["Vendor"], row["Score"]) for row in shared] == [("VendorA", 3), ("VendorB", 1)]
+    assert gl.guardian_lookup_merge_context([{"K": {"a": 1}}, {"K": {"a": 2}}]) == {"K": [{"a": 1}, {"a": 2}]}
+    assert gl.guardian_lookup_merge_context([{"K": [{"a": 1}]}, {"K": {"a": 2}}, {"K": {"a": 3}}]) == {"K": [{"a": 1}, {"a": 2}, {"a": 3}]}
+    assert gl.guardian_lookup_merge_context([{"K": {"a": 1}}, {"K": [{"a": 2}, {"a": 3}]}]) == {"K": [{"a": 1}, {"a": 2}, {"a": 3}]}
+
 
 
 def test_an_overlong_value_is_cut():
@@ -192,3 +207,84 @@ def test_the_success_entry_keeps_auto_extraction_so_the_indicators_of_a_lookup_a
 def test_the_failure_entry_is_posted_with_ignore_auto_extract_because_its_error_text_can_hold_host_names(monkeypatch):
     _tenant, failed = _run(monkeypatch, "ip", {"ip": "203.0.113.50"}, exc=RuntimeError("down"))
     assert failed["Type"] == 1 and failed["IgnoreAutoExtract"] is True
+
+
+# --- what this lookup returned, under a key of Guardian's own, in the entry's own context --------------------------------------
+
+class Context(object):
+    """The incident context as the lookup could see it. Every write goes to `writes`: a lookup must make none, because only the last
+    context write of a run survives on a server once a note with an indicator in it has been posted."""
+    def __init__(self):
+        self.writes = []
+
+    def install(self, monkeypatch):
+        monkeypatch.setattr(gl.demisto, "context", lambda: {})
+        monkeypatch.setattr(gl.demisto, "setContext", lambda path, value: self.writes.append((path, value)))
+        return self
+
+
+def test_a_lookup_that_returned_something_puts_its_context_under_guardian_lookupdata_in_the_same_entry_with_plain_keys(monkeypatch):
+    context = Context().install(monkeypatch)
+    tenant, entry = _run(monkeypatch, "ip", {"ip": "203.0.113.50"}, reply=[IP_ENTRY, IP_ENTRY_B])
+    assert len(tenant.results) == 1 and context.writes == []  # one entry, and no separate context write
+    data = entry["EntryContext"]["Guardian.LookupData.ip"]
+    assert sorted(data) == ["DBotScore", "IP"]  # plain keys, not `IP(val.Address && val.Address == obj.Address)`
+    assert [row["Address"] for row in data["IP"]] == ["203.0.113.50", "203.0.113.50"] and len(data["DBotScore"]) == 2
+    assert entry["EntryContext"]["IP(val.Address && val.Address == obj.Address)"] == data["IP"]  # the shared paths are still written
+
+
+def test_each_lookup_writes_only_its_own_result_so_that_nothing_is_read_or_merged_and_two_lookups_do_not_depend_on_their_order(monkeypatch):
+    context = Context().install(monkeypatch)
+    _t1, first = _run(monkeypatch, "ip", {"ip": "203.0.113.50"}, reply=[IP_ENTRY])
+    _t2, second = _run(monkeypatch, "ip", {"ip": "203.0.113.51"}, reply=[IP_ENTRY_B])
+    assert context.writes == []
+    assert [r["Address"] for r in first["EntryContext"]["Guardian.LookupData.ip"]["IP"]] == ["203.0.113.50"]
+    assert [r["Address"] for r in second["EntryContext"]["Guardian.LookupData.ip"]["IP"]] == ["203.0.113.50"]  # its own reply, nothing of the first
+    assert json.dumps(first["EntryContext"]["Guardian.LookupData.ip"]) != json.dumps(second["EntryContext"]["Guardian.LookupData.ip"])
+
+
+def test_a_lookup_that_returned_nothing_writes_no_lookup_data(monkeypatch):
+    context = Context().install(monkeypatch)
+    for command, args, reply in (("endpoint", {"hostname": "lt-042"}, [NO_MODULES]), ("ip", {"ip": ""}, [IP_ENTRY]),
+                                 ("ip", {"ip": "203.0.113.50"}, [{"Type": 1, "Contents": "ok"}])):  # an error, no argument, an answer with no context
+        _tenant, entry = _run(monkeypatch, command, args, reply=reply)
+        assert not [k for k in entry["EntryContext"] if k.startswith("Guardian.LookupData")]
+    assert context.writes == []
+
+
+def test_the_script_makes_no_context_write_of_its_own():
+    import pathlib
+    source = pathlib.Path(gl.__file__).read_text().split("# </GUARDIAN_COMMON_INJECT>")[1]
+    for word in ("setContext", "guardian_ctx_write", "guardian_ctx_read", "demisto.context"):
+        assert word not in source, word
+
+
+def test_the_data_of_one_lookup_is_capped_and_a_cut_is_marked_with_the_size_it_had():
+    big = {"DBotScore": [{"Indicator": str(i), "Pad": "x" * 200} for i in range(2000)], "IP": [{"Address": "203.0.113.50"}]}
+    original = len(json.dumps(big))
+    capped = gl.guardian_lookup_cap(big, 5000)
+    assert len(json.dumps(capped)) <= 5000 and capped["_truncated"] is True and capped["_original_chars"] == original
+    assert len(capped["DBotScore"]) < 2000 and capped["IP"] == [{"Address": "203.0.113.50"}]
+    assert gl.guardian_lookup_cap({"IP": [1]}, 5000) == {"IP": [1]}
+
+
+def test_a_value_that_is_still_too_large_becomes_a_marked_text_that_says_how_big_it_was():
+    huge = {"Note": "y" * 9000}
+    capped = gl.guardian_lookup_cap(huge, 5000)
+    assert len(json.dumps(capped)) <= 5000 and capped["_truncated"] is True and capped["_original_chars"] == len(json.dumps(huge))
+    assert capped["text"].endswith("[cut: {:,} characters in all]".format(len(json.dumps(huge))))
+    assert set(capped) == {"_truncated", "_original_chars", "text"}
+
+
+def test_the_yml_declares_the_lookup_data_output():
+    import yaml
+    from pathlib import Path
+    outputs = [o["contextPath"] for o in yaml.safe_load((Path(gl.__file__).with_suffix(".yml")).read_text())["outputs"]]
+    assert "Guardian.LookupData" in outputs
+
+
+def test_both_vendors_answers_are_in_the_lookup_data_too(monkeypatch):
+    Context().install(monkeypatch)
+    _tenant, entry = _run(monkeypatch, "ip", {"ip": "203.0.113.50"}, reply=[VENDOR_A, VENDOR_B])
+    scores = entry["EntryContext"]["Guardian.LookupData.ip"]["DBotScore"]
+    assert [(row["Vendor"], row["Score"]) for row in scores] == [("VendorA", 3), ("VendorB", 1)]

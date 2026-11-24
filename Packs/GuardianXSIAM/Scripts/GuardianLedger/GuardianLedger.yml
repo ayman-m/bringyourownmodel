@@ -1,0 +1,22 @@
+args: []
+comment: >-
+  `!guardian-ledger` shows the tool-call ledger of this issue's Guardian session as markdown in the War Room, for a server whose issue type
+  has no layout. It is the text form of the "Guardian Tool-Call Ledger" section of the Guardian tab (run by `GuardianLayoutToolLedger` with
+  `format=markdown`), held to the same 30,000 bytes, and read-only. It shows an empty state, not an error, when
+  there is nothing to show yet. This is an operator-only command and is not on the agent's tool allowlist.
+commonfields:
+  id: guardian-ledger
+  version: -1
+enabled: true
+name: guardian-ledger
+outputs: []
+script: '-'
+system: false
+tags: []
+timeout: '0'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.11.10.116949
+fromversion: 6.10.0
+marketplaces:
+- marketplacev2

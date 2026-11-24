@@ -924,6 +924,15 @@ def test_commands_without_a_hint_keep_their_description():
     assert tcb.guardian_command_to_tool_schema(command)["function"]["description"] == "Returns cases."
 
 
+@pytest.mark.parametrize("name", ["guardian-approvals", "guardian-ledger", "guardian-trace"])
+def test_build_tool_catalog_never_exposes_the_approvals_ledger_and_trace_commands(monkeypatch, name):
+    assert name in tcb.GUARDIAN_OPERATOR_ONLY_COMMANDS
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"Guardian": [_command(name, description="An operator command.")]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": [name]})
+    result = tcb.guardian_build_tool_catalog()
+    assert result["ok"] is True and result["data"]["catalog"] == [] and result["data"]["excluded_by_operator_boundary"] == [name]
+
+
 # --- what is on the tenant but not allowlisted ----------------------------------------------------
 
 

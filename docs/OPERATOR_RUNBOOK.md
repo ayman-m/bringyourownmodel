@@ -216,7 +216,7 @@ investigate it:
    `DataExposure`, `Vulnerability`) or `GuardianTriageOther`. Each typed one runs read-only lookups
    (`ip`/`domain`/`url`/`file` reputation, `endpoint`, `cve`, `GetUserData`, `GetEndpointData`, all run through
    `GuardianLookup` so that an integration or content script that is not installed ends in a note and never stops the
-   playbook, plus a narrow `SearchIncidentsV2`), each skipped when its input is empty and continuing on error, adds them to the evidence packet,
+   playbook, plus a narrow `SearchIncidentsV2`), each skipped when its input is empty and continuing on error, adds them to the evidence packet (the section `Guardian.LookupData`: only what this run's lookups returned, because the playbook clears that key before its first lookup and `GuardianLookup` also puts each result there, in the context of its own entry; whatever an earlier playbook or run left under `IP`, `File` or `DBotScore` is not pinned),
    and runs a full investigation (`Run the investigation session`: the same judging, memory and calibration rules in every
    branch) that writes a case note and a verdict, and stores a memory row (`GuardianRunCapture`). `Other` has no lookups
    and runs the same investigation on the skill the incident route chose.
@@ -235,7 +235,7 @@ conclusion is dropped, and a suggested command must be one of the run's tools. T
 and at worst six (one repair request for each part whose reply has no usable JSON), charged to the cost ledger under the trigger `report_build`,
 with one `report_build` audit row and a short War Room note (calls, seconds, entities, techniques, unverified items,
 errors). It never fails the run: when it cannot build a report the tab shows the assessment card as before, and a report
-of an earlier run on the same incident is never shown. **To turn it off**, set `report_enabled` to `false` in
+of an earlier run on the same incident is never shown. The report is also posted as one markdown note in the War Room, tagged `guardian-report` (at most 20,000 bytes), so an incident type that does not carry the Guardian tab still has it; `report_note_enabled` set to `false` skips only that note. **To turn it off**, set `report_enabled` to `false` in
 `Lists/list-guardian_settings.json` and install the pack again (no model call is then made); `report_max_calls` (default 3)
 limits how many of the three parts are asked for. The prompt is the List `guardian_prompt_report`. With the kill switch
 on, the step does nothing, and the kill switch is read again before every later call. It is also skipped, with a note, for a
@@ -283,9 +283,14 @@ ignored and the setting decides. A value in the setting that is neither `loop` n
 
 **Where the session starts.** Every playbook that starts a session (`GuardianTriageAndInvestigateIncident`, the seven
 `GuardianTriage<Type>` playbooks, `GuardianAgentLoop`, `GuardianEvalInvestigate`) calls `Guardian Session` where it once ran the tick.
-The playbook `Guardian Investigate This Incident` investigates one incident, started by hand (`!setPlaybook name="Guardian Investigate
-This Incident"`); it checks the kill switch first. After the session each playbook checks `Guardian.Loop.status`: only `done` goes on to the
-summary and the report; `stopped` and `error` end the Guardian part with one note that gives the reason.
+The playbook `Guardian Investigate This Incident` is the hand-run investigation of one incident (`!setPlaybook name="Guardian Investigate
+This Incident"`) and does what the investigation half of `GuardianTriageAndInvestigateIncident` does, with no triage step and no
+severity write: it checks the kill switch and the Job guard, routes the incident to a skill (an incident that needs no model session
+gets a note and ends), chooses the model and resolves its profile, gathers the evidence packet, builds the system prompt and the tool
+list, clears the earlier session state, loads the routed skill and runs `Guardian Session` on it. After the session each playbook checks
+`Guardian.Loop.status`: only `done` goes on (in this one: the run capture, the investigation conclusion and the report); `stopped` and `error`
+end the Guardian part with one note that gives the reason. Its tasks are copies of the parent's own, made by the generator
+(`scripts/generate_session_playbooks.py`), so the two cannot drift. Inputs: `prompt`, `max_ticks`, `apply_changes` and `investigate_max_ticks`.
 
 **The `resume` input** has two kinds of value. `Guardian Session` begins a new session when it is empty or `false`.
 - `true` (what `GuardianAgentLoop` passes, so running it again continues the earlier session): a session that is still running
@@ -379,7 +384,12 @@ is **gated**: the agent proposes it, the bridge parks it (it does **not** execut
 request to the War Room + the approvals queue.
 
 - **See pending approvals:** the **GuardianObservability dashboard** (Approvals Queue widget), or the
-  incident's recommended-actions section, or `GET /lists/download/guardian_approvals_ledger`.
+  incident's recommended-actions section, or `!guardian-approvals` (a table with the approval ids, for this incident; `all=true` for
+  every incident, oldest first, at most 50 rows; use it where the incident type has no layout. `all=true` shows the pending approvals
+  of every incident to anyone who can run the command: on a server with restricted roles, restrict `!guardian-approvals` the way you
+  restrict `!guardian-approve` and `!guardian-deny`), or
+  `GET /lists/download/guardian_approvals_ledger`. `!guardian-ledger` and `!guardian-trace` show the tool-call ledger and the
+  reasoning trace of this incident's session as markdown, the text form of the two sections of the Guardian tab.
 - **Approve:** in the incident War Room,
   ```
   !guardian-approve approval_id=<id>
@@ -480,7 +490,7 @@ blocked (including pre-approved/autonomous ones).
 | Start a run | New Incident → type *Guardian Agent Run* (or wait for the intake Job) |
 | Talk to the agent | `!guardian-chat message="…"` in the incident War Room |
 | Stop a session / continue it | `!guardian-stop reason="…"` / `!setPlaybook name="Guardian Resume Session"` |
-| See pending approvals | Dashboard (Approvals Queue) / `guardian_approvals_ledger` |
+| See pending approvals | Dashboard (Approvals Queue) / `!guardian-approvals [all=true]` / `guardian_approvals_ledger` |
 | Approve / deny | `!guardian-approve approval_id=<id>` / `!guardian-deny approval_id=<id> reason=…` |
 | Confirm high-impact | `!guardian-approve approval_id=<id> confirm=CONFIRM` |
 | Enable autonomy (an incident) | set *Guardian Approval Mode* = `bypass` (high-impact still gated) |

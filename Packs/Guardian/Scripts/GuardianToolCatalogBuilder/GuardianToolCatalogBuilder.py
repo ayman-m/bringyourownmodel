@@ -2360,6 +2360,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3258,6 +3259,9 @@ GUARDIAN_OPERATOR_ONLY_COMMANDS = frozenset(
         "guardian-deny",
         "guardian-killswitch",
         "guardian-stop",
+        "guardian-approvals",
+        "guardian-ledger",
+        "guardian-trace",
         "guardian-tools",
         "guardian-model",
         "guardian-cost",
@@ -3626,6 +3630,83 @@ def guardian_load_effective_allowlist():
     return guardian_envelope(True, data={"payload": checked["data"], "source": "baseline_fallback"})
 
 
+#: Words in a command name that mean it changes something, and words that mean it only reads. Used only to
+#: label the commands the allowlist leaves out (`guardian_summarize_on_box`); the real boundary is the allowlist
+#: and `guardian_policy`, never this heuristic.
+GUARDIAN_WRITE_VERB_TOKENS = frozenset((
+    "add", "create", "delete", "remove", "update", "set", "run", "execute", "isolate", "unisolate", "block", "blocklist",
+    "allowlist", "quarantine", "kill", "terminate", "restore", "retrieve", "push", "sync", "send", "insert", "upload",
+    "install", "enable", "disable", "scan", "start", "stop", "reset", "change", "approve", "resolve", "close", "assign",
+    "tag", "submit", "post", "put", "patch", "reply", "move", "mark", "revoke", "rotate", "replace", "exclusion",
+))
+GUARDIAN_READ_VERB_TOKENS = frozenset((
+    "get", "list", "search", "query", "find", "show", "check", "view", "fetch", "read", "describe", "lookup", "download",
+))
+GUARDIAN_ON_BOX_EXAMPLES_PER_BRAND = 6
+
+
+def guardian_command_access_kind(name, policy_names):
+    """``"write"``, ``"read"`` or ``"unknown"`` for a command name: in `guardian_policy` or carrying a write verb
+    is a write; carrying a read verb (and no write verb) is a read. A hint for the operator, not a gate."""
+    if name in policy_names:
+        return "write"
+    tokens = set(str(name).lower().replace("_", "-").split("-"))
+    if tokens & GUARDIAN_WRITE_VERB_TOKENS:
+        return "write"
+    if tokens & GUARDIAN_READ_VERB_TOKENS:
+        return "read"
+    return "unknown"
+
+
+def guardian_summarize_on_box(all_supported, allowlist_commands, denylist_bare, policy_names):
+    """What the server has that the allowlist leaves out, so an operator can see what Guardian is missing.
+
+    :return: ``{"total_commands", "brand_count", "allowlisted_present", "not_allowlisted", "brands": [{"brand",
+        "commands", "read", "write", "unknown", "read_examples"}]}`` with brands that have at least one
+        command left out, largest first. Compact: examples are names only.
+    :rtype: ``dict``
+    """
+    allowed = {c for c in allowlist_commands if isinstance(c, str)}
+    seen_names, brands = set(), []
+    left_out_names = set()
+    for brand in sorted(all_supported.keys(), key=str):
+        commands = all_supported.get(brand) or []
+        if not isinstance(commands, list):
+            continue
+        row = {"brand": str(brand), "commands": 0, "read": 0, "write": 0, "unknown": 0, "read_examples": []}
+        for command in commands:
+            name = command.get("name") if isinstance(command, dict) else None
+            if not name:
+                continue
+            seen_names.add(name)
+            if name in allowed or name in denylist_bare or name in GUARDIAN_OPERATOR_ONLY_COMMANDS or name in left_out_names:
+                continue
+            left_out_names.add(name)
+            kind = guardian_command_access_kind(name, policy_names)
+            row["commands"] += 1
+            row[kind] += 1
+            if kind == "read" and len(row["read_examples"]) < GUARDIAN_ON_BOX_EXAMPLES_PER_BRAND:
+                row["read_examples"].append(name)
+        if row["commands"]:
+            brands.append(row)
+    brands.sort(key=lambda r: (-r["commands"], r["brand"]))
+    return {
+        "total_commands": len(seen_names),
+        "brand_count": len([b for b in all_supported if isinstance(all_supported.get(b), list) and all_supported.get(b)]),
+        "allowlisted_present": len(seen_names & allowed),
+        "not_allowlisted": len(left_out_names),
+        "brands": brands,
+    }
+
+
+def guardian_policy_command_names():
+    """The command names `guardian_policy` tiers (every one of them changes something). Empty when unreadable."""
+    result = guardian_load_curation_list("guardian_policy")
+    if result["ok"] and isinstance(result["data"], dict):
+        return {k for k in result["data"] if isinstance(k, str) and not k.startswith("_")}
+    return set()
+
+
 def guardian_build_tool_catalog(use_snapshot=False, model_params=None):
     """Build the Guardian LLM tool catalogue from the live XSOAR command
     surface, curated by the allowlist/denylist Lists.
@@ -3779,6 +3860,11 @@ def guardian_build_tool_catalog(use_snapshot=False, model_params=None):
 
     catalog = [schema_by_name[name] for name in kept_names]
     token_estimate = guardian_estimate_tokens(json.dumps(catalog))
+    try:
+        on_box = guardian_summarize_on_box(all_supported, allowlist_commands, denylist_bare, guardian_policy_command_names())
+    except Exception as exc:  # a summary of what is NOT offered must never stop the catalogue being built
+        demisto.debug("GuardianToolCatalogBuilder: could not summarize the commands on the box: {}".format(exc))
+        on_box = None
 
     return guardian_envelope(
         True,
@@ -3799,8 +3885,21 @@ def guardian_build_tool_catalog(use_snapshot=False, model_params=None):
             "excluded_by_operator_boundary": excluded_by_operator_boundary,
             "missing_on_box": missing_on_box,
             "denylist_arg_rules": denylist_arg_rules,
+            "on_box": on_box,
         },
     )
+
+
+def guardian_on_box_counts(on_box):
+    """The on-box summary without its examples: what goes into the run context (counts only)."""
+    if not isinstance(on_box, dict):
+        return None
+    return {
+        "TotalCommands": on_box.get("total_commands"),
+        "BrandCount": on_box.get("brand_count"),
+        "AllowlistedPresent": on_box.get("allowlisted_present"),
+        "NotAllowlisted": on_box.get("not_allowlisted"),
+    }
 
 
 def guardian_catalog_builder_parse_model_params(raw):
@@ -3851,6 +3950,7 @@ def main():
         "ExcludedByOperatorBoundary": data["excluded_by_operator_boundary"],
         "MissingOnBox": data["missing_on_box"],
         "DenylistArgRules": data["denylist_arg_rules"],
+        "OnBox": guardian_on_box_counts(data.get("on_box")),
     }
     guardian_ctx_write("ToolCatalogMeta", meta)
 
@@ -3887,7 +3987,7 @@ def main():
             outputs_key_field="IncidentId",
             # Never the catalogue itself, and not the list of every configured command name either.
             outputs={key: value for key, value in meta.items() if key != "ConfiguredCommands"},
-            raw_response=data,
+            raw_response=data, ignore_auto_extract=True,
         )
     )
 

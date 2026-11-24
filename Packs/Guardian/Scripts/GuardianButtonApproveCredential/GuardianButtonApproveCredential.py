@@ -101,6 +101,24 @@ def guardian_button_scope_error(approval_id):
         )
     return None
 
+def _guardian_button_wake_line(entries, denied=False):
+    """What `guardian-approve` / `guardian-deny` reported about the session's wait (the entry's `wait_completed`), as a line, or ``""``."""
+    contents = None
+    for entry in entries or []:
+        if isinstance(entry, dict) and isinstance(entry.get("Contents"), dict) and ("wait" in entry["Contents"] or "wait_completed" in entry["Contents"]):
+            contents = entry["Contents"]
+    if contents is None:
+        return ""
+    wait = contents.get("wait") or ("woken" if contents.get("wait_completed") else "none_parked")
+    if wait == "woken":
+        return "The session was parked on this approval and continues now{}.".format(", without the action" if denied else "")
+    return {
+        "none_parked": "No session was woken: none was parked on this approval. A running session reads the resolution at its next pass.",
+        "parked_not_woken": "The session is parked on this approval but could not be woken just now; the hourly housekeeping sweep wakes it.",
+        "wake_failed": "The wake-up failed; if a session is parked on this approval, the hourly housekeeping sweep wakes it.",
+    }.get(wait, "")
+
+
 GUARDIAN_BUTTON_CONFIRM_VALUE = "CONFIRM"
 
 
@@ -120,7 +138,9 @@ def guardian_button_approve_credential(approval_id, confirm):
     )
     if not ok:
         return False, result
-    return True, "Approval {} approved (credential tier). The agent runs it once on its next reasoning tick.".format(approval_id)
+    text = "Approval {} approved (credential tier). The agent runs it once on its next reasoning tick.".format(approval_id)
+    wake = _guardian_button_wake_line(result)
+    return True, "{} {}".format(text, wake) if wake else text
 
 
 def main():
@@ -133,7 +153,7 @@ def main():
     if not ok:
         return_error(text)
         return
-    return_results(CommandResults(readable_output=text))
+    return_results(CommandResults(readable_output=text, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

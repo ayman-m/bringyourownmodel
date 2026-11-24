@@ -7,7 +7,8 @@ import GuardianLayoutAssessmentFindings as wrapper
 
 HTML_ENTRY = {"Type": 1, "ContentsFormat": "html", "Contents": '<div style="font-size:13px">the part</div>', "HumanReadable": "x"}
 NOTE = {"Type": 1, "ContentsFormat": "html",
-        "Contents": '<div style="opacity:.7;font-size:12px">The assessment is not available here.</div>'}
+        "Contents": '<div style="opacity:.7;font-size:12px">The assessment is not available here.</div>',
+        "IgnoreAutoExtract": True}
 
 
 def _run(monkeypatch, reply=None, exc=None):

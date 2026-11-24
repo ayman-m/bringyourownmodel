@@ -3,6 +3,7 @@ the eleven deprecated copies, and the rules of the loop."""
 
 import importlib.util
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -245,23 +246,142 @@ def test_the_session_and_pass_playbooks_have_no_input_defaults():
     assert set(gp.INPUT_ORDER) == set(gp.SESSION_ARGS)
 
 
-def test_the_investigate_playbook_has_the_kill_switch_check_clears_the_state_runs_the_session_and_checks_its_status():
+def _follow_path(spec, follow):
+    """The keys of the tasks reached from the start, taking ``follow(task)`` (one next task key) at each step."""
+    order, key = [], spec["starttaskid"]
+    while key is not None and key not in order:
+        order.append(key)
+        key = follow(spec["tasks"][key])
+    return order
+
+
+def _main_path(task):
+    """The way a run goes when every check passes: the first branch of a task, `proceed`, `done` or the only next task."""
+    links = task.get("nexttasks") or {}
+    for label in ("proceed", "done", "#none#"):
+        if label in links:
+            return links[label][0]
+    return links["#default#"][0] if "#default#" in links and not {"nomodel"} & set(links) else (links.get("#default#") or [None])[0]
+
+
+INVESTIGATE_STAGES = [
+    ("regular", "GuardianKillSwitchCheck"), ("condition", None), ("regular", "GuardianJobGuardCheck"), ("condition", None),
+    ("regular", "GuardianIncidentRoute"), ("condition", None), ("regular", "GuardianModelChoice"), ("regular", "GuardianModelProfileCheck"),
+    ("regular", "GuardianIncidentEvidence"), ("regular", "GuardianPromptBuilder"), ("regular", "GuardianToolCatalogBuilder"),
+    ("regular", "DeleteContext"), ("regular", "GuardianSkillRead"), ("playbook", gp.SESSION_PLAYBOOK), ("condition", None),
+    ("regular", "GuardianRunCapture"), ("regular", "GuardianIncidentSummary"), ("regular", "GuardianReportBuild"), ("title", None)]
+
+
+def _investigate_path(spec):
+    """The run of a hand-run investigation that goes well: the route says a model session is needed, and the session ends done."""
+    def follow(task):
+        links = task.get("nexttasks") or {}
+        if "nomodel" in links:
+            return links["#default#"][0]
+        return _main_path(task)
+    return _follow_path(spec, follow)[1:]
+
+
+def test_the_investigate_playbook_runs_the_stages_of_the_triage_parents_investigation_half_in_order():
     spec = _new(gp.INVESTIGATE_PLAYBOOK)
     tasks = spec["tasks"]
-    loop = _starter("GuardianAgentLoop")["tasks"]
-    check, condition, halted = tasks["1"], tasks["2"], tasks["90"]
-    assert check["task"]["script"] == "GuardianKillSwitchCheck" and condition["conditions"] == loop["2"]["conditions"]
-    assert halted["task"]["name"] == loop["90"]["task"]["name"] and halted["task"]["description"] == loop["90"]["task"]["description"]
-    assert condition["nexttasks"] == {"proceed": ["3"], "#default#": ["90"]} and not halted.get("nexttasks")
-    clear, session, status = tasks["3"], tasks["4"], tasks["5"]
-    assert clear["task"]["script"] == "DeleteContext" and clear["scriptarguments"]["key"] == {"simple": "Guardian.Loop,Guardian.Step"}
-    assert session["task"]["playbookName"] == gp.SESSION_PLAYBOOK and session["scriptarguments"] == {
-        name: {"simple": "${inputs.%s}" % name} for name in gp.SESSION_ARGS}
-    assert status["nexttasks"] == {"done": ["6"], "#default#": ["91"]} and tasks["91"]["task"]["name"] == "Ended - the session did not finish"
-    assert tasks["6"]["task"]["name"] == "Done"
+    path = _investigate_path(spec)
+    assert [(tasks[k]["type"], (tasks[k]["task"].get("script") or tasks[k]["task"].get("playbookName")) if tasks[k]["type"] != "condition" else None)
+            for k in path] == INVESTIGATE_STAGES
+    assert tasks[path[-1]]["task"]["name"] == "Done"
+    # no triage step and no severity write
+    scripts = {t["task"].get("script") for t in tasks.values()}
+    assert not scripts & {"GuardianTriageResult", "GuardianTriageApply", "GuardianIncidentDuplicateCheck"}
+    assert all(t["task"].get("playbookName") in (None, gp.SESSION_PLAYBOOK) for t in tasks.values())
+
+
+def test_the_investigate_playbook_checks_the_status_of_the_session_before_the_capture_and_ends_on_a_title_otherwise():
+    spec = _new(gp.INVESTIGATE_PLAYBOOK)
+    tasks = spec["tasks"]
+    (session_key,) = [k for k, t in tasks.items() if t["type"] == "playbook"]
+    (check_key,) = tasks[session_key]["nexttasks"]["#none#"]
+    check = tasks[check_key]
+    assert check["type"] == "condition" and check["task"]["name"] == "Did the session finish?"
+    assert check["conditions"][0]["condition"][0][0]["left"]["value"]["simple"] == "Guardian.Loop.status"
+    assert tasks[check["nexttasks"]["done"][0]]["task"]["script"] == "GuardianRunCapture"
+    assert tasks[check["nexttasks"]["#default#"][0]]["task"]["name"] == "Ended - the session did not finish"
+    # nothing after the session runs without passing the check
+    assert set(_reachable_skipping(spec, check_key)) & {k for k, t in tasks.items() if t["task"].get("script") in (
+        "GuardianRunCapture", "GuardianIncidentSummary", "GuardianReportBuild")} == set()
+
+
+def _reachable_skipping(spec, removed):
+    seen, stack = set(), [spec["starttaskid"]]
+    while stack:
+        current = stack.pop()
+        if current in seen or current == removed:
+            continue
+        seen.add(current)
+        stack.extend(t for targets in (spec["tasks"][current].get("nexttasks") or {}).values() for t in targets)
+    return seen
+
+
+def test_the_investigate_playbook_is_made_of_copies_of_the_parents_own_tasks_so_that_they_cannot_drift():
+    spec, parent, other = _new(gp.INVESTIGATE_PLAYBOOK)["tasks"], _starter(gp.MAIN)["tasks"], _starter("GuardianTriageOther")["tasks"]
+    copies = {"1": (parent, "1"), "2": (parent, "2"), "3": (parent, "3"), "4": (parent, "4"), "5": (parent, "5"), "6": (parent, "6"),
+              "7": (parent, "7"), "38": (parent, "38"), "39": (parent, "39"), "42": (parent, "42"), "40": (parent, "40"),
+              "41": (parent, "41"), "13": (other, "3"), "12": (other, "4"), "14": (other, "5"), "17": (other, "6"),
+              "36": (parent, "36"), "47": (parent, "47"), "31": (parent, "31"), "32": (parent, "32"), "33": (parent, "33")}
+    texts = gp.INVESTIGATE_TASK_TEXTS
+    for key, (source_playbook, source_key) in copies.items():
+        mine, original = spec[key], source_playbook[source_key]
+        assert mine["type"] == original["type"] and mine["task"].get("script") == original["task"].get("script"), key
+        assert mine["task"].get("playbookName") == original["task"].get("playbookName"), key
+        assert mine.get("conditions") == original.get("conditions"), key
+        assert mine.get("continueonerror") == original.get("continueonerror") and mine.get("continueonerrortype") == original.get("continueonerrortype"), key
+        if key == "13":
+            assert mine["scriptarguments"]["key"] == {"simple": "Guardian.Loop,Guardian.Step"}
+            assert {k: v for k, v in mine["scriptarguments"].items() if k != "key"} == {k: v for k, v in original["scriptarguments"].items() if k != "key"}
+        else:
+            assert mine.get("scriptarguments") == original.get("scriptarguments"), key
+        assert (mine["task"]["description"] == original["task"]["description"]) == (key not in texts), key
+    # the session task is the one that investigates on the route's skill, with the prompt of this playbook
+    session = spec["14"]["scriptarguments"]
+    assert session["skill"] == {"simple": "${Guardian.Route.skill}"} and session["use_prebuilt"] == {"simple": "true"}
+    assert session["prompt"] == {"simple": "${inputs.prompt}"} and session["scope_to_incident"] == {"simple": "true"}
+    assert set(session) <= set(gp.SESSION_CALL_ARGS)
+
+
+def test_every_task_of_the_investigate_playbook_but_the_two_safety_checks_continues_on_error_as_in_the_parent():
+    spec = _new(gp.INVESTIGATE_PLAYBOOK)["tasks"]
+    safety = {"1", "3"}
+    assert spec["1"]["task"]["script"] == "GuardianKillSwitchCheck" and spec["3"]["task"]["script"] == "GuardianJobGuardCheck"
+    for key, task in spec.items():
+        if task["type"] in ("regular", "playbook") and key not in safety:
+            assert task["continueonerror"] is True and task["continueonerrortype"] == "continue", key
+    for key in safety:  # a check that fails ends in the Halted task: the condition after it only lets "true" through
+        assert spec[key]["continueonerror"] is True and spec[spec[key]["nexttasks"]["#none#"][0]]["nexttasks"]["#default#"]
+
+
+def test_the_investigate_playbook_has_ids_of_its_own_and_its_inputs_come_from_the_originals():
+    spec = _new(gp.INVESTIGATE_PLAYBOOK)
+    assert all(t["taskid"] == t["task"]["id"] == gp.task_id(gp.INVESTIGATE_PLAYBOOK, k) for k, t in spec["tasks"].items())
+    others = {t["taskid"] for name in (gp.MAIN, "GuardianTriageOther") for t in _starter(name)["tasks"].values()}
+    assert not {t["taskid"] for t in spec["tasks"].values()} & others
     inputs = {k: (v or {}).get("simple") for k, v in _inputs(spec).items()}
-    original = {k: (v or {}).get("simple") for k, v in _inputs(_starter("GuardianEvalInvestigate")).items()}
-    assert inputs["scope_to_incident"] == "true" and inputs["prompt"] == original["prompt"] and inputs["skill"] == original["skill"]
+    evaluation = {k: (v or {}).get("simple") for k, v in _inputs(_starter("GuardianEvalInvestigate")).items()}
+    parent = {k: (v or {}).get("simple") for k, v in _inputs(_starter(gp.MAIN)).items()}
+    assert sorted(inputs) == ["apply_changes", "investigate_max_ticks", "max_ticks", "prompt"]
+    assert inputs["prompt"] == evaluation["prompt"] and inputs["apply_changes"] == parent["apply_changes"]
+    assert (inputs["investigate_max_ticks"] or "") == (parent["investigate_max_ticks"] or "")
+    declared = {i["key"] for i in spec["inputs"]}
+    used = set(re.findall(r"inputs\.([a-z_]+)", json.dumps(spec["tasks"])))
+    assert used <= declared, used - declared
+
+
+def test_the_deprecated_copy_of_the_investigate_playbook_keeps_the_tasks_it_had():
+    old = _deprecated(gp.INVESTIGATE_PLAYBOOK)
+    assert sorted(old["tasks"], key=int) == ["0", "1", "2", "3", "4", "5", "6", "90", "91"]
+    assert old["tasks"]["3"]["scriptarguments"]["key"] == {"simple": "Guardian.Loop,Guardian.Step"}
+    assert old["tasks"]["4"]["scriptarguments"] == {name: {"simple": "${inputs.%s}" % name} for name in gp.SESSION_ARGS}
+    assert old["tasks"]["5"]["nexttasks"] == {"done": ["6"], "#default#": ["91"]} and old["tasks"]["6"]["task"]["name"] == "Done"
+    assert old["description"] == gp.deprecated_description(gp.INVESTIGATE_PLAYBOOK, gp.INVESTIGATE_BASIC_DESCRIPTION)
+    assert "end to end" not in old["description"]
 
 
 def test_the_resume_playbook_has_the_kill_switch_check_clears_nothing_and_continues_the_stored_session():
@@ -317,6 +437,8 @@ def test_a_deprecated_copy_of_a_new_playbook_is_the_new_playbook_under_the_old_n
     for name in NEW_NAMES:
         new, old = _new(name), _deprecated(name)
         assert old["description"].startswith(gp.DEPRECATED % name) and old["description"].startswith("Deprecated: kept for one release so that")
+        if name == gp.INVESTIGATE_PLAYBOOK:  # the first release's tasks: see test_the_deprecated_copy_of_the_investigate_playbook_keeps_the_tasks_it_had
+            continue
         assert new["description"] == old["description"].split("\n\n", 1)[1]
         assert list(old["tasks"]) == list(new["tasks"]) and not set(_task_ids(old)) & set(_task_ids(new))
         for key, task in new["tasks"].items():
@@ -492,8 +614,9 @@ def test_every_tick_argument_is_forwarded_through_the_whole_chain():
     turn_pb = _new(gp.TURN_PLAYBOOK)
     assert {item["key"] for item in turn_pb["inputs"]} == set(gp.SESSION_ARGS) | {"loop_max"}
     assert {k: v for k, v in turn_pb["tasks"]["1"]["scriptarguments"].items() if k != "loop_max"} == wanted
+    assert _deprecated(gp.INVESTIGATE_PLAYBOOK)["tasks"]["4"]["scriptarguments"] == wanted  # the first release's session task
     investigate = _new(gp.INVESTIGATE_PLAYBOOK)
-    assert investigate["tasks"]["4"]["scriptarguments"] == wanted
+    assert set(investigate["tasks"]["14"]["scriptarguments"]) == set(gp.SESSION_ARGS)  # the hand-run investigation passes them all
     for spec in (session, turn_pb):
         for task in spec["tasks"].values():
             script = task["task"].get("script")

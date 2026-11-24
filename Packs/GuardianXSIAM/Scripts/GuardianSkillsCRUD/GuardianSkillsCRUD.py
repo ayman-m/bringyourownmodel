@@ -2431,6 +2431,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3929,7 +3930,7 @@ def main():
             readable_output="Guardian skill '{}': op={} ok.".format(data.get("name"), data.get("op")),
             outputs_prefix="Guardian.SkillsCRUD",
             outputs=data,
-            raw_response=data,
+            raw_response=data, ignore_auto_extract=True,
         )
     )
 

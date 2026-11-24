@@ -2360,6 +2360,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3042,7 +3043,9 @@ def guardian_lookup_args(command, raw_args):
 
 
 def guardian_lookup_merge_context(contexts):
-    """One `EntryContext` from many: lists are joined, dicts merged, a clash of anything else becomes a list."""
+    """One `EntryContext` from many: lists are joined, and anything else under a key that two entries hold becomes a list of both.
+    Two dicts are never merged field by field: two reputation integrations answer one lookup, each with its own `DBotScore` for the
+    same indicator, and merging would let the second overwrite the first's score."""
     merged = {}
     for context in contexts:
         for key, value in context.items():
@@ -3052,8 +3055,6 @@ def guardian_lookup_merge_context(contexts):
             current = merged[key]
             if isinstance(current, list) and isinstance(value, list):
                 current.extend(value)
-            elif isinstance(current, dict) and isinstance(value, dict):
-                current.update(value)
             else:
                 merged[key] = (current if isinstance(current, list) else [current]) + (value if isinstance(value, list) else [value])
     return merged

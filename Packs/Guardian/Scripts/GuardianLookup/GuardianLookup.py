@@ -2356,6 +2356,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3238,6 +3239,14 @@ GUARDIAN_LOOKUP_COMMANDS = {
     "GetEndpointData": ("endpoint_hostname",),
 }
 GUARDIAN_LOOKUP_CONTEXT_KEY = "Guardian.Lookup"
+#: What this lookup returned, under a key of Guardian's own (`Guardian.LookupData.<command>`), so that a triage playbook pins only
+#: this run's lookups and never what an earlier playbook or run left in the shared paths (IP, File, DBotScore ...), which this script
+#: still writes for the content that reads them. It goes into the SAME entry's context as the shared paths and is the lookup's only
+#: context write: once a note with an indicator in it has been posted, only the last context write of a run survives on a server, so
+#: a separate write here would be dropped. Two lookups of one command leave a list under the key (the server appends when a path is
+#: written twice); GuardianIncidentEvidence reads a dict or a list of dicts. One lookup's data is capped.
+GUARDIAN_LOOKUP_DATA_KEY = "Guardian.LookupData"
+GUARDIAN_LOOKUP_DATA_MAX_CHARS = 60000
 GUARDIAN_LOOKUP_VALUE_MAX_CHARS = 2048
 GUARDIAN_LOOKUP_ERROR_MAX_CHARS = 400
 GUARDIAN_LOOKUP_ERROR_ENTRY_TYPE = 4
@@ -3257,7 +3266,9 @@ def guardian_lookup_args(command, raw_args):
 
 
 def guardian_lookup_merge_context(contexts):
-    """One `EntryContext` from many: lists are joined, dicts merged, a clash of anything else becomes a list."""
+    """One `EntryContext` from many: lists are joined, and anything else under a key that two entries hold becomes a list of both.
+    Two dicts are never merged field by field: two reputation integrations answer one lookup, each with its own `DBotScore` for the
+    same indicator, and merging would let the second overwrite the first's score."""
     merged = {}
     for context in contexts:
         for key, value in context.items():
@@ -3267,11 +3278,43 @@ def guardian_lookup_merge_context(contexts):
             current = merged[key]
             if isinstance(current, list) and isinstance(value, list):
                 current.extend(value)
-            elif isinstance(current, dict) and isinstance(value, dict):
-                current.update(value)
             else:
                 merged[key] = (current if isinstance(current, list) else [current]) + (value if isinstance(value, list) else [value])
     return merged
+
+
+def guardian_lookup_plain_key(key):
+    """A context key without the `(val.X && val.X == obj.X)` part that merges it into the shared path: `IP(val.Address ...)` is `IP`."""
+    return str(key).split("(", 1)[0]
+
+
+def guardian_lookup_data(context):
+    """The merged context of one lookup under plain keys, for `Guardian.LookupData.<command>`."""
+    plain = {}
+    for key, value in context.items():
+        plain = guardian_lookup_merge_context([plain, {guardian_lookup_plain_key(key): value}])
+    return plain
+
+
+def guardian_lookup_cap(data, max_chars=GUARDIAN_LOOKUP_DATA_MAX_CHARS):
+    """`data` (a dict of lists, dicts and values) cut to at most `max_chars` of JSON. The lists lose their last items until it
+    fits. When a value is still too large, the whole is replaced by ``{"_truncated": True, "_original_chars": <size>, "text": <its
+    first characters, ending in a marker that says it was cut>}``. Whatever was cut is marked: `_truncated` with `_original_chars`,
+    the size of the data before the cut."""
+    original = len(json.dumps(data, default=str))
+    if original <= max_chars:
+        return data
+    capped = {key: (list(value) if isinstance(value, list) else value) for key, value in data.items()}
+    while len(json.dumps(capped, default=str)) > max_chars - 80:
+        longest = max((k for k, v in capped.items() if isinstance(v, list) and len(v) > 1), key=lambda k: len(capped[k]), default=None)
+        if longest is None:
+            break
+        capped[longest] = capped[longest][:len(capped[longest]) // 2]
+    capped.update({"_truncated": True, "_original_chars": original})
+    if len(json.dumps(capped, default=str)) > max_chars:
+        marker = "... [cut: {:,} characters in all]".format(original)
+        return {"_truncated": True, "_original_chars": original, "text": json.dumps(data, default=str)[:max(max_chars - 200, 0)] + marker}
+    return capped
 
 
 def guardian_lookup_error_text(entry):
@@ -3337,6 +3380,8 @@ def guardian_lookup_entry(command, result):
     context = dict(result["context"])
     key = "{}.{}".format(GUARDIAN_LOOKUP_CONTEXT_KEY, command if command in GUARDIAN_LOOKUP_COMMANDS else "refused")
     context[key] = {"ok": result["ok"], "error": result["error"], "seconds": result["seconds"]}
+    if result["context"] and command in GUARDIAN_LOOKUP_COMMANDS:
+        context["{}.{}".format(GUARDIAN_LOOKUP_DATA_KEY, command)] = guardian_lookup_cap(guardian_lookup_data(result["context"]))
     entry = {"Type": 1, "ContentsFormat": "markdown", "Contents": note, "HumanReadable": note, "EntryContext": context}
     if not result["ok"]:
         # A failed lookup writes no enrichment of its own, and its error text can hold host names that would become junk indicators.

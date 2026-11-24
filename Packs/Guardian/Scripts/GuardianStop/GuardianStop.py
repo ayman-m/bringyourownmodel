@@ -2369,6 +2369,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3467,7 +3468,7 @@ def guardian_stop_audited(incident_id, caller, reason, result):
         written = guardian_execute("GuardianAuditWrite", {
             "action": "guardian-stop", "target": str(incident_id), "status": "ok", "actor": caller or "analyst", "run_id": str(incident_id),
             "detail": {"how": result["how"], "reason": " ".join(str(reason or "").split())[:GUARDIAN_STOP_REASON_MAX_CHARS],
-                       "session_status": result.get("status"), "named_by_the_platform": bool(caller)}})
+                       "status_before": result.get("status"), "named_by_the_platform": bool(caller)}})
         result["audited"] = bool(written["ok"])
     except Exception as exc:
         demisto.debug("GuardianStop: the audit row failed: {}".format(exc))
@@ -3557,7 +3558,7 @@ def main():
     if result.get("audited") is False:
         text += " WARNING: the audit row could not be written."
     if "event" not in result:
-        return_results(CommandResults(readable_output=text))
+        return_results(CommandResults(readable_output=text, ignore_auto_extract=True))
         return
     return_results(guardian_inbox_results(result["event"], text))
 

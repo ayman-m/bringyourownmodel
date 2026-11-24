@@ -185,6 +185,9 @@ Every Guardian operator command is a War Room automation you run with `!guardian
 |---|---|---|---|
 | `!guardian-help` | Prints this War Room command card. Pure string-building, zero I/O — works with no model configured. | Read-only | Operator |
 | `!guardian-tools` | Lists exactly what `guardian_tool_allowlist` lets an agent tool call reach (the 33-command read-only surface). Cold-start/debug affordance. | Read-only | Operator |
+| `!guardian-approvals [all=true]` | Lists the pending approvals as a table with the approval id that `!guardian-approve` and `!guardian-deny` need (this incident; `all=true`: every incident, oldest first, at most 50 rows, visible to anyone who can run the command: restrict it like `!guardian-approve`). For an incident type that has no layout. | Read-only | Operator |
+| `!guardian-ledger` | This incident's tool-call ledger as markdown (the text form of the Tool-Call Ledger section of the Guardian tab, held to 30,000 bytes). | Read-only | Operator |
+| `!guardian-trace` | This incident's reasoning trace as markdown (the text form of the Reasoning Trace section of the Guardian tab, held to 30,000 bytes). | Read-only | Operator |
 | `!guardian-cost` | Cost/token summary: per-day + per-model rollup from `guardian_cost_ledger`, plus this incident's own spend. No model call. | Read-only | Operator |
 | `!guardian-model` | Shows every `GuardianLLM` instance's live provider/model (the source of truth each tick uses). No arguments — change the model by editing the integration instance. | Read-only | Operator |
 | `!guardian-probe-model [max_probe_tokens=] [output_reserve=] [safety_margin=]` | Empirically calibrates the enabled model (chars/token, context window, tools, structured output) and recommends a `max_input_tokens`. Appends one history record; changes nothing until `!GuardianModelProfileUpdate` (or the daily `GuardianModelAdaptation` job) saves it to `guardian_model_profile`. **Billable**. | Read-only | Operator |

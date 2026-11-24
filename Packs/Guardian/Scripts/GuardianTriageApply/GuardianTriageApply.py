@@ -2374,6 +2374,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3522,7 +3523,7 @@ def main():
             "Status": result["status"], "Severity": "{} -> {}".format(result["severity_before"], result["severity_after"]),
             "Phase": result["phase"], "Reason": result["reason"]}], headers=["Status", "Severity", "Phase", "Reason"]),
         outputs_prefix=GUARDIAN_TRIAGE_APPLY_CONTEXT_PATH, outputs_key_field="incident_id", outputs=result,
-        raw_response=result,
+        raw_response=result, ignore_auto_extract=True,
     ))
 
 

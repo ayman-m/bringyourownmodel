@@ -107,7 +107,7 @@ def guardian_soc_agent_export_render(report):
 def main():
     try:
         report = guardian_soc_agent_export_configuration()
-        return_results(CommandResults(readable_output=guardian_soc_agent_export_render(report), outputs_prefix="Guardian.SocAgent.ConfigurationSnapshot", outputs=report, raw_response=report))
+        return_results(CommandResults(readable_output=guardian_soc_agent_export_render(report), outputs_prefix="Guardian.SocAgent.ConfigurationSnapshot", outputs=report, raw_response=report, ignore_auto_extract=True))
     except Exception as exc:
         return_error("GuardianSocAgentExportConfiguration failed unexpectedly: {}".format(exc))
 

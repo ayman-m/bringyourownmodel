@@ -226,12 +226,12 @@ def test_the_pack_name_is_patched_in_both_metadata_files_and_the_id_is_not(tmp_p
         assert body["name"] == "Guardian for the Cortex platform" and body["id"] == "GuardianXSIAM"
 
 
-NAMES = {"GuardianLayoutTrace", "GuardianAgentRunLayout", "GuardianIntakeSweep"}
+NAMES = {"GuardianLayoutAssessment", "GuardianAgentRunLayout", "GuardianIntakeSweep"}
 
 
 def test_the_check_passes_a_clean_package(tmp_path):
     path = _write(tmp_path, _pack())
-    left = ("ReleaseNotes/1_0_0.md", "Scripts/script-GuardianLayoutTrace.yml", "Layouts/layoutscontainer-GuardianAgentRunLayout.json",
+    left = ("ReleaseNotes/1_0_0.md", "Scripts/script-GuardianLayoutAssessment.yml", "Layouts/layoutscontainer-GuardianAgentRunLayout.json",
             "IncidentTypes/incidenttype-guardian_agent_run.json", "metadata.json")
     clean = _write(tmp_path, {k: v for k, v in _pack().items() if k not in left}, "clean.zip")
     assert br.references_to_left_out(clean, NAMES, {"README.md": "Install Guardian."}) == []
@@ -241,38 +241,38 @@ def test_the_check_passes_a_clean_package(tmp_path):
 def test_the_check_finds_a_playbook_task_a_command_call_a_list_a_type_and_a_document(tmp_path):
     files = {k: v for k, v in _pack().items() if k.startswith(("pack_metadata", "Scripts/script-GuardianCore"))}
     files.update({
-        "Playbooks/playbook-A.yml": _playbook("A", ["GuardianLayoutTrace"]),
-        "Scripts/script-B.yml": _script("B", "demisto.executeCommand('GuardianLayoutTrace', {})"),
-        "Scripts/script-C.yml": _script("C", "guardian_execute(\"GuardianLayoutTrace\", {})"),
+        "Playbooks/playbook-A.yml": _playbook("A", ["GuardianLayoutAssessment"]),
+        "Scripts/script-B.yml": _script("B", "demisto.executeCommand('GuardianLayoutAssessment', {})"),
+        "Scripts/script-C.yml": _script("C", "guardian_execute(\"GuardianLayoutAssessment\", {})"),
         "Lists/list-x.json": {"name": "x", "data": "see GuardianIntakeSweep"},
         "IncidentTypes/t.json": {"id": "t", "layout": "GuardianAgentRunLayout"},
     })
     found = br.references_to_left_out(_write(tmp_path, files), NAMES, {"README.md": "Create GuardianIntakeSweep by hand."})
     text = "\n".join(found)
-    for needle in ("Playbooks/playbook-A.yml: task 0 runs the script GuardianLayoutTrace", "Scripts/script-B.yml: runs the command GuardianLayoutTrace",
-                   "Scripts/script-C.yml: runs the command GuardianLayoutTrace", "Lists/list-x.json: names GuardianIntakeSweep",
+    for needle in ("Playbooks/playbook-A.yml: task 0 runs the script GuardianLayoutAssessment", "Scripts/script-B.yml: runs the command GuardianLayoutAssessment",
+                   "Scripts/script-C.yml: runs the command GuardianLayoutAssessment", "Lists/list-x.json: names GuardianIntakeSweep",
                    "IncidentTypes/t.json: names GuardianAgentRunLayout", "README.md: names GuardianIntakeSweep"):
         assert needle in text, needle
 
 
 def test_a_name_in_a_comment_of_a_script_is_not_a_call(tmp_path):
-    files = {"pack_metadata.json": {}, "Scripts/script-B.yml": _script("B", "# the GuardianLayoutTrace section shows this\nx = 1")}
+    files = {"pack_metadata.json": {}, "Scripts/script-B.yml": _script("B", "# the GuardianLayoutAssessment section shows this\nx = 1")}
     assert br.references_to_left_out(_write(tmp_path, files), NAMES, {}) == []
 
 
 def test_deny_entries_may_name_a_command_that_does_not_exist(tmp_path):
-    policy = {"name": "guardian_policy", "data": json.dumps({"GuardianLayoutTrace": "deny", "ip": "allow"})}
-    denylist = {"name": "guardian_tool_denylist", "data": json.dumps({"denied": ["GuardianLayoutTrace"]})}
+    policy = {"name": "guardian_policy", "data": json.dumps({"GuardianLayoutAssessment": "deny", "ip": "allow"})}
+    denylist = {"name": "guardian_tool_denylist", "data": json.dumps({"denied": ["GuardianLayoutAssessment"]})}
     files = {"pack_metadata.json": {}, "Lists/list-guardian_policy.json": policy, "Lists/list-guardian_tool_denylist.json": denylist}
     assert br.references_to_left_out(_write(tmp_path, files), NAMES, {}) == []
-    policy["data"] = json.dumps({"GuardianLayoutTrace": "allow"})
+    policy["data"] = json.dumps({"GuardianLayoutAssessment": "allow"})
     files["Lists/list-guardian_policy.json"] = policy
     assert br.references_to_left_out(_write(tmp_path, files), NAMES, {})  # an allow or approval entry for it would be a real reference
 
 
 def test_the_expected_counts_of_the_platform_edition_follow_the_source():
     full, platform = br.expected_counts("GuardianXSIAM"), br.expected_counts("GuardianXSIAM", "platform")
-    assert full["Scripts"] - platform["Scripts"] == len(br.left_out_scripts()) == 23
+    assert full["Scripts"] - platform["Scripts"] == len(br.left_out_scripts()) == 21
     assert full["Playbooks"] - platform["Playbooks"] == 4
     assert (platform["Jobs"], platform["Layouts"], platform["IndicatorTypes"], platform["IndicatorFields"]) == (0, 0, 0, 0)
     assert (full["Jobs"], full["Layouts"], full["IndicatorTypes"], full["IndicatorFields"]) == (6, 2, 1, 10)
@@ -283,8 +283,8 @@ def test_the_expected_counts_of_the_platform_edition_follow_the_source():
 def test_a_task_that_runs_a_dropped_script_or_playbook_is_found_even_when_a_kept_item_has_the_same_name(tmp_path):
     """The script GuardianHousekeeping stays and its playbook does not: a script task of that name is fine, a task that starts the
     dropped playbook is not, and neither is a command call of a dropped script that a kept script shares a name with."""
-    names = {"GuardianLayoutTrace"}   # the name that no kept item shares
-    scripts, playbooks = {"GuardianLayoutTrace"}, {"GuardianHousekeeping"}
+    names = {"GuardianLayoutAssessment"}   # the name that no kept item shares
+    scripts, playbooks = {"GuardianLayoutAssessment"}, {"GuardianHousekeeping"}
     sub_playbook = yaml.safe_dump({"id": "Parent", "tasks": {"1": {"task": {"playbookName": "GuardianHousekeeping"}},
                                                              "2": {"task": {"playbookId": "GuardianHousekeeping"}}}})
     files = {"pack_metadata.json": {}, "Playbooks/playbook-Parent.yml": sub_playbook,
@@ -298,10 +298,10 @@ def test_a_task_that_runs_a_dropped_script_or_playbook_is_found_even_when_a_kept
 
 
 def test_an_integration_that_runs_a_dropped_command_is_found(tmp_path):
-    integration = yaml.safe_dump({"commonfields": {"id": "I"}, "script": {"script": "def f():\n    return demisto.executeCommand('GuardianLayoutTrace', {})\n"}})
-    clean = yaml.safe_dump({"commonfields": {"id": "I"}, "script": {"script": "def f():\n    return 1  # GuardianLayoutTrace\n"}})
+    integration = yaml.safe_dump({"commonfields": {"id": "I"}, "script": {"script": "def f():\n    return demisto.executeCommand('GuardianLayoutAssessment', {})\n"}})
+    clean = yaml.safe_dump({"commonfields": {"id": "I"}, "script": {"script": "def f():\n    return 1  # GuardianLayoutAssessment\n"}})
     found = br.references_to_left_out(_write(tmp_path, {"Integrations/integration-I.yml": integration}), NAMES, {})
-    assert found == ["Integrations/integration-I.yml: runs the command GuardianLayoutTrace"]
+    assert found == ["Integrations/integration-I.yml: runs the command GuardianLayoutAssessment"]
     assert br.references_to_left_out(_write(tmp_path, {"Integrations/integration-I.yml": clean}, "c.zip"), NAMES, {}) == []
 
 
@@ -484,3 +484,72 @@ def test_the_build_checks_the_output_folder_before_it_runs_anything(tmp_path, mo
     with pytest.raises(SystemExit):
         br.main()
     assert "keep.txt" in capsys.readouterr().err and (tmp_path / "keep.txt").exists()
+
+
+def test_the_platform_edition_keeps_the_ledger_and_trace_sections_because_the_new_commands_run_them():
+    left_out = br.left_out_scripts()
+    for name in ("GuardianLayoutToolLedger", "GuardianLayoutTrace"):
+        assert name not in left_out and (br.ROOT / "Packs" / "GuardianXSIAM" / "Scripts" / name).is_dir()
+    for name in ("GuardianApprovals", "GuardianLedger", "GuardianTrace"):
+        assert name not in left_out and (br.ROOT / "Packs" / "GuardianXSIAM" / "Scripts" / name).is_dir()
+    assert "GuardianLayoutAssessment" in left_out  # the other sections of the two layouts still go
+
+
+# --- the guide and the content reference of the Cortex platform package --------------------------------------------------------
+
+def _staged_platform(tmp_path):
+    files = {f"Integrations/integration-{name}.yml": f"name: {name}\n" for name in br.STANDALONE_INTEGRATIONS}
+    zip_path = _write(tmp_path, files, "platform-pack.zip")
+    stage = tmp_path / "stage"
+    br.stage_package(stage, "platform", zip_path, [])
+    return stage
+
+
+def test_the_platform_copy_puts_a_short_preface_right_under_the_title_with_the_left_out_names():
+    names = {"GuardianLayoutAssessment", "GuardianAgentRunLayout", "GuardianIntakeSweep"}
+    text = "# Title\n\nFirst paragraph.\n\n## Part\n"
+    copy = br.platform_copy(text, names)
+    lines = copy.split("\n")
+    assert lines[0] == "# Title" and lines[1] == "" and lines[2].startswith("> **Cortex platform package.**") and lines[3] == ""
+    assert "covers all three editions (XSOAR 6, Cortex XSIAM and the Cortex platform)" in lines[2] and "describes the full" not in lines[2]
+    assert "this package is a subset of the full Cortex XSIAM edition" in lines[2]
+    assert "The layouts, the Jobs, the indicator type and its fields, and these automations and playbooks are not part of it:" in lines[2]
+    assert "`GuardianAgentRunLayout`, `GuardianIntakeSweep`, `GuardianLayoutAssessment`" in lines[2]  # sorted, as code
+    assert lines[2].endswith("Where the text is about one of them, it does not apply here.")
+    assert lines[4:] == ["First paragraph.", "", "## Part", ""] and lines[0] == "# Title"
+    assert br.platform_copy("no title here\n", names).endswith("no title here\n")
+
+
+def test_the_platform_package_ships_the_guide_and_the_content_reference_as_copies_with_the_preface(tmp_path):
+    stage = _staged_platform(tmp_path)
+    names = br.left_out_names("GuardianXSIAM")
+    for name in ("GUARDIAN_GUIDE.md", "CONTENT_REFERENCE.md"):
+        shipped = (stage / "docs" / name).read_text()
+        source = (br.ROOT / "docs" / name).read_text()
+        preface = br.platform_copy("# T\n", names).split("\n")[2]
+        shipped_lines, source_lines = shipped.split("\n"), source.split("\n")
+        # the staging also turns links that only work in the repository into plain text, so the lines are compared by count
+        assert shipped_lines[1:3] == ["", preface] and len(shipped_lines) == len(source_lines) + 2 and shipped_lines[3] == ""
+        title = source.split("\n", 1)[0]
+        assert shipped.startswith(title + "\n\n> **Cortex platform package.**")
+        assert shipped.count("> **Cortex platform package.**") == 1
+    # the other documents carry no preface
+    for name in ("GUARDIAN_LLM_CHAT_CONTRACT.md", "MODEL_SETUP.md", "CORTEX_PLATFORM_RUNBOOK.md"):
+        assert "> **Cortex platform package.**" not in (stage / "docs" / name).read_text()
+
+
+def test_the_reference_check_leaves_the_two_cut_documents_alone_for_that_edition_only(tmp_path):
+    stage = _staged_platform(tmp_path)
+    names = br.left_out_names("GuardianXSIAM")
+    empty = _write(tmp_path, {"README.md": "Guardian"}, "empty.zip")
+    exempt = br.package_docs(stage, "platform")
+    assert "docs/GUARDIAN_GUIDE.md" not in exempt and "docs/CONTENT_REFERENCE.md" not in exempt and "docs/MODEL_SETUP.md" in exempt
+    assert br.references_to_left_out(empty, names, exempt) == []
+    everything = br.package_docs(stage)  # without the edition nothing is exempt
+    assert "docs/GUARDIAN_GUIDE.md" in everything
+    found = br.references_to_left_out(empty, names, everything)
+    assert any(line.startswith("docs/GUARDIAN_GUIDE.md: names ") for line in found) and any(line.startswith("docs/CONTENT_REFERENCE.md: names ") for line in found)
+    # a document that is not exempt is still checked
+    assert br.references_to_left_out(empty, names, dict(exempt, **{"docs/MODEL_SETUP.md": "see GuardianLayoutAssessment"})) == [
+        "docs/MODEL_SETUP.md: names GuardianLayoutAssessment"]
+    assert br.EDITIONS["platform"]["cut_docs"] == ("GUARDIAN_GUIDE.md", "CONTENT_REFERENCE.md") and "cut_docs" not in br.EDITIONS["xsiam"]

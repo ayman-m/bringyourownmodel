@@ -1168,3 +1168,41 @@ def test_vertex_yml_declares_the_model_argument():
     doc = yaml.safe_load((pathlib.Path(__file__).parent / "GuardianVertex.yml").read_text())
     args = {a["name"]: a for a in doc["script"]["commands"][0]["arguments"]}
     assert args["model"]["required"] is False and "MODEL_NOT_AVAILABLE:" in args["model"]["description"]
+
+
+""" ------------------------- XSIAM: b64 command arguments ------------------------- """
+
+
+def _b64(value):
+    import base64
+
+    return "b64:" + base64.b64encode(json.dumps(value).encode()).decode()
+
+
+def test_b64_arguments_are_decoded_for_an_openai_compatible_endpoint(mocker):
+    client, mock_http = _openai_compatible_client(mocker, http_request_return=_openai_success_body())
+    tools = [{"type": "function", "function": {"name": "t", "parameters": {"type": "object"}}}]
+    messages = [{"role": "user", "content": 'a "quoted" \\ back\\slash\nline'}]
+    guardian_llm_chat_command(
+        client, {"messages": _b64(messages), "tools": _b64(tools), "response_format": _b64({"type": "json_object"})}
+    )
+    body = mock_http.call_args.kwargs["json_data"]
+    assert body["messages"] == messages and body["tools"] == tools
+    assert body["response_format"] == {"type": "json_object"}
+
+
+def test_b64_arguments_are_decoded_for_gemini(mocker):
+    client, mock_http = _vertex_client(mocker, http_request_return=_gemini_success_body())
+    tools = [{"type": "function", "function": {"name": "lookup", "description": "d", "parameters": {"type": "object", "properties": {}}}}]
+    messages = [{"role": "system", "content": "be brief"}, {"role": "user", "content": 'say "hi" \\ now'}]
+    guardian_llm_chat_command(client, {"messages": _b64(messages), "tools": _b64(tools)})
+    body = mock_http.call_args.kwargs["json_data"]
+    assert body["systemInstruction"]["parts"][0]["text"] == "be brief"
+    assert body["contents"][0]["parts"][0]["text"] == 'say "hi" \\ now'
+    assert body["tools"][0]["functionDeclarations"][0]["name"] == "lookup"
+
+
+def test_invalid_b64_argument_is_a_clear_error(mocker):
+    client, _ = _openai_compatible_client(mocker, http_request_return=_openai_success_body())
+    with pytest.raises(DemistoException, match="b64"):
+        guardian_llm_chat_command(client, {"messages": "b64:!!!not-base64!!!"})

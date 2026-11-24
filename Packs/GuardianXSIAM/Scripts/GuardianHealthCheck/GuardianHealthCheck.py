@@ -2373,6 +2373,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3035,7 +3036,7 @@ GUARDIAN_HC_MODEL_CALL_RESERVE_SECONDS = 10
 #: The routing table of the pack (its skills must exist) and the settings keys every shipped `guardian_settings` has.
 GUARDIAN_HC_ROUTES_LIST = "guardian_issue_routes"
 GUARDIAN_HC_SETTINGS_KEYS = ("model_tier", "max_repeats", "approval_sla_minutes", "audit_retention_days", "job_guard_max_consecutive_failures",
-                             "awaiting_minutes")
+                             "awaiting_minutes", "report_note_enabled")
 
 #: The triage skill the read-only skill check loads, and the same skill the bridge probe asks for.
 GUARDIAN_HC_TRIAGE_SKILL = "cortex_triage"
@@ -3095,8 +3096,8 @@ GUARDIAN_HC_SCRIPTS = (
     "GuardianSocAgentValidateToolPolicy", "GuardianSubagentDispatch", "GuardianToolBridge", "GuardianToolCatalogBuilder",
     "GuardianToolRegistryRefresh", "GuardianTriageApply", "GuardianTriageResult", "GuardianWidgetApprovalsQueue",
     "GuardianWidgetCost", "GuardianWidgetEventFeed", "GuardianWidgetLoopHealth", "GuardianWidgetToolLedger",
-    "GuardianXQL", "guardian-approve", "guardian-chat", "guardian-compact", "guardian-cost", "guardian-deny",
-    "guardian-help", "guardian-killswitch", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-stop", "guardian-tools"
+    "GuardianXQL", "guardian-approvals", "guardian-approve", "guardian-chat", "guardian-compact", "guardian-cost", "guardian-deny",
+    "guardian-help", "guardian-killswitch", "guardian-ledger", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-stop", "guardian-tools", "guardian-trace"
 )
 
 GUARDIAN_HC_PLAYBOOKS = (
@@ -4648,7 +4649,7 @@ def main():
     except Exception as exc:
         demisto.error("GuardianHealthCheck: could not write Guardian.HealthCheck: {}".format(exc))
     return_results(CommandResults(readable_output=report, outputs_prefix="Guardian.HealthCheck",
-                                  outputs_key_field="ts", outputs=summary, raw_response=summary))
+                                  outputs_key_field="ts", outputs=summary, raw_response=summary, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

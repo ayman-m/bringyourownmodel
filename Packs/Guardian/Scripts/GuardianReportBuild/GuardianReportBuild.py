@@ -2386,6 +2386,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -4694,6 +4695,106 @@ def guardian_report_write_verdict_techniques(change, loop, incident_id):
     return status
 
 
+# --- the report as one War Room note -----------------------------------------------------------------------------------
+#
+# The page that draws `Guardian.Report` belongs to the layouts an incident type has to carry; an incident type without the Guardian tab
+# shows no report, and nothing would stay in the War Room as a record. The conclusion already goes to the War Room and to a marked
+# section of the incident's details; this adds the report itself as one markdown note (no HTML): verdict, key findings, ATT&CK
+# techniques, timeline, recommended actions and gaps. It is posted whether or not the page exists, unless `report_note_enabled` is
+# false in `guardian_settings`, and the details section is not touched.
+
+GUARDIAN_REPORT_NOTE_TAG = "guardian-report"
+GUARDIAN_REPORT_NOTE_MAX_BYTES = 20000
+GUARDIAN_REPORT_NOTE_CUT = "\n\n_The note was cut at {:,} bytes; the full report is in `Guardian.Report`._"
+GUARDIAN_REPORT_NOTE_ESCAPE = re.compile(r"([\\`*_\[\]<>!|])")
+
+
+def guardian_report_md(value, limit=400):
+    """One line of plain text made safe for markdown: line breaks collapsed and every character that could start a link, an image,
+    a tag, a table cell or emphasis escaped. The values are model text over tool results, never trusted markup."""
+    text = " ".join(str(value if value is not None else "").split())
+    text = text[:limit - 1] + "…" if len(text) > limit else text
+    return GUARDIAN_REPORT_NOTE_ESCAPE.sub(r"\\\1", guardian_report_defang(text))
+
+
+def guardian_report_note_lines(record):
+    """The note's lines for a record that holds a report: verdict, findings, techniques, timeline, actions, gaps."""
+    report = record.get("report") or {}
+    refs = record.get("refs") or {}
+    lines = ["### Guardian report"]
+    verdict = str(report.get("verdict") or "").capitalize()
+    head = []
+    if verdict:
+        head.append("**Verdict:** {}{}".format(verdict, " ({}% confidence)".format(report["confidence"]) if report.get("confidence") is not None else ""))
+    severity = report.get("severity") if isinstance(report.get("severity"), dict) else {}
+    if severity.get("from"):
+        head.append("**Severity:** {}{}".format(severity["from"].capitalize(),
+                                                 " to {}".format(severity["to"].capitalize()) if severity.get("to") else " (unchanged by Guardian)"))
+    if head:
+        lines.append(" · ".join(head))
+    if report.get("headline"):
+        lines += ["", guardian_report_md(report["headline"], 300)]
+
+    def refs_of(item):
+        ids = [ref for ref in (item.get("ref") or []) if ref in refs]
+        return " ({})".format(", ".join("{} {}".format(ref, guardian_report_md(refs[ref].get("tool"), 40)) for ref in ids[:4])) if ids else ""
+
+    findings = report.get("findings") or []
+    if findings:
+        lines += ["", "#### Key findings"] + ["- {}{}".format(guardian_report_md(f.get("text"), 300), refs_of(f)) for f in findings]
+    attack = [a for a in report.get("attack") or [] if a.get("tech") or a.get("name")]
+    if attack:
+        lines += ["", "#### ATT&CK techniques"]
+        for step in attack:
+            label = " ".join(part for part in (step.get("tech"), guardian_report_md(step.get("name"), 80)) if part)
+            lines.append("- {}{}{}".format(label, " ({})".format(guardian_report_md(step.get("tactic"), 40)) if step.get("tactic") else "",
+                                           ": {}".format(guardian_report_md(step.get("evidence"), 200)) if step.get("evidence") else ""))
+    timeline = report.get("timeline") or []
+    if timeline:
+        lines += ["", "#### Timeline"] + ["- {} {}{}".format(guardian_report_md(e.get("t"), 30), guardian_report_md(e.get("event"), 220),
+                                                           " [{}]".format(guardian_report_md(e["src"], 24)) if e.get("src") else "") for e in timeline]
+    actions = report.get("actions") or []
+    if actions:
+        lines += ["", "#### Recommended actions"]
+        for index, action in enumerate(actions, 1):
+            lines.append("{}. P{} {}{}{}{}".format(
+                index, action.get("p", 3), guardian_report_md(action.get("action"), 220),
+                " — {}".format(action.get("owner")) if action.get("owner") else "",
+                ", needs approval" if action.get("approval") else "",
+                " `{}`".format(guardian_report_defang(" ".join(str(action["cmd"]).replace("`", "").split())[:120])) if action.get("cmd") else ""))
+    gaps = report.get("gaps") or []
+    if gaps:
+        lines += ["", "#### Gaps"] + ["- {}".format(guardian_report_md(gap, 220)) for gap in gaps]
+    return lines
+
+
+def guardian_report_note(record):
+    """The report as markdown, at most `GUARDIAN_REPORT_NOTE_MAX_BYTES` bytes, or ``""`` when the record holds no report."""
+    if not isinstance(record, dict) or not record.get("report"):
+        return ""
+    text = "\n".join(guardian_report_note_lines(record))
+    raw = text.encode("utf-8")
+    if len(raw) > GUARDIAN_REPORT_NOTE_MAX_BYTES:
+        cut = GUARDIAN_REPORT_NOTE_CUT.format(GUARDIAN_REPORT_NOTE_MAX_BYTES)
+        room = GUARDIAN_REPORT_NOTE_MAX_BYTES - len(cut.encode("utf-8"))
+        text = raw[:room].decode("utf-8", "ignore").rsplit("\n", 1)[0] + cut
+    return text
+
+
+def guardian_report_post_note(record):
+    """Post the report as one War Room note. ``"posted"``, ``"none"`` (no report to post) or ``"failed: reason"``. Never raises."""
+    try:
+        note = guardian_report_note(record)
+        if not note:
+            return "none"
+        result = guardian_execute("addEntries", {"entries": [{"Contents": note, "ContentsFormat": "markdown",
+                                                              "Tags": [GUARDIAN_REPORT_NOTE_TAG], "Note": True,
+                                                              "IgnoreAutoExtract": True}]})
+        return "posted" if result["ok"] else "failed: {}".format(guardian_scrub_secrets(str(result["error"]))[:GUARDIAN_REPORT_ERROR_MAX_CHARS])
+    except Exception as exc:
+        return "failed: {}".format(guardian_scrub_secrets(str(exc))[:GUARDIAN_REPORT_ERROR_MAX_CHARS])
+
+
 # --- the alert's own times (the timeline's last resort) ----------------------------------------------------------------
 
 GUARDIAN_REPORT_ISO_WITH_ZONE = re.compile(
@@ -4806,12 +4907,14 @@ def guardian_report_load_list_json(list_name):
 
 
 def guardian_report_read_settings():
-    """``{"enabled": bool, "max_calls": int}`` from `guardian_settings`; an unreadable List means the defaults."""
+    """``{"enabled": bool, "max_calls": int, "note_enabled": bool}`` from `guardian_settings`; an unreadable List means the defaults."""
     data, _error = guardian_report_load_list_json(GUARDIAN_REPORT_SETTINGS_LIST)
     data = data if isinstance(data, dict) else {}
     enabled = data.get("report_enabled")
     off = enabled is False or (isinstance(enabled, str) and enabled.strip().lower() in ("false", "no", "0", "off"))
-    return {"enabled": not off, "max_calls": min(len(GUARDIAN_REPORT_GROUPS), guardian_report_positive_int(
+    note = data.get("report_note_enabled")
+    note_off = note is False or (isinstance(note, str) and note.strip().lower() in ("false", "no", "0", "off"))
+    return {"enabled": not off, "note_enabled": not note_off, "max_calls": min(len(GUARDIAN_REPORT_GROUPS), guardian_report_positive_int(
         data.get("report_max_calls"), GUARDIAN_REPORT_DEFAULT_MAX_CALLS))}
 
 
@@ -5474,6 +5577,7 @@ def guardian_report_audit(record, summary):
                 "techniques": summary["techniques"], "unverified": summary["unverified"],
                 "attack_corrections": len(record.get("attack_corrections") or []),
                 "verdict_techniques_fixed": sorted((record.get("verdict_techniques") or {})),
+                "war_room_note": record.get("war_room_note") or "",
                 "timeline_from_alert": record.get("timeline_from_alert") or 0, "errors": record["errors"][:6]})})
     except Exception as exc:  # the audit row must never stop the run
         demisto.error("GuardianReportBuild: audit write failed: {}".format(exc))
@@ -5568,7 +5672,7 @@ def guardian_report_run_all():
     # The kill switch is read again here, after the model calls: one thrown while they ran also stops the writes below.
     halted = bool(loop) and guardian_report_kill_switch_on()
     if halted:
-        record["errors"].append("the kill switch is on, so the verdict's technique lists were not corrected")
+        record["errors"].append("the kill switch is on, so the verdict's technique lists were not corrected and no War Room note was posted")
     if loop and not halted:
         try:
             change = guardian_report_fix_verdict_techniques(loop, incident, record["attack_corrections"])
@@ -5578,6 +5682,7 @@ def guardian_report_run_all():
                     record["verdict_techniques"][name]["status"] = status
         except Exception as exc:  # the report is already built; this is a correction on top of it
             demisto.error("GuardianReportBuild: could not correct the verdict's techniques: {}".format(exc))
+    record["war_room_note"] = "none" if halted else guardian_report_post_note(record) if settings["note_enabled"] else "off"
     demisto.setContext("{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_REPORT_CONTEXT_KEY), record)
     summary = guardian_report_summary(record)
     guardian_report_audit(record, summary)
@@ -5599,7 +5704,7 @@ def main():
         except Exception as inner:
             demisto.error("GuardianReportBuild: could not write the failure record: {}".format(inner))
         note = "Guardian report: not built ({}). The page shows the assessment card.".format(record["errors"][0])
-    return_results(CommandResults(readable_output=note))
+    return_results(CommandResults(readable_output=note, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

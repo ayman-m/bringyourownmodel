@@ -2,6 +2,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 import GuardianToolCatalogBuilder as tcb
 
 # The off-platform shim intentionally grows script-only methods on demand;
@@ -905,3 +907,75 @@ def test_build_tool_catalog_never_exposes_guardian_stop(monkeypatch):
     assert result["ok"] is True
     assert result["data"]["catalog"] == []
     assert result["data"]["excluded_by_operator_boundary"] == ["guardian-stop"]
+
+
+@pytest.mark.parametrize("name", ["guardian-approvals", "guardian-ledger", "guardian-trace"])
+def test_build_tool_catalog_never_exposes_the_approvals_ledger_and_trace_commands(monkeypatch, name):
+    assert name in tcb.GUARDIAN_OPERATOR_ONLY_COMMANDS
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"Guardian": [_command(name, description="An operator command.")]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": [name]})
+    result = tcb.guardian_build_tool_catalog()
+    assert result["ok"] is True and result["data"]["catalog"] == [] and result["data"]["excluded_by_operator_boundary"] == [name]
+
+
+# --- what is on the server but not allowlisted ----------------------------------------------------
+
+
+@pytest.mark.parametrize("name, kind", [
+    ("ews-get-attachment", "read"), ("splunk-search", "read"), ("ad-get-user", "read"),
+    ("ad-disable-account", "write"), ("ews-delete-items", "write"), ("jira-create-issue", "write"),
+    ("whatever-thing", "unknown"),
+])
+def test_command_access_kind_is_a_hint_from_the_name(name, kind):
+    assert tcb.guardian_command_access_kind(name, set()) == kind
+
+
+def test_a_policy_listed_command_is_a_write_whatever_its_name():
+    assert tcb.guardian_command_access_kind("ad-get-sneaky", {"ad-get-sneaky"}) == "write"
+
+
+def test_on_box_summary_counts_what_the_allowlist_leaves_out():
+    supported = {
+        "Active Directory": [_command("ad-get-user"), _command("ad-get-group"), _command("ad-disable-account"), _command("ad-search")],
+        "EWS": [_command("ews-get-folder"), _command("ad-get-group")],
+        "Empty": [],
+    }
+    summary = tcb.guardian_summarize_on_box(supported, ["ad-get-user"], {"demisto-api-delete"}, {"ad-disable-account"})
+    assert summary["total_commands"] == 5 and summary["brand_count"] == 2
+    assert summary["allowlisted_present"] == 1 and summary["not_allowlisted"] == 4
+    ad = [b for b in summary["brands"] if b["brand"] == "Active Directory"][0]
+    assert (ad["commands"], ad["read"], ad["write"]) == (3, 2, 1)
+    # a command two brands share is counted once, under the first brand in sorted order (Active Directory before EWS)
+    assert sum(b["commands"] for b in summary["brands"]) == 4
+    assert "ad-get-group" in [n for b in summary["brands"] for n in b["read_examples"]]
+
+
+def test_on_box_summary_excludes_denylisted_and_operator_only_commands():
+    supported = {"Core REST API": [_command("demisto-api-delete"), _command("GuardianButtonApprove"), _command("ad-get-user")]}
+    summary = tcb.guardian_summarize_on_box(supported, [], {"demisto-api-delete"}, set())
+    assert summary["not_allowlisted"] == 1
+
+
+def test_build_tool_catalog_reports_the_on_box_summary(monkeypatch):
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands",
+                        _all_supported_stub({"BrandA": [IP_COMMAND, WHOIS_COMMAND, _command("ad-get-user"), _command("ad-disable-account")]}))
+    _install_default_lists(monkeypatch, extra_lists={"guardian_policy": {"_comment": "x", "ad-disable-account": "require_approval"}})
+    data = tcb.guardian_build_tool_catalog()["data"]
+    assert data["on_box"]["total_commands"] == 4
+    assert data["on_box"]["not_allowlisted"] == 2
+    brand = data["on_box"]["brands"][0]
+    assert (brand["read"], brand["write"]) == (1, 1)
+
+
+def test_an_unreadable_policy_only_loses_the_label_not_the_catalogue(monkeypatch):
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"BrandA": [IP_COMMAND, _command("ad-disable-account")]}))
+    _install_default_lists(monkeypatch)
+    result = tcb.guardian_build_tool_catalog()
+    assert result["ok"] is True
+    assert result["data"]["on_box"] is not None
+
+
+def test_the_run_context_carries_the_counts_of_the_on_box_summary_and_not_its_examples():
+    on_box = {"total_commands": 4, "brand_count": 1, "allowlisted_present": 2, "not_allowlisted": 2, "brands": [{"brand": "x", "read_examples": ["a"]}]}
+    assert tcb.guardian_on_box_counts(on_box) == {"TotalCommands": 4, "BrandCount": 1, "AllowlistedPresent": 2, "NotAllowlisted": 2}
+    assert tcb.guardian_on_box_counts(None) is None

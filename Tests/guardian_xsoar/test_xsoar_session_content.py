@@ -146,7 +146,7 @@ def test_the_generated_investigate_playbook_checks_the_status_and_ends_on_a_titl
     _key, session = _only_session(doc)
     check, label, value, branches = _status_check(doc, session)
     assert (label, value) == ("done", "done")
-    assert doc["tasks"][branches["done"][0]]["task"]["name"] == "Done"
+    assert doc["tasks"][branches["done"][0]]["task"]["name"] == "Remember the outcome"  # the capture follows the status check
     assert doc["tasks"][branches["#default#"][0]]["task"]["name"] == "Ended - the session did not finish"
 
 
@@ -254,8 +254,9 @@ TEXT_VALUES = {
     "Guardian.Session.ok": "Guardian.Session.ok", "Guardian.Session.driver": "Guardian.Session.driver",
     "Guardian.Wait.resolved": "Guardian.Wait.resolved", "Guardian.Loop.step.reason": "Guardian.Step.reason",
     "Guardian.Loop.status": "Guardian.Loop.status",
-    # the kill switch check that Guardian Investigate This Incident copies from GuardianAgentLoop
+    # the checks and the route that Guardian Investigate This Incident copies from the triage parent
     "Guardian.Preflight.KillSwitch.proceed": "Guardian.Preflight.KillSwitch.proceed",
+    "Guardian.Preflight.JobGuard.proceed": "Guardian.Preflight.JobGuard.proceed", "Guardian.Route.run_model": "Guardian.Route.run_model",
 }
 #: The one value a session playbook tests that a script writes as a boolean: the fourth exit condition of the loop in Guardian Session,
 #: from before the loop and the status checks were changed. The status conditions end the loop first; this one is the fallback for a
@@ -279,7 +280,7 @@ def _tests_of(doc):
 
 def test_the_conditions_of_the_session_playbooks_compare_only_values_that_the_scripts_write_as_text():
     outputs = {}
-    for script in ("GuardianReasoningTurn", "GuardianKillSwitchCheck"):
+    for script in ("GuardianReasoningTurn", "GuardianKillSwitchCheck", "GuardianJobGuardCheck", "GuardianIncidentRoute"):
         outputs.update({o["contextPath"]: o["type"] for o in yaml.safe_load(
             (PACK / "Scripts" / script / (script + ".yml")).read_text())["outputs"]})
     for path, documented in TEXT_VALUES.items():

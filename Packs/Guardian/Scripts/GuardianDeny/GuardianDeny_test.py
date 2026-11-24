@@ -108,3 +108,53 @@ def test_main_missing_approval_id_calls_return_error(monkeypatch):
     with pytest.raises(SystemExit):
         deny.main()
     assert len(csp.RESULTS) == 0
+
+
+# --- what the reply says about the session's wait ---------------------------------------------------------------------------------
+
+def _resolve_contents(wait_completed):
+    contents = {"approval_id": "approval-1", "status": "denied", "resolved_by": "analyst", "kind": "tool", "tool_name": "setIncident",
+                "posted_to_war_room": True}
+    if wait_completed is not None:
+        contents["wait_completed"] = wait_completed
+    return [{"Type": 1, "Contents": contents}]
+
+
+def _reply_text(monkeypatch, wait_completed):
+    _install(monkeypatch, handler=lambda args: _resolve_contents(wait_completed))
+    monkeypatch.setattr(deny.demisto, "args", lambda: {"approval_id": "approval-1", "reason": "no"})
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    deny.main()
+    return csp.RESULTS[0].readable_output
+
+
+def test_a_deny_that_woke_the_session_says_it_continues_without_the_action(monkeypatch):
+    text = _reply_text(monkeypatch, True)
+    assert text.splitlines()[-1] == "The session was parked on this approval and continues now, without the action."
+    assert "Approval approval-1 DENIED." in text
+
+
+def test_a_deny_that_woke_no_session_says_so(monkeypatch):
+    text = _reply_text(monkeypatch, False)
+    assert text.splitlines()[-1] == "No session was woken: none was parked on this approval. A running session reads the resolution at its next pass."
+
+
+def test_a_reply_that_says_nothing_about_a_wait_adds_no_line(monkeypatch):
+    text = _reply_text(monkeypatch, None)
+    assert "session" not in text.lower()
+
+
+def test_a_deny_says_when_a_session_is_parked_on_the_approval_and_could_not_be_woken(monkeypatch):
+    def handler(args):
+        return [{"Type": 1, "Contents": {"approval_id": "approval-1", "status": "denied", "resolved_by": "analyst", "kind": "tool",
+                                         "posted_to_war_room": True, "wait_completed": False, "wait": "parked_not_woken"}}]
+
+    _install(monkeypatch, handler=handler)
+    monkeypatch.setattr(deny.demisto, "args", lambda: {"approval_id": "approval-1", "reason": "no"})
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    deny.main()
+    assert csp.RESULTS[0].readable_output.splitlines()[-1] == "The session is parked on this approval but could not be woken just now; the hourly housekeeping sweep wakes it."

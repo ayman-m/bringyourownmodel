@@ -149,7 +149,7 @@ def main():
         # promises), so the result stays a success. The audit failure is still
         # surfaced, since an incomplete audit trail needs operator attention.
         readable += " Warning: audit log write failed: {}".format(result["audit_error"])
-    return_results(CommandResults(readable_output=readable, outputs_prefix="Guardian.SocAgent.ToolPolicyApply", outputs=result, raw_response=result))
+    return_results(CommandResults(readable_output=readable, outputs_prefix="Guardian.SocAgent.ToolPolicyApply", outputs=result, raw_response=result, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

@@ -1,0 +1,32 @@
+args:
+- name: all
+  description: "`true` lists the pending approvals of every issue (oldest first, at most 50, with a line that says how many are not shown). The default is this issue only."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+  auto: PREDEFINED
+  predefined:
+  - "true"
+  - "false"
+comment: >-
+  `!guardian-approvals [all=true]` lists the pending approvals of the approvals ledger as a markdown table: the approval id (what
+  `!guardian-approve` and `!guardian-deny` need), the issue, the command and a short summary of its arguments (secrets scrubbed), the
+  risk tier, when it was requested, until when it waits (then it counts as denied) and who requested it. For a server whose issue type
+  has no layout. Read-only. This is an operator-only command and is not on the agent's tool allowlist.
+commonfields:
+  id: guardian-approvals
+  version: -1
+enabled: true
+name: guardian-approvals
+outputs: []
+script: '-'
+system: false
+tags: []
+timeout: '0'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.11.10.116949
+fromversion: 6.10.0
+marketplaces:
+- marketplacev2

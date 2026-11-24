@@ -2342,6 +2342,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3428,7 +3429,7 @@ def main():
                 readable_output=guardian_soc_agent_readiness_render(report),
                 outputs_prefix="Guardian.SocAgent.Readiness",
                 outputs=report,
-                raw_response=report,
+                raw_response=report, ignore_auto_extract=True,
             ),
             context={"Guardian.SocAgent.Readiness": report},
         )

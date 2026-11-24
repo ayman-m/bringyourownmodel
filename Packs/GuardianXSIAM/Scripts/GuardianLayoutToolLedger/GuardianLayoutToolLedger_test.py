@@ -381,6 +381,22 @@ def test_main_real_incident_returns_the_html_table(monkeypatch):
     assert "Tool-call ledger" in entry["Contents"] and "GuardianSkillRead" in entry["Contents"]
 
 
+def test_format_markdown_returns_the_markdown_table_and_never_builds_the_html(monkeypatch):
+    _install(monkeypatch)
+    monkeypatch.setattr(gll.demisto, "args", lambda: {"format": "Markdown"})
+    monkeypatch.setattr(gll, "guardian_ledger_render_html", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the HTML must not be built")))
+
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    gll.main()
+
+    assert len(csp.RESULTS) == 1
+    readable = csp.RESULTS[0].readable_output
+    assert readable.startswith("### Guardian Tool-Call Ledger") and "GuardianSkillRead" in readable
+    assert len(readable.encode("utf-8")) <= 30000
+
+
 def test_main_falls_back_to_markdown_without_rereading_when_the_html_builder_raises(monkeypatch):
     reads = []
     _install(monkeypatch)

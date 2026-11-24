@@ -109,6 +109,9 @@ outputs:
 - contextPath: EndpointData
   description: "The endpoint data GetEndpointData returned."
   type: Unknown
+- contextPath: Guardian.LookupData
+  description: "What this lookup returned, per command (ip, domain, url, file, endpoint, cve, GetUserData, GetEndpointData): its merged context under plain keys (IP, DBotScore ...), written in the same entry as the shared paths. Two lookups of one command leave a list of two. Triage playbooks pin this key instead of the shared paths above."
+  type: Unknown
 script: '-'
 system: false
 tags: []

@@ -2388,6 +2388,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3469,9 +3470,13 @@ def main():
     try:
         incident = demisto.incident() or {}
         loop = guardian_ctx_read("Loop", {})
+        if str((demisto.args() or {}).get("format") or "").strip().lower() == "markdown":
+            # the War Room command `!guardian-trace` asks for the text form, which is also the section's own fallback
+            return_results(CommandResults(readable_output=guardian_trace_render(incident, loop), ignore_auto_extract=True))
+            return
         result = guardian_html_or_fallback(
             lambda: guardian_trace_render_html(incident, loop),
-            lambda: CommandResults(readable_output=guardian_trace_render(incident, loop)),
+            lambda: CommandResults(readable_output=guardian_trace_render(incident, loop), ignore_auto_extract=True),
         )
         return_results(result)
     except Exception as ex:  # a dynamic section must never surface a raw

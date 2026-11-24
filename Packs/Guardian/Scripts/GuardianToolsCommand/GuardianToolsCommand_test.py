@@ -277,3 +277,37 @@ def test_main_failure_calls_return_error(monkeypatch):
     with pytest.raises(SystemExit):
         tools.main()
     assert len(csp.RESULTS) == 0
+
+
+# --- the "on this server but not allowlisted" section -----------------------------------------------
+
+
+def test_render_lists_the_commands_the_allowlist_leaves_out():
+    data = {"list_name": "guardian_tool_allowlist", "count": 1, "commands": ["ip"], "configured_count": 1,
+            "allowlist_source": "baseline_fallback",
+            "on_box": {"total_commands": 142, "brand_count": 13, "allowlisted_present": 9, "not_allowlisted": 133,
+                       "brands": [{"brand": "Active Directory", "commands": 80, "read": 30, "write": 45, "unknown": 5,
+                                   "read_examples": ["ad-get-user", "ad-get-group"]}]}}
+    text = tools.guardian_tools_render(data)
+    assert "### On this server but not allowlisted" in text
+    assert "142 command(s) on 13 brand(s)" in text and "**133** are not offered" in text
+    assert "| Active Directory | 80 | 30 | 45 | 5 | `ad-get-user`, `ad-get-group` |" in text
+
+
+def test_render_without_the_summary_is_unchanged():
+    data = {"list_name": "guardian_tool_allowlist", "count": 1, "commands": ["ip"], "configured_count": 1, "allowlist_source": "baseline_fallback"}
+    assert "not allowlisted" not in tools.guardian_tools_render(data)
+
+
+def test_render_with_everything_allowlisted_says_so():
+    data = {"list_name": "x", "count": 0, "commands": [], "on_box": {"total_commands": 3, "brand_count": 1, "allowlisted_present": 3, "not_allowlisted": 0, "brands": []}}
+    assert "every installed command is already on the allowlist" in tools.guardian_tools_render(data)
+
+
+def test_run_passes_the_summary_through(monkeypatch):
+    def catalog_handler(args):
+        return [{"Type": 1, "Contents": {"catalog": [], "configured_commands": ["ip"], "allowlist_source": "baseline_fallback",
+                                           "on_box": {"total_commands": 2, "brand_count": 1, "allowlisted_present": 1, "not_allowlisted": 1, "brands": []}}}]
+    _install(monkeypatch, _getlist_ok({"commands": ["ip"]}), catalog_handler)
+    result = tools.guardian_tools_run()
+    assert result["data"]["on_box"]["not_allowlisted"] == 1

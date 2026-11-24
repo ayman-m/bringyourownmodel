@@ -38,7 +38,7 @@ def main():
     # non-empty: if it is empty or omitted, CommandResults renders a markdown
     # table from `outputs` instead, which is the long report this button
     # avoids.
-    return_results(CommandResults(readable_output="See the Agent Readiness panel below for the current status."))
+    return_results(CommandResults(readable_output="See the Agent Readiness panel below for the current status.", ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

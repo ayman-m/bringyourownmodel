@@ -2361,6 +2361,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -4277,7 +4278,7 @@ def main():
             readable_output=readable,
             outputs_prefix="Guardian.Preflight.ModelProfile",
             outputs=outputs,
-            raw_response=result,
+            raw_response=result, ignore_auto_extract=True,
         )
     )
 

@@ -71,7 +71,12 @@ EDITIONS = {
               "overview": True, "jobs": True, "adopt": True, "subset": False},
     "platform": {"pack": "GuardianXSIAM", "label": "Cortex-Platform", "guide": "cortex-platform/README.md", "manual": "cortex-platform/MANUAL_UPLOAD.md",
                  "runbook": "CORTEX_PLATFORM_RUNBOOK.md", "zip": "GuardianCortexPlatform", "pack_name": "Guardian for the Cortex platform",
-                 "docs": ["GUARDIAN_LLM_CHAT_CONTRACT.md", "MODEL_SETUP.md"], "overview": False, "jobs": False, "adopt": True, "subset": True},
+                 "docs": ["GUARDIAN_GUIDE.md", "GUARDIAN_LLM_CHAT_CONTRACT.md", "MODEL_SETUP.md", "CONTENT_REFERENCE.md"],
+                 #: the guide and the content reference describe the full Cortex XSIAM edition. This package ships them as copies with a
+                 #: preface that says what does not apply (see platform_copy), and the reference check leaves them alone: they name the left-out
+                 #: items on purpose, and the preface says so
+                 "cut_docs": ("GUARDIAN_GUIDE.md", "CONTENT_REFERENCE.md"),
+                 "overview": False, "jobs": False, "adopt": True, "subset": True},
 }
 
 #: Model integrations that also sit alone in the package's integrations/ folder, for a server that is upgraded by importing one
@@ -85,10 +90,10 @@ STANDALONE_INTEGRATIONS = ("GuardianFoundry", "GuardianGLM", "GuardianOpenAI")
 #: with the Jobs say the automation runs by hand just as well.
 PLATFORM_LEFT_OUT = {
     "folders": ("Layouts", "Jobs", "IndicatorTypes", "IndicatorFields"),
-    #: the dynamic sections of the two layouts, and the report page (the report is also posted as a War Room note)
+    #: the dynamic sections of the two layouts, and the report page (the report is also posted as a War Room note). The tool-call
+    #: ledger and the trace sections stay: `!guardian-ledger` and `!guardian-trace` run them in their markdown form
     "layout_scripts": ("GuardianLayoutAssessment", "GuardianLayoutAssessmentFindings", "GuardianLayoutAssessmentStory",
-                       "GuardianLayoutToolLedger", "GuardianLayoutTrace", "GuardianLayoutSocAgentMemory",
-                       "GuardianLayoutSocAgentPersona", "GuardianLayoutSocAgentTools"),
+                       "GuardianLayoutSocAgentMemory", "GuardianLayoutSocAgentPersona", "GuardianLayoutSocAgentTools"),
     #: the action buttons of the Agent Run layout (the same actions are War Room commands: guardian-approve, guardian-deny,
     #: guardian-compact and guardian-killswitch)
     "button_scripts": ("GuardianButtonApprove", "GuardianButtonApproveCredential", "GuardianButtonCompact", "GuardianButtonDeny",
@@ -103,6 +108,23 @@ PLATFORM_LEFT_OUT = {
 }
 #: the layout an issue type points at; the issue types stay, so the reference is removed from them
 PLATFORM_LAYOUT_NAMES = ("GuardianAgentRunLayout", "GuardianSocAgentLayout")
+
+
+def platform_copy(text: str, names: set[str]) -> str:
+    """The text of a document that covers all three editions as the Cortex platform package ships it: the same text with a short
+    preface right under its title, which says that this package is a subset and lists what is not part of it. The list comes from the
+    build's own left-out names."""
+    preface = (
+        "> **Cortex platform package.** This document covers all three editions (XSOAR 6, Cortex XSIAM and the Cortex platform), and "
+        "this package is a subset of the full Cortex XSIAM edition. The layouts, the Jobs, the indicator type and its fields, and these "
+        "automations and playbooks are not part of it: "
+        + ", ".join(f"`{name}`" for name in sorted(names))
+        + ". Where the text is about one of them, it does not apply here.")
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith("# "):
+            return "\n".join(lines[:index + 1] + ["", preface] + lines[index + 1:])
+    return preface + "\n\n" + text
 
 
 def left_out_scripts() -> set[str]:
@@ -435,7 +457,10 @@ def stage_package(stage: Path, edition: str, pack_zip: Path, patterns: list[re.P
         (stage / "integrations" / f"integration-{integration}-{ed['label']}.yml").write_bytes(zf.read(f"Integrations/integration-{integration}.yml"))
     (stage / "docs").mkdir()
     for name in ed["docs"] + [ed["runbook"]]:
-        shutil.copyfile(ROOT / "docs" / name, stage / "docs" / name)
+        if name in ed.get("cut_docs", ()):
+            (stage / "docs" / name).write_text(platform_copy((ROOT / "docs" / name).read_text(), left_out_names(pack)))
+        else:
+            shutil.copyfile(ROOT / "docs" / name, stage / "docs" / name)
     if ed["overview"]:
         shutil.copyfile(ROOT / "README.md", stage / "docs" / "OVERVIEW.md")
     # the install guide sits at the package root, so its links (relative to docs/<edition> in the repository) are re-pointed
@@ -462,9 +487,13 @@ def stage_package(stage: Path, edition: str, pack_zip: Path, patterns: list[re.P
     (stage / "SHA256SUMS").write_text("\n".join(lines) + "\n")
 
 
-def package_docs(stage: Path) -> dict[str, str]:
+def package_docs(stage: Path, edition: str | None = None) -> dict[str, str]:
+    """The text files of a staged package for the reference check, without the documents the edition exempts (`cut_docs`: they
+    name the left-out items on purpose and say so in their preface)."""
+    exempt = {f"docs/{name}" for name in EDITIONS[edition].get("cut_docs", ())} if edition else set()
     return {str(f.relative_to(stage)): f.read_text(errors="replace") for f in stage.rglob("*") if f.is_file() and f.suffix in (".md", ".txt", ".py", ".json", ".yml")
-            and "pack" not in f.relative_to(stage).parts[:1] and f.relative_to(stage).parts[0] != "playbooks"}
+            and "pack" not in f.relative_to(stage).parts[:1] and f.relative_to(stage).parts[0] != "playbooks"
+            and str(f.relative_to(stage)) not in exempt}
 
 
 #: content types the console imports one file at a time; a Cortex platform tenant does not install widgets or dashboards
@@ -650,7 +679,7 @@ def main() -> None:
             stage_package(stage, edition, pack_zip, patterns)
             if ed["subset"]:
                 names = left_out_names(pack)
-                problems = references_to_left_out(pack_zip, names, package_docs(stage))
+                problems = references_to_left_out(pack_zip, names, package_docs(stage, edition))
                 if problems:
                     fail("the Cortex platform package still names items it leaves out:\n  - " + "\n  - ".join(problems[:60]))
                 print(f"  reference check: no playbook task, command call, list or document names any of the {len(names)} items left out")

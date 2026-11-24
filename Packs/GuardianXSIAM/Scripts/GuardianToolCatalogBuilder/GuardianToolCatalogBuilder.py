@@ -2362,6 +2362,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3036,6 +3037,9 @@ GUARDIAN_OPERATOR_ONLY_COMMANDS = frozenset(
         "guardian-deny",
         "guardian-killswitch",
         "guardian-stop",
+        "guardian-approvals",
+        "guardian-ledger",
+        "guardian-trace",
         "guardian-tools",
         "guardian-model",
         "guardian-cost",
@@ -3784,7 +3788,7 @@ def main():
             outputs_key_field="IssueId",
             # Never the catalogue itself, and not the list of every configured command name either.
             outputs={key: value for key, value in meta.items() if key != "ConfiguredCommands"},
-            raw_response=data,
+            raw_response=data, ignore_auto_extract=True,
         )
     )
 

@@ -140,7 +140,7 @@ def main():
         return_error("Policy needs review: {}.".format(_short_invalid_reason(report)))
         return
     readable = "Policy is valid -- {} command(s) from `{}`.".format(len(report["allowed"]), report["source"])
-    return_results(CommandResults(readable_output=readable, outputs_prefix="Guardian.SocAgent.ToolPolicy", outputs=report, raw_response=report))
+    return_results(CommandResults(readable_output=readable, outputs_prefix="Guardian.SocAgent.ToolPolicy", outputs=report, raw_response=report, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

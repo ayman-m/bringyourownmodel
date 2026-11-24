@@ -2371,6 +2371,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3578,7 +3579,7 @@ def main():
     # re-run of a stage updates its own entry.
     return_results(CommandResults(
         readable_output=guardian_summary_readable(result), outputs_prefix=GUARDIAN_INCIDENT_SUMMARY_CONTEXT_PATH,
-        outputs_key_field="stage", outputs=result, raw_response=result))
+        outputs_key_field="stage", outputs=result, raw_response=result, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

@@ -2350,6 +2350,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3227,6 +3228,27 @@ def guardian_wait_complete(incident_id, kind=None, approval_id=None, attempts=4,
 GUARDIAN_DENY_TARGET_COMMAND = "guardian-approve"
 
 
+#: What `GuardianApprovalResolve` reports about the wait of the session, relayed by the commands and the buttons that call it.
+GUARDIAN_WOKEN_TEXT = "The session was parked on this approval and continues now."
+GUARDIAN_WOKEN_DENIED_TEXT = "The session was parked on this approval and continues now, without the action."
+GUARDIAN_WAIT_OTHER_TEXTS = {
+    "none_parked": "No session was woken: none was parked on this approval. A running session reads the resolution at its next pass.",
+    "parked_not_woken": "The session is parked on this approval but could not be woken just now; the hourly housekeeping sweep wakes it.",
+    "wake_failed": "The wake-up failed; if a session is parked on this approval, the hourly housekeeping sweep wakes it.",
+}
+
+
+def guardian_deny_wake_line(contents, denied=False):
+    """The line that says what happened to the session's wait, from what `GuardianApprovalResolve` reported (`wait`, else the older
+    `wait_completed`), or ``""`` when it reported nothing about a wait."""
+    if not isinstance(contents, dict):
+        return ""
+    wait = contents.get("wait") or (("woken" if contents.get("wait_completed") else "none_parked") if "wait_completed" in contents else None)
+    if wait == "woken":
+        return GUARDIAN_WOKEN_DENIED_TEXT if denied else GUARDIAN_WOKEN_TEXT
+    return GUARDIAN_WAIT_OTHER_TEXTS.get(wait, "")
+
+
 def guardian_deny_run(approval_id, reason=None, actor=None):
     """Forward to `guardian-approve` with `action` forced to `"deny"`. Never
     raises.
@@ -3276,13 +3298,16 @@ def main():
     ]
     if not result.get("posted_to_war_room", True):
         lines.append("WARNING: the confirmation War Room note failed to post.")
+    wake = guardian_deny_wake_line(result, denied=True)
+    if wake:
+        lines.append(wake)
 
     return_results(
         CommandResults(
             readable_output="\n".join(lines),
             outputs_prefix="Guardian.ApprovalResolve",
             outputs=result,
-            raw_response=result,
+            raw_response=result, ignore_auto_extract=True,
         )
     )
 

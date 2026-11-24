@@ -72,6 +72,9 @@ outputs:
 - contextPath: Guardian.ApprovalResolve.wait_completed
   description: Whether a session that was parked on this approval was woken (its wait task completed).
   type: Boolean
+- contextPath: Guardian.ApprovalResolve.wait
+  description: "What happened to the wait of the session: woken, parked_not_woken (a session is parked on this approval and the attempts to wake it missed; the hourly sweep wakes it), wake_failed (the wake-up itself failed) or none_parked (no session was parked on this approval)."
+  type: String
 script: '-'
 system: false
 tags: []

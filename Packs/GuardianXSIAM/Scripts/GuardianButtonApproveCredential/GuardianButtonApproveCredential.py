@@ -133,7 +133,7 @@ def main():
     if not ok:
         return_error(text)
         return
-    return_results(CommandResults(readable_output=text))
+    return_results(CommandResults(readable_output=text, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

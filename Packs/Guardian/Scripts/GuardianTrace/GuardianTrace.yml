@@ -1,0 +1,22 @@
+args: []
+comment: >-
+  `!guardian-trace` shows the reasoning trace of this incident's Guardian session as markdown in the War Room, for a server whose incident type
+  has no layout. It is the text form of the "Guardian Reasoning Trace" section of the Guardian tab (run by `GuardianLayoutTrace` with
+  `format=markdown`), held to the same 30,000 bytes, and read-only. It shows an empty state, not an error, when
+  there is nothing to show yet. This is an operator-only command and is not on the agent's tool allowlist.
+commonfields:
+  id: guardian-trace
+  version: -1
+enabled: true
+name: guardian-trace
+outputs: []
+script: '-'
+system: false
+tags: []
+timeout: '0'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.11.10.116949
+fromversion: 6.10.0
+marketplaces:
+- xsoar

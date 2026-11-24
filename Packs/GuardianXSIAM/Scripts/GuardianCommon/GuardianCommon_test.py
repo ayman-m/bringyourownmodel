@@ -1642,7 +1642,7 @@ def test_html_sections_use_no_script_style_block_or_external_resource():
 
 def test_html_entry_is_a_note_entry_with_html_contents_and_optional_context():
     entry = gc.guardian_html_entry(gc.guardian_html_trusted("<b>x</b>"))
-    assert entry == {"Type": 1, "ContentsFormat": "html", "Contents": "<b>x</b>"}
+    assert entry == {"Type": 1, "ContentsFormat": "html", "Contents": "<b>x</b>", "IgnoreAutoExtract": True}  # a section never triggers extraction
     entry = gc.guardian_html_entry("<b>x</b>", context={"A.B": {"c": 1}})
     assert entry["EntryContext"] == {"A.B": {"c": 1}}
 

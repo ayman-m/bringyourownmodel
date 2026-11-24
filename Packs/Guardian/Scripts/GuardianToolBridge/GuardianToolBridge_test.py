@@ -4255,3 +4255,14 @@ def test_guardian_stop_is_operator_only_denied_even_when_allowlisted_and_in_neit
     assert "operator-only" in result["data"]["tool_result"]["error"] and len(audit["calls"]) == 1
     for list_file in ("list-guardian_tool_allowlist.json", "list-guardian_policy.json"):
         assert "guardian-stop" not in (Path(__file__).resolve().parents[2] / "Lists" / list_file).read_text()
+
+
+@pytest.mark.parametrize("name", ["guardian-approvals", "guardian-ledger", "guardian-trace"])
+def test_the_approvals_ledger_and_trace_commands_are_operator_only_denied_even_when_allowlisted(monkeypatch, name):
+    assert name in gtb.GUARDIAN_OPERATOR_ONLY_COMMANDS
+    audit = _install_gates(monkeypatch, runtime_allowlist={"commands": [name]}, policy={})
+    result = gtb.guardian_tool_bridge_run(name, {})
+    assert result["data"]["tool_result"]["status"] == "denied" and "operator-only" in result["data"]["tool_result"]["error"]
+    assert len(audit["calls"]) == 1
+    for list_file in ("list-guardian_tool_allowlist.json", "list-guardian_policy.json"):
+        assert name not in (Path(__file__).resolve().parents[2] / "Lists" / list_file).read_text()

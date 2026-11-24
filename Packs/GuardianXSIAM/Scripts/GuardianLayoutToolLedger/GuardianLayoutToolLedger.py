@@ -2390,6 +2390,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3417,10 +3418,14 @@ def main():
         incident_id = incident.get("id")
         # Load once and share it between the HTML builder and its Markdown fallback.
         load_result = guardian_ledger_load_rows() if incident_id else None
+        if str((demisto.args() or {}).get("format") or "").strip().lower() == "markdown":
+            # the War Room command `!guardian-ledger` asks for the text form, which is also the section's own fallback
+            return_results(CommandResults(readable_output=guardian_ledger_render(incident_id, load_rows_fn=lambda: load_result), ignore_auto_extract=True))
+            return
         result = guardian_html_or_fallback(
             lambda: guardian_ledger_render_html(incident_id, load_result),
             lambda: CommandResults(
-                readable_output=guardian_ledger_render(incident_id, load_rows_fn=lambda: load_result)
+                readable_output=guardian_ledger_render(incident_id, load_rows_fn=lambda: load_result), ignore_auto_extract=True
             ),
         )
         return_results(result)

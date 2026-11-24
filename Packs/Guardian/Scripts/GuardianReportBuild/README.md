@@ -66,7 +66,13 @@ and, for a run that was compacted, `guardian_dropped_transcript_archive`.
    by a scheduled Job (`guardiantriggersource` starts with `job:`, for example the intake sweep): no model call, no report, and
    the old `Guardian.Report` is deleted. When the fixed text of the prompts does not fit the run's input budget, no call is
    made and `errors` says so. Only the archive rows of this run's own session (`Guardian.Loop.session_id`) are read.
-8. **Output.** `Guardian.Report`, one `report_build` audit row, and a short War Room note (calls, seconds, entities,
+8. **War Room note.** The report is also posted as one markdown note in the War Room (tag `guardian-report`, no HTML,
+   `IgnoreAutoExtract`, at most 20,000 bytes): the verdict, the key findings with the tool calls they rest on, the ATT&CK
+   techniques, the timeline, the recommended actions and the gaps. An incident type without the Guardian tab shows no report
+   page, and this note keeps the report in the War Room as a record. Text from tool results is escaped so it cannot become a
+   link, an image or a tag. The Guardian section of the incident's details is not touched. `Guardian.Report.war_room_note`
+   says `posted`, `none`, `off` (`report_note_enabled` is false) or `failed: reason`.
+9. **Output.** `Guardian.Report`, one `report_build` audit row, and a short War Room note (calls, seconds, entities,
    techniques, unverified items, errors).
 
 ## Settings
@@ -75,6 +81,7 @@ and, for a run that was compacted, `guardian_dropped_transcript_archive`.
 | **Setting** (`guardian_settings`) | **Description** |
 | --- | --- |
 | report_enabled | `true` by default. `false` skips the step: no model call, nothing written, and the tab shows the assessment card. |
+| report_note_enabled | `true` by default. `false` skips the War Room note and nothing else: the report is still built and kept in `Guardian.Report`. |
 | report_max_calls | `3` by default: how many of the three parts are asked for. Repair requests are extra. |
 
 The prompt text is the deploy-time List `guardian_prompt_report`; the script has a built-in copy for a tenant where the List
@@ -107,6 +114,7 @@ shown.
 | Guardian.Report.errors | What went wrong, if anything. | Unknown |
 | Guardian.Report.attack_corrections | Every change the ATT&CK check made: `{given, used, reason}`; `used` is empty when the id was dropped. | Unknown |
 | Guardian.Report.verdict_techniques | The verdict's technique lists the step corrected: `{loop, field}` with `given`, `used` and `status`. | Unknown |
+| Guardian.Report.war_room_note | Whether the report was also posted as a War Room note: posted, none, off or failed: reason. | String |
 | Guardian.Report.timeline_from_alert | Timeline events taken from the alert because the model returned none. | Number |
 
 ## Command Example

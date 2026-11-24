@@ -2376,6 +2376,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3825,7 +3826,7 @@ def guardian_evidence_append_main(args):
         lines.append("Not allowed or too many, skipped: {}.".format(", ".join(report["rejected"])))
     summary = {k: v for k, v in updated.items() if k != "rendered"}
     return_results(CommandResults(readable_output="\n".join(lines), outputs_prefix=GUARDIAN_EVIDENCE_CONTEXT_PATH,
-                                  outputs_key_field="issue_id", outputs=summary, raw_response=summary))
+                                  outputs_key_field="issue_id", outputs=summary, raw_response=summary, ignore_auto_extract=True))
 
 
 def main():
@@ -3857,7 +3858,7 @@ def main():
             outputs_prefix=GUARDIAN_EVIDENCE_CONTEXT_PATH,
             outputs_key_field="issue_id",
             outputs={k: v for k, v in packet.items() if k != "rendered"},
-            raw_response={k: v for k, v in packet.items() if k != "rendered"},
+            raw_response={k: v for k, v in packet.items() if k != "rendered"}, ignore_auto_extract=True,
         )
     )
 

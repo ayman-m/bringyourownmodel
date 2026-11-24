@@ -1769,3 +1769,51 @@ def test_stateless_and_reuse_never_touch_the_run_store_or_add_a_label(mocker, ru
     assert sent["conversation"] == {"id": "sess-123"}
     assert sent["messages"] == [{"role": "tool", "tool_call_id": "c1", "content": "result"}]
     assert run_store["writes"] == 0 and run_store["context"] == {}
+
+
+""" ------------------------- XSIAM: b64 command arguments ------------------------- """
+
+
+def _b64(value):
+    import base64
+
+    return "b64:" + base64.b64encode(json.dumps(value).encode()).decode()
+
+
+def test_b64_arguments_are_decoded(mocker):
+    client = _client(conversation_mode=CONVERSATION_MODE_STATELESS)
+    mock_http = _wire(mocker, client, _convo(text="hi there"))
+    messages = [{"role": "user", "content": 'a "quoted" \\ back\\slash\nline'}]
+    tools = [{"type": "function", "function": {"name": "t", "description": "d", "parameters": {"type": "object", "properties": {}}}}]
+    guardian_llm_chat_command(client, {"messages": _b64(messages), "tools": _b64(tools)})
+    body = mock_http.call_args_list[0].kwargs["json_data"]
+    assert body["messages"] == messages and body["tools"] == tools
+
+
+def test_a_b64_argument_gives_the_same_request_as_plain_json(mocker):
+    messages = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "ping"}]
+    bodies = []
+    for encode in (json.dumps, _b64):
+        client = _client(conversation_mode=CONVERSATION_MODE_STATELESS)
+        mock_http = _wire(mocker, client, _convo(text="pong"))
+        guardian_llm_chat_command(client, {"messages": encode(messages)})
+        body = dict(mock_http.call_args_list[0].kwargs["json_data"])
+        body.pop("conversation")  # a fresh conversation id for each call
+        bodies.append(body)
+    assert bodies[0] == bodies[1]
+
+
+def test_invalid_b64_argument_is_a_clear_error(mocker):
+    client = _client(conversation_mode=CONVERSATION_MODE_STATELESS)
+    _wire(mocker, client, _convo(text="hi"))
+    with pytest.raises(DemistoException, match="b64"):
+        guardian_llm_chat_command(client, {"messages": "b64:!!!not-base64!!!"})
+
+
+def test_a_b64_argument_that_is_not_json_is_a_clear_error(mocker):
+    import base64
+
+    client = _client(conversation_mode=CONVERSATION_MODE_STATELESS)
+    _wire(mocker, client, _convo(text="hi"))
+    with pytest.raises(DemistoException, match="b64"):
+        guardian_llm_chat_command(client, {"messages": "b64:" + base64.b64encode(b"not json").decode()})

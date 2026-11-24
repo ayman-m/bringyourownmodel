@@ -217,3 +217,9 @@ def test_the_two_wrapper_scripts_are_listed_in_the_health_check_and_have_the_sec
     for name in ("GuardianLayoutAssessmentStory", "GuardianLayoutAssessmentFindings"):
         assert '"{}"'.format(name) in source
         assert yaml.safe_load((SCRIPTS / name / (name + ".yml")).read_text())["tags"] == ["dynamic-section"]
+
+
+def test_the_settings_list_carries_the_note_switch_with_its_comment():
+    settings = _data("guardian_settings")
+    assert settings["report_note_enabled"] is True and "guardian-report" in settings["_comment_report_note_enabled"]
+    assert settings["report_enabled"] is True  # the two switches are independent

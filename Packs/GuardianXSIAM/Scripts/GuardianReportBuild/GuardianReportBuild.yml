@@ -69,7 +69,7 @@ outputs:
   description: "The verdict's own technique lists the step corrected with the same table: {loop: {given, used, status}, field: {given, used, status}}, an entry only for a list that changed. `loop` is Guardian.Loop.verdict.techniques, `field` the issue's ATT&CK techniques field."
   type: Unknown
 - contextPath: Guardian.Report.war_room_note
-  description: "Whether the report was also posted as one markdown War Room note (no HTML, at most 20,000 bytes), for tenants that run Guardian without the report page: posted, none (no report to post) or failed: reason."
+  description: "Whether the report was also posted as one markdown War Room note (no HTML, at most 20,000 bytes), for tenants that run Guardian without the report page: posted, none (no report to post), off (report_note_enabled is false in guardian_settings) or failed: reason."
   type: String
 - contextPath: Guardian.Report.timeline_from_alert
   description: "How many timeline events were taken from the alert's own times because the model returned no timeline (0 when it did)."

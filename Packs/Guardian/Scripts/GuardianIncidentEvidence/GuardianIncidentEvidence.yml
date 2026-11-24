@@ -22,7 +22,7 @@ args:
   - incident
   - append
 - name: paths
-  description: "Only for mode=append. Comma-separated context paths whose values are added to the packet as extra sections, for example Endpoint,UserData,Guardian.Enrich.RelatedByEntity. Each is rendered with the packet's compaction, cut and defanging and sits inside the untrusted-data wrapper, under a heading naming the path. A path with nothing in context is listed as not available. A path appended before is replaced. Paths in the Guardian namespace other than Guardian.Enrich and Guardian.Triage are refused."
+  description: "Only for mode=append. Comma-separated context paths whose values are added to the packet as extra sections, for example Endpoint,UserData,Guardian.Enrich.RelatedByEntity. Each is rendered with the packet's compaction, cut and defanging and sits inside the untrusted-data wrapper, under a heading naming the path. A path with nothing in context is listed as not available. A path appended before is replaced. Paths in the Guardian namespace other than Guardian.Enrich, Guardian.Triage and Guardian.LookupData are refused."
   required: false
   isArray: false
   default: false

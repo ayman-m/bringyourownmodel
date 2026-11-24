@@ -2388,6 +2388,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -4477,7 +4478,7 @@ def guardian_report_write_verdict_techniques(change, loop, incident_id):
 # A Cortex platform tenant can run Guardian with no custom layout, so the page that draws `Guardian.Report` may not exist. The
 # conclusion already goes to the War Room and to a marked section of the issue's description; this adds the report itself as one
 # markdown note (no HTML): verdict, key findings, ATT&CK techniques, timeline, recommended actions and gaps. It is posted whether or
-# not the page exists, and the description section is not touched.
+# not the page exists, unless `report_note_enabled` is false in `guardian_settings`, and the description section is not touched.
 
 GUARDIAN_REPORT_NOTE_TAG = "guardian-report"
 GUARDIAN_REPORT_NOTE_MAX_BYTES = 20000
@@ -4700,12 +4701,14 @@ def guardian_report_load_list_json(list_name):
 
 
 def guardian_report_read_settings():
-    """``{"enabled": bool, "max_calls": int}`` from `guardian_settings`; an unreadable List means the defaults."""
+    """``{"enabled": bool, "max_calls": int, "note_enabled": bool}`` from `guardian_settings`; an unreadable List means the defaults."""
     data, _error = guardian_report_load_list_json(GUARDIAN_REPORT_SETTINGS_LIST)
     data = data if isinstance(data, dict) else {}
     enabled = data.get("report_enabled")
     off = enabled is False or (isinstance(enabled, str) and enabled.strip().lower() in ("false", "no", "0", "off"))
-    return {"enabled": not off, "max_calls": min(len(GUARDIAN_REPORT_GROUPS), guardian_report_positive_int(
+    note = data.get("report_note_enabled")
+    note_off = note is False or (isinstance(note, str) and note.strip().lower() in ("false", "no", "0", "off"))
+    return {"enabled": not off, "note_enabled": not note_off, "max_calls": min(len(GUARDIAN_REPORT_GROUPS), guardian_report_positive_int(
         data.get("report_max_calls"), GUARDIAN_REPORT_DEFAULT_MAX_CALLS))}
 
 
@@ -5478,7 +5481,7 @@ def guardian_report_run_all():
                     record["verdict_techniques"][name]["status"] = status
         except Exception as exc:  # the report is already built; this is a correction on top of it
             demisto.error("GuardianReportBuild: could not correct the verdict's techniques: {}".format(exc))
-    record["war_room_note"] = "none" if halted else guardian_report_post_note(record)
+    record["war_room_note"] = "none" if halted else guardian_report_post_note(record) if settings["note_enabled"] else "off"
     demisto.setContext("{}.{}".format(GUARDIAN_CONTEXT_NAMESPACE, GUARDIAN_REPORT_CONTEXT_KEY), record)
     summary = guardian_report_summary(record)
     guardian_report_audit(record, summary)
@@ -5500,7 +5503,7 @@ def main():
         except Exception as inner:
             demisto.error("GuardianReportBuild: could not write the failure record: {}".format(inner))
         note = "Guardian report: not built ({}).".format(record["errors"][0])
-    return_results(CommandResults(readable_output=note))
+    return_results(CommandResults(readable_output=note, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

@@ -2377,6 +2377,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3325,7 +3326,7 @@ def main():
     guardian_dup_write(result)
     return_results(CommandResults(
         readable_output=guardian_dup_readable(result), outputs_prefix=GUARDIAN_DUP_CONTEXT_PATH,
-        outputs_key_field="issue_id", outputs=result, raw_response=result))
+        outputs_key_field="issue_id", outputs=result, raw_response=result, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

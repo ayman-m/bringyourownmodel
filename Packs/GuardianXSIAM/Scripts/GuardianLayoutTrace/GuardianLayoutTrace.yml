@@ -1,4 +1,10 @@
-args: []
+args:
+- name: format
+  description: "`markdown` returns the section as markdown text (what `!guardian-trace` shows). Left out, the section is drawn as HTML for the layout, with the markdown as its fallback."
+  required: false
+  isArray: false
+  default: false
+  secret: false
 comment: >-
   Layout section for the Guardian tab of the Guardian Agent Run layout. Shows a readable turn-by-turn trace of
   the agent's reasoning from `Guardian.Loop.messages`: a header with status, tick, cost and verdict, then one

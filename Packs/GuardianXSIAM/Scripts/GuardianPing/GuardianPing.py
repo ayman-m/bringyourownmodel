@@ -12,7 +12,7 @@ def guardian_ping() -> CommandResults:
     return CommandResults(
         readable_output="pong",
         outputs_prefix="Guardian.Ping",
-        outputs="pong",
+        outputs="pong", ignore_auto_extract=True,
     )
 
 

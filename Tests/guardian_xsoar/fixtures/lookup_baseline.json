@@ -1,0 +1,463 @@
+{
+ "comment": "The GuardianLookup tasks of the typed triage playbooks as of batch 3A: task id, name, arguments, links, place and the conditions that lead to them. A change to any of them is a decision, not an accident.",
+ "playbooks": {
+  "GuardianTriageDataExposure": {
+   "lookups": {
+    "2": {
+     "arguments": {
+      "command": "GetUserData",
+      "user_name": "${Guardian.Triage.inputs.identity}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "1"
+     ],
+     "iscommand": false,
+     "name": "User record",
+     "nexttasks": {
+      "#none#": [
+       "3"
+      ]
+     },
+     "taskid": "ec691d7d-f02e-5c7c-b173-f22b22698105",
+     "view": {
+      "x": 100,
+      "y": 340
+     }
+    },
+    "4": {
+     "arguments": {
+      "command": "endpoint",
+      "hostname": "${Guardian.Triage.inputs.host}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "3"
+     ],
+     "iscommand": false,
+     "name": "Endpoint record",
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "taskid": "fb2d3351-9de1-562e-872a-c7a35f590e3f",
+     "view": {
+      "x": 100,
+      "y": 630
+     }
+    },
+    "6": {
+     "arguments": {
+      "command": "domain",
+      "domain": "${Guardian.Triage.inputs.domain}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "5"
+     ],
+     "iscommand": false,
+     "name": "Domain reputation",
+     "nexttasks": {
+      "#none#": [
+       "7"
+      ]
+     },
+     "taskid": "b013b21e-37e9-5de0-ae68-2a18c848eeaf",
+     "view": {
+      "x": 100,
+      "y": 920
+     }
+    },
+    "8": {
+     "arguments": {
+      "command": "url",
+      "url": "${Guardian.Triage.inputs.url}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "7"
+     ],
+     "iscommand": false,
+     "name": "URL reputation",
+     "nexttasks": {
+      "#none#": [
+       "9"
+      ]
+     },
+     "taskid": "b5df1fee-93aa-51d4-bb6a-d8d9ef11597e",
+     "view": {
+      "x": 100,
+      "y": 1210
+     }
+    }
+   }
+  },
+  "GuardianTriageEndpointThreat": {
+   "lookups": {
+    "2": {
+     "arguments": {
+      "command": "endpoint",
+      "hostname": "${Guardian.Triage.inputs.host}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "1"
+     ],
+     "iscommand": false,
+     "name": "Endpoint record",
+     "nexttasks": {
+      "#none#": [
+       "3"
+      ]
+     },
+     "taskid": "0049c102-c7bd-574d-8444-072b79b23af6",
+     "view": {
+      "x": 100,
+      "y": 340
+     }
+    },
+    "3": {
+     "arguments": {
+      "command": "GetEndpointData",
+      "endpoint_hostname": "${Guardian.Triage.inputs.host}"
+     },
+     "continueonerror": true,
+     "guards": [],
+     "iscommand": false,
+     "name": "Endpoint data across tools",
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "taskid": "30b126ca-536e-5b32-91b4-dcbe837c8527",
+     "view": {
+      "x": 100,
+      "y": 485
+     }
+    },
+    "5": {
+     "arguments": {
+      "command": "file",
+      "file": "${Guardian.Triage.inputs.hash}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "4"
+     ],
+     "iscommand": false,
+     "name": "File reputation",
+     "nexttasks": {
+      "#none#": [
+       "6"
+      ]
+     },
+     "taskid": "c29b2af5-bae4-56d3-ad9b-96509fa7a67c",
+     "view": {
+      "x": 100,
+      "y": 775
+     }
+    },
+    "7": {
+     "arguments": {
+      "command": "ip",
+      "ip": "${Guardian.Triage.inputs.ip}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "6"
+     ],
+     "iscommand": false,
+     "name": "IP reputation",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "c718d27c-1ffa-532c-abbe-7f0fbfc4b611",
+     "view": {
+      "x": 100,
+      "y": 1065
+     }
+    }
+   }
+  },
+  "GuardianTriageIdentityThreat": {
+   "lookups": {
+    "3": {
+     "arguments": {
+      "command": "GetUserData",
+      "user_name": "${Guardian.Triage.inputs.identity}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "2"
+     ],
+     "iscommand": false,
+     "name": "User record",
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "taskid": "a104d88c-8385-54d2-893b-038d95b2b03a",
+     "view": {
+      "x": 100,
+      "y": 485
+     }
+    },
+    "5": {
+     "arguments": {
+      "command": "ip",
+      "ip": "${Guardian.Triage.inputs.ip}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "4"
+     ],
+     "iscommand": false,
+     "name": "IP reputation",
+     "nexttasks": {
+      "#none#": [
+       "6"
+      ]
+     },
+     "taskid": "21c38e28-ed55-55d6-a61e-7fb866e008df",
+     "view": {
+      "x": 100,
+      "y": 775
+     }
+    }
+   }
+  },
+  "GuardianTriageNetworkThreat": {
+   "lookups": {
+    "3": {
+     "arguments": {
+      "command": "ip",
+      "ip": "${Guardian.Triage.inputs.ip}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "2"
+     ],
+     "iscommand": false,
+     "name": "IP reputation",
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "taskid": "527ac9ed-5fae-5d9f-8961-5501c7236440",
+     "view": {
+      "x": 100,
+      "y": 485
+     }
+    },
+    "4": {
+     "arguments": {
+      "command": "endpoint",
+      "ip": "${Guardian.Triage.inputs.ip}"
+     },
+     "continueonerror": true,
+     "guards": [],
+     "iscommand": false,
+     "name": "Internal host for the address",
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "taskid": "f77150b2-deb0-5273-b71d-f4f08e0ab527",
+     "view": {
+      "x": 100,
+      "y": 630
+     }
+    },
+    "7": {
+     "arguments": {
+      "command": "domain",
+      "domain": "${Guardian.Triage.inputs.domain}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "6"
+     ],
+     "iscommand": false,
+     "name": "Domain reputation",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "cd77eedf-97c9-599e-8746-afb04e61311b",
+     "view": {
+      "x": 100,
+      "y": 1065
+     }
+    },
+    "9": {
+     "arguments": {
+      "command": "url",
+      "url": "${Guardian.Triage.inputs.url}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "8"
+     ],
+     "iscommand": false,
+     "name": "URL reputation",
+     "nexttasks": {
+      "#none#": [
+       "10"
+      ]
+     },
+     "taskid": "bce05a44-c549-5f2c-8ffa-67fae23b60ba",
+     "view": {
+      "x": 100,
+      "y": 1355
+     }
+    }
+   }
+  },
+  "GuardianTriagePhishing": {
+   "lookups": {
+    "3": {
+     "arguments": {
+      "command": "url",
+      "url": "${Guardian.Triage.inputs.url}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "2"
+     ],
+     "iscommand": false,
+     "name": "URL reputation",
+     "nexttasks": {
+      "#none#": [
+       "4"
+      ]
+     },
+     "taskid": "6912e8bd-195a-569c-a1b3-4b9b46237088",
+     "view": {
+      "x": 100,
+      "y": 485
+     }
+    },
+    "5": {
+     "arguments": {
+      "command": "domain",
+      "domain": "${Guardian.Triage.inputs.domain}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "4"
+     ],
+     "iscommand": false,
+     "name": "Domain reputation",
+     "nexttasks": {
+      "#none#": [
+       "6"
+      ]
+     },
+     "taskid": "df08782d-593b-5ee3-aa48-a128f64a623d",
+     "view": {
+      "x": 100,
+      "y": 775
+     }
+    },
+    "7": {
+     "arguments": {
+      "command": "file",
+      "file": "${Guardian.Triage.inputs.hash}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "6"
+     ],
+     "iscommand": false,
+     "name": "File reputation",
+     "nexttasks": {
+      "#none#": [
+       "8"
+      ]
+     },
+     "taskid": "ca63bdd6-c6dc-56f1-b8ed-f2e0f3550c80",
+     "view": {
+      "x": 100,
+      "y": 1065
+     }
+    }
+   }
+  },
+  "GuardianTriageVulnerability": {
+   "lookups": {
+    "2": {
+     "arguments": {
+      "command": "cve",
+      "cve_id": "${Guardian.Triage.inputs.cve}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "1"
+     ],
+     "iscommand": false,
+     "name": "CVE details",
+     "nexttasks": {
+      "#none#": [
+       "3"
+      ]
+     },
+     "taskid": "93e10247-4c87-5362-bdc7-17f28e547391",
+     "view": {
+      "x": 100,
+      "y": 340
+     }
+    },
+    "4": {
+     "arguments": {
+      "command": "endpoint",
+      "hostname": "${Guardian.Triage.inputs.host}"
+     },
+     "continueonerror": true,
+     "guards": [
+      "3"
+     ],
+     "iscommand": false,
+     "name": "Endpoint record",
+     "nexttasks": {
+      "#none#": [
+       "5"
+      ]
+     },
+     "taskid": "ee11ae8a-51f1-5a71-9721-9b55620de78e",
+     "view": {
+      "x": 100,
+      "y": 630
+     }
+    },
+    "5": {
+     "arguments": {
+      "command": "GetEndpointData",
+      "endpoint_hostname": "${Guardian.Triage.inputs.host}"
+     },
+     "continueonerror": true,
+     "guards": [],
+     "iscommand": false,
+     "name": "Endpoint data across tools",
+     "nexttasks": {
+      "#none#": [
+       "6"
+      ]
+     },
+     "taskid": "adf31560-0b54-5c8e-afda-e9c0d75f57eb",
+     "view": {
+      "x": 100,
+      "y": 775
+     }
+    }
+   }
+  }
+ }
+}

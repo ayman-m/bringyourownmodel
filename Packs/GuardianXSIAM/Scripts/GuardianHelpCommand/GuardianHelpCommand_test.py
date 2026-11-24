@@ -62,3 +62,9 @@ def test_documents_the_stop_command_and_the_inbox_based_chat_and_compact():
     assert "!guardian-stop" in text and "Stops the Guardian session on this incident" in text
     assert "session's inbox" in text and "re-open a concluded run" not in text
     assert "billable call. Needs a running session" in text
+
+
+def test_documents_the_approvals_ledger_and_trace_commands_for_a_server_without_layouts():
+    text = help_cmd.guardian_help_text()
+    assert "!guardian-approvals [all=true]" in text and "approval id that `!guardian-approve` and `!guardian-deny` need" in text
+    assert "!guardian-ledger" in text and "!guardian-trace" in text and "held to 30,000 bytes" in text

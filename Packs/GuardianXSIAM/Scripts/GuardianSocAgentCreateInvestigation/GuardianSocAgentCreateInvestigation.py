@@ -133,7 +133,7 @@ def main():
             lines.append("- ID: not visible yet; the issue is created and appears in the queue shortly")
         if not result["audited"]:
             lines.append("- WARNING: creation succeeded but audit write failed: {}".format(result["audit_error"]))
-        return_results(CommandResults(readable_output="\n".join(lines), outputs_prefix="Guardian.SocAgent.FollowUp", outputs=result, raw_response=result))
+        return_results(CommandResults(readable_output="\n".join(lines), outputs_prefix="Guardian.SocAgent.FollowUp", outputs=result, raw_response=result, ignore_auto_extract=True))
     except Exception as exc:
         return_error("GuardianSocAgentCreateInvestigation failed unexpectedly: {}".format(exc))
 

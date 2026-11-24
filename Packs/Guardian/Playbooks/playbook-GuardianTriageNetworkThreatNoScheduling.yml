@@ -38,8 +38,9 @@ tasks:
       id: 32e0a381-cefa-595e-9e91-915e28547739
       version: -1
       name: Clear the earlier incident search
-      description: 'Deletes foundIncidents, the transient result of an earlier incident search, so the packet gets only this
-        run''s search. The incident''s enrichment keys (IP, Domain, Endpoint ...) are kept: other playbooks use them.'
+      description: 'Deletes foundIncidents, the transient result of an earlier incident search, and Guardian.LookupData, the
+        results of earlier lookups, so the packet gets only this run''s. The incident''s enrichment keys (IP, Domain, Endpoint
+        ...) are kept: other playbooks use them.'
       script: DeleteContext
       type: regular
       iscommand: false
@@ -49,7 +50,7 @@ tasks:
       - '2'
     scriptarguments:
       key:
-        simple: foundIncidents
+        simple: foundIncidents,Guardian.LookupData
       subplaybook:
         simple: 'no'
     separatecontext: false
@@ -327,8 +328,10 @@ tasks:
       id: 7d61a669-e1da-5186-9514-68aa081f983c
       version: -1
       name: Add enrichment to the evidence packet
-      description: Adds the lookups above to the pinned evidence packet (GuardianIncidentEvidence mode=append), so the investigation
-        session sees them without fetching anything again. A path with nothing in context is listed as not available.
+      description: 'Adds the lookups above to the pinned evidence packet (GuardianIncidentEvidence mode=append), so the investigation
+        session sees them without fetching anything again. It pins Guardian.LookupData, which holds only what this run''s
+        lookups returned: whatever an earlier playbook or run left under IP, File, DBotScore and the other shared paths is
+        not pinned. A path with nothing in context is listed as not available.'
       script: GuardianIncidentEvidence
       type: regular
       iscommand: false
@@ -340,7 +343,7 @@ tasks:
       mode:
         simple: append
       paths:
-        simple: IP,DBotScore,Endpoint,foundIncidents,Domain,URL
+        simple: Guardian.LookupData,foundIncidents
     separatecontext: false
     continueonerror: true
     continueonerrortype: continue
@@ -560,7 +563,7 @@ inputs:
   value:
     simple: |-
       Triage already classified THIS incident (number ${incident.id}) as `${Guardian.Triage.investigation_type}` with severity `${Guardian.Triage.severity}` (it arrived as `${Guardian.Triage.original_severity}`), confidence ${Guardian.Triage.confidence}, likely benign: ${Guardian.Triage.likely_benign}. You are already assigned to this incident: do NOT search for or switch to another incident, never invent an id, and never ask anyone for it. Triage is a first look: confirm it or correct it from evidence. Make exactly ONE tool call per turn and read its result before choosing the next call.
-      1) READ THE EVIDENCE PACKET pinned above. Besides the incident's own sections it holds `enrichment:` sections: read-only lookups the playbook already ran for this type. They hold the address, domain and URL reputation (IP, Domain, URL, DBotScore), the internal endpoint that holds the address (Endpoint) and other incidents with the same address (foundIncidents). Check whether the remote end is known-bad, which internal host is involved, whether the traffic was blocked, and whether other incidents share the address. A lookup that is not listed was skipped, had nothing to return, or failed; that is unknown, not clean. Do not repeat what is there.
+      1) READ THE EVIDENCE PACKET pinned above. Besides the incident's own sections it holds `enrichment:` sections: read-only lookups the playbook already ran for this type, in one section named `Guardian.LookupData` with an entry for each kind of lookup (the names in brackets below are the keys inside those entries, and `foundIncidents` is a section of its own). Only this run's lookups are in it. They hold the address, domain and URL reputation (IP, Domain, URL, DBotScore), the internal endpoint that holds the address (Endpoint) and other incidents with the same address (foundIncidents). Check whether the remote end is known-bad, which internal host is involved, whether the traffic was blocked, and whether other incidents share the address. A lookup that is not listed was skipped, had nothing to return, or failed; that is unknown, not clean. Do not repeat what is there.
       The triage inputs this playbook used: ip=`${Guardian.Triage.inputs.ip}`, domain=`${Guardian.Triage.inputs.domain}`, url=`${Guardian.Triage.inputs.url}`. A lookup whose input is empty was skipped, not failed. Do not run it yourself with a different kind of value: a host name is not an identity, and an internal address is not a remote one. If the missing input matters, say so in your report.
       2) FOLLOW THE ACTIVE SKILL and gather only what your question still needs. Stop when another call would not change your answer. A failed or empty lookup is not evidence either way: say so and carry on.
       3) Judge the incident as a claim to check. The alert or detector that opened it is a claim, not evidence that it is malicious or benign: corroborate it with an independent read (an enrichment or reputation lookup, or a directory, endpoint, mailbox or SIEM query) before you call it Malicious or Benign. "I did not find it" is not "it did not happen": a timeout, a permission error or a missing field is a coverage gap, never an empty result.

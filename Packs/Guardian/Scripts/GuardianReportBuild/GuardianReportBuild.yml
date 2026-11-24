@@ -11,7 +11,9 @@ comment: >-
   Technique ids are checked against MITRE's ATT&CK table before the report is stored (a revoked id is replaced, a name that
   contradicts its id wins, an unknown id is dropped; every change is listed in `attack_corrections`), and an empty timeline is
   filled from the alert's own times, marked as taken from the alert.
-  `report_enabled` and `report_max_calls` in `guardian_settings` switch it off and cap the calls; the prompt text is
+  The report is also posted as one markdown War Room note tagged guardian-report (at most 20,000 bytes), so an incident type without the
+  Guardian tab still has it; `report_note_enabled` in `guardian_settings` switches the note off.
+  `report_enabled` and `report_max_calls` in `guardian_settings` switch the step off and cap the calls; the prompt text is
   the deploy-time List `guardian_prompt_report`. With the kill switch on (read again before every later call), the step
   turned off, or a run started by a scheduled Job (guardiantriggersource starts with job:), it makes no model call and
   deletes any earlier Guardian.Report. It never fails the playbook: on an error `Guardian.Report` holds the errors and no report, and
@@ -68,6 +70,9 @@ outputs:
 - contextPath: Guardian.Report.verdict_techniques
   description: "The verdict's own technique lists the step corrected with the same table: {loop: {given, used, status}, field: {given, used, status}}, an entry only for a list that changed. `loop` is Guardian.Loop.verdict.techniques, `field` the issue's ATT&CK techniques field."
   type: Unknown
+- contextPath: Guardian.Report.war_room_note
+  description: "Whether the report was also posted as one markdown War Room note (no HTML, at most 20,000 bytes): posted, none (no report to post), off (report_note_enabled is false in guardian_settings) or failed: reason."
+  type: String
 - contextPath: Guardian.Report.timeline_from_alert
   description: "How many timeline events were taken from the alert's own times because the model returned no timeline (0 when it did)."
   type: Number

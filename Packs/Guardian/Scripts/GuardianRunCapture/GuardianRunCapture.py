@@ -2349,6 +2349,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3285,7 +3286,7 @@ def main():
         return
     return_results(CommandResults(
         readable_output="Run capture {}: {}".format(status, detail),
-        outputs_prefix="Guardian.RunCapture", outputs={"status": status, "detail": detail}, raw_response={"status": status, "detail": detail}))
+        outputs_prefix="Guardian.RunCapture", outputs={"status": status, "detail": detail}, raw_response={"status": status, "detail": detail}, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

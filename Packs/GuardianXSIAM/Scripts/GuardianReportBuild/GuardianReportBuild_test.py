@@ -576,7 +576,7 @@ def test_report_max_calls_is_read_and_capped_at_the_three_groups(monkeypatch):
         _tenant(monkeypatch, lists={"guardian_settings": {} if raw is None else {"report_max_calls": raw}})
         assert rb.guardian_report_read_settings()["max_calls"] == expected, raw
     _tenant(monkeypatch, lists={})
-    assert rb.guardian_report_read_settings() == {"enabled": True, "max_calls": 3}
+    assert rb.guardian_report_read_settings() == {"enabled": True, "note_enabled": True, "max_calls": 3}
 
 
 def test_the_runs_routed_model_is_passed_and_dropped_for_a_provider_that_cannot_serve_it(monkeypatch):
@@ -1399,3 +1399,34 @@ def test_the_report_note_is_posted_with_ignore_auto_extract(monkeypatch):
     rb.guardian_report_run_all()
     notes = [a for c, a in log["execute"] if c == "addEntries"]
     assert notes[0]["entries"][0]["IgnoreAutoExtract"] is True
+
+
+def _note_switch(monkeypatch, setting):
+    settings = {"report_enabled": True}
+    if setting is not None:
+        settings["report_note_enabled"] = setting
+    log = _tenant(monkeypatch, lists={"guardian_settings": settings}, replies=[CORE, STORY, CLOSE])
+    rb.guardian_report_run_all()
+    return log, dict(log["context"])["Guardian.Report"]
+
+
+@pytest.mark.parametrize("setting", [None, True, "true", "yes"])
+def test_the_note_is_posted_unless_report_note_enabled_says_otherwise(monkeypatch, setting):
+    log, record = _note_switch(monkeypatch, setting)
+    assert len([c for c, a in log["execute"] if c == "addEntries"]) == 1 and record["war_room_note"] == "posted"
+
+
+@pytest.mark.parametrize("setting", [False, "false", "no", "0", "off"])
+def test_report_note_enabled_false_skips_the_note_and_nothing_else(monkeypatch, setting):
+    log, record = _note_switch(monkeypatch, setting)
+    assert [c for c, a in log["execute"] if c == "addEntries"] == [] and record["war_room_note"] == "off"
+    assert record["report"] and record["calls"] >= 1  # the report is built and kept as before
+    assert json.loads([a for c, a in log["execute"] if c == "GuardianAuditWrite"][0]["detail"])["war_room_note"] == "off"
+
+
+def test_the_settings_reader_reports_the_note_switch_apart_from_the_report_switch(monkeypatch):
+    for data, expected in (({}, (True, True)), ({"report_note_enabled": False}, (True, False)),
+                           ({"report_enabled": False, "report_note_enabled": True}, (False, True))):
+        monkeypatch.setattr(rb, "guardian_report_load_list_json", lambda name, data=data: (data, ""))
+        settings = rb.guardian_report_read_settings()
+        assert (settings["enabled"], settings["note_enabled"]) == expected, data

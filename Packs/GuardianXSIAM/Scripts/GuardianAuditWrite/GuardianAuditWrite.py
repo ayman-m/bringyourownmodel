@@ -2442,6 +2442,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3675,7 +3676,7 @@ def main():
             readable_output="\n".join(lines),
             outputs_prefix="Guardian.AuditRow",
             outputs=row,
-            raw_response=data,
+            raw_response=data, ignore_auto_extract=True,
         )
     )
 

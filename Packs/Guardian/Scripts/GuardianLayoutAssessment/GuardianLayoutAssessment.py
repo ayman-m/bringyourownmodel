@@ -1481,7 +1481,7 @@ def _report_page(m, part="all"):
 
 
 def _entry(kind, contents):
-    return {"Type": entryTypes["note"], "ContentsFormat": formats[kind], "Contents": contents}
+    return {"Type": entryTypes["note"], "ContentsFormat": formats[kind], "Contents": contents, "IgnoreAutoExtract": True}
 
 
 def _part_note(kind, text):

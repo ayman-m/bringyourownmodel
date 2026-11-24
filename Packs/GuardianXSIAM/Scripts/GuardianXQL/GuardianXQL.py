@@ -2362,6 +2362,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3468,7 +3469,7 @@ def main():
         return
     return_results(CommandResults(
         readable_output=guardian_xql_readable(output),
-        outputs_prefix=prefix, outputs=output, raw_response=output))
+        outputs_prefix=prefix, outputs=output, raw_response=output, ignore_auto_extract=True))
 
 
 if __name__ in ("__main__", "__builtin__", "builtins"):

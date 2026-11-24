@@ -84,6 +84,9 @@ outputs:
     `command:targetList` argument-level denylist rules. They are not applied here; GuardianToolBridge applies
     them when the command runs.
   type: Unknown
+- contextPath: Guardian.ToolCatalogMeta.OnBox
+  description: "Counts of the allowlisted commands by whether they exist on this server."
+  type: Unknown
 script: '-'
 system: false
 tags: []

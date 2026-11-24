@@ -72,7 +72,7 @@ def test_full_triage_and_applied_lowering(monkeypatch):
         {"status": "pending", "incident_id": "4217"}, {"status": "pending", "run_id": "4217"},
         {"status": "denied", "incident_id": "4217"}, {"status": "pending", "incident_id": "9999"}])
     entry = gla.build_entry(gla.demisto.incident(), gla.demisto.context())
-    assert set(entry) == {"Type", "ContentsFormat", "Contents"} and entry["Type"] == 1 and entry["ContentsFormat"] == "html"
+    assert set(entry) == {"Type", "ContentsFormat", "Contents", "IgnoreAutoExtract"} and entry["Type"] == 1 and entry["ContentsFormat"] == "html"
     page = entry["Contents"]
     assert calls == [("getList", {"listName": "guardian_approvals_ledger"})]
     for expected in ("Suspicious", "70%", "credential_abuse", "medium", "Lowered by Guardian triage", ">High<", ">Low<",
@@ -231,7 +231,7 @@ def test_long_conclusion_is_truncated(monkeypatch):
 def test_markdown_format_returns_the_same_content(monkeypatch):
     _install(monkeypatch, guardian=FULL, rows=[{"status": "pending", "incident_id": "4217"}])
     entry = gla.build_entry(gla.demisto.incident(), gla.demisto.context(), "markdown")
-    assert set(entry) == {"Type", "ContentsFormat", "Contents"} and entry["ContentsFormat"] == "markdown"
+    assert set(entry) == {"Type", "ContentsFormat", "Contents", "IgnoreAutoExtract"} and entry["ContentsFormat"] == "markdown"
     text = entry["Contents"]
     for expected in ("Suspicious", "70%", "Lowered by Guardian triage", "Twelve failed sign-ins", "1. Confirm the password reset",
                      "**Next step:** Close the incident after the user confirms.", "IP: 203.0.113.50", "T1110, T1078",

@@ -2344,6 +2344,7 @@ def guardian_html_entry(markup, context=None):
         "Type": GUARDIAN_HTML_NOTE_ENTRY_TYPE,
         "ContentsFormat": GUARDIAN_HTML_CONTENTS_FORMAT,
         "Contents": str(markup),
+        "IgnoreAutoExtract": True,
     }
     if context:
         entry["EntryContext"] = context
@@ -3058,6 +3059,23 @@ GUARDIAN_HELP_ROWS = (
         "has already ended is left as it is. Operator-only.",
     ),
     (
+        "!guardian-approvals [all=true]",
+        "Lists the pending approvals as a table: the approval id that `!guardian-approve` and `!guardian-deny` need, the issue, the "
+        "command and a short summary of its arguments (secrets scrubbed), the risk tier, when it was requested, until when it waits and who "
+        "requested it. Default: this issue; `all=true`: every issue, oldest first, at most 50 rows. For a server whose issue type has "
+        "no layout. Read-only; operator-only.",
+    ),
+    (
+        "!guardian-ledger",
+        "Shows this issue's tool-call ledger (every call the session made through the security gate, with its status) as markdown, "
+        "the text form of the Tool-Call Ledger section of the Guardian tab, held to 30,000 bytes. Read-only; operator-only.",
+    ),
+    (
+        "!guardian-trace",
+        "Shows this issue's reasoning trace (each model turn with its tool calls and their outcome) as markdown, the text form of the "
+        "Reasoning Trace section of the Guardian tab, held to 30,000 bytes. Read-only; operator-only.",
+    ),
+    (
         "!guardian-model [model=<name>]",
         "Shows the live GuardianLLM instance's configured provider/model (the actual source of "
         "truth every tick uses) plus the `guardian_settings.model` recorded value. With `model` "
@@ -3128,7 +3146,7 @@ def main():
             readable_output=text,
             outputs_prefix="Guardian.Help",
             outputs={"text": text},
-            raw_response={"text": text},
+            raw_response={"text": text}, ignore_auto_extract=True,
         )
     )
 

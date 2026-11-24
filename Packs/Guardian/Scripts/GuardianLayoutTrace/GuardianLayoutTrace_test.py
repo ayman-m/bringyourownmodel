@@ -358,6 +358,23 @@ def test_main_falls_back_to_markdown_when_the_html_builder_raises(monkeypatch):
     assert "**Turn 1**" in readable and "**Status:** done" in readable
 
 
+def test_format_markdown_returns_the_markdown_form_and_never_builds_the_html(monkeypatch):
+    monkeypatch.setattr(glt.demisto, "incident", lambda: {"id": "22486", "CustomFields": {}})
+    monkeypatch.setattr(glt.demisto, "context", lambda: {"Guardian": {"Loop": SAMPLE_LOOP}})
+    monkeypatch.setattr(glt.demisto, "args", lambda: {"format": "markdown"})
+    monkeypatch.setattr(glt, "guardian_trace_render_html", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the HTML must not be built")))
+
+    import CommonServerPython as csp
+
+    csp.RESULTS.clear()
+    glt.main()
+
+    assert len(csp.RESULTS) == 1
+    readable = csp.RESULTS[0].readable_output
+    assert "**Turn 1**" in readable and "**Status:** done" in readable
+    assert len(readable.encode("utf-8")) <= 30000
+
+
 # --- the verdict falls back to the one the loop recorded when the issue field is empty -----------------------
 
 

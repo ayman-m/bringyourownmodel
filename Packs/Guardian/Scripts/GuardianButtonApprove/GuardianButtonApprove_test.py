@@ -129,3 +129,36 @@ def test_hostile_id_is_forwarded_as_plain_text_and_never_rendered(monkeypatch):
     calls = _install(monkeypatch)
     button.guardian_button_approve(HOSTILE)
     assert _commands(calls)[0][1]["approval_id"] == HOSTILE  # the command validates it; the button result is plain text
+
+
+# --- what the reply says about the session's wait ---------------------------------------------------------------------------------
+
+def _entries(wait_completed):
+    contents = {"approval_id": "appr-1", "status": "approved", "wait_completed": wait_completed}
+    return [{"Type": 1, "Contents": contents, "HumanReadable": "Approval appr-1 resolved."}]
+
+
+def test_the_button_relays_that_the_session_continues(monkeypatch):
+    _install(monkeypatch, {"guardian-approve": _entries(True)})
+    ok, text = button.guardian_button_approve('appr-1')
+    assert ok is True and text.endswith("The session was parked on this approval and continues now.")
+
+
+def test_the_button_relays_that_no_session_was_woken(monkeypatch):
+    _install(monkeypatch, {"guardian-approve": _entries(False)})
+    ok, text = button.guardian_button_approve('appr-1')
+    assert ok is True and text.endswith("No session was woken: none was parked on this approval. A running session reads the resolution at its next pass.")
+
+
+def test_the_button_adds_nothing_when_the_command_reported_no_wait(monkeypatch):
+    _install(monkeypatch, {"guardian-approve": [{"Type": 1, "Contents": {"approval_id": "appr-1"}}]})
+    ok, text = button.guardian_button_approve('appr-1')
+    assert ok is True and "session" not in text.lower().replace("the agent runs it once on its next reasoning tick", "").replace("the agent is told why on its next reasoning tick", "")
+
+
+def test_the_button_says_when_a_session_is_parked_on_the_approval_and_could_not_be_woken(monkeypatch):
+    contents = {"approval_id": "appr-1", "status": "approved", "wait_completed": False, "wait": "parked_not_woken"}
+    _install(monkeypatch, {"guardian-approve": [{"Type": 1, "Contents": contents}]})
+    ok, text = button.guardian_button_approve('appr-1')
+    assert ok is True and text.endswith("The session is parked on this approval but could not be woken just now; the hourly housekeeping sweep wakes it.")
+    assert "No session was woken" not in text
