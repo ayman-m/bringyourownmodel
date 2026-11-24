@@ -7,9 +7,11 @@ a live run against a real resource is a separate step (see the integration READM
 """
 
 import json
+import pathlib
 import sys
 
 import pytest
+import yaml
 from CommonServerPython import DemistoException
 
 import GuardianFoundry as gf
@@ -438,6 +440,32 @@ def test_test_module_reasoning_model_uses_max_completion_tokens(mocker):
     run_test_module_command(client)
     body = mock_http.call_args.kwargs["json_data"]
     assert body["max_completion_tokens"] == gf.TEST_MODULE_MAX_TOKENS and "max_tokens" not in body
+
+
+def test_the_cache_key_is_sent_as_prompt_cache_key_only_when_the_instance_option_is_on(mocker):
+    args = {"user_message": "hi", "cache_key": "0f3a9c"}
+    client, mock_http = _client(mocker, return_value=_success_body())
+    guardian_llm_chat_command(client, args)
+    assert "prompt_cache_key" not in mock_http.call_args.kwargs["json_data"]
+
+    client, mock_http = _client(mocker, return_value=_success_body(), send_cache_key=True)
+    guardian_llm_chat_command(client, args)
+    assert mock_http.call_args.kwargs["json_data"]["prompt_cache_key"] == "0f3a9c"
+    guardian_llm_chat_command(client, dict(args, model="gpt-5-mini"))  # a routed call keeps it
+    assert mock_http.call_args.kwargs["json_data"]["prompt_cache_key"] == "0f3a9c"
+    guardian_llm_chat_command(client, {"user_message": "hi"})
+    assert "prompt_cache_key" not in mock_http.call_args.kwargs["json_data"]
+
+
+def test_the_prompt_cache_key_option_is_read_and_declared():
+    base = {"endpoint": RESOURCE, "model": "gpt-4o", "api_key": "k"}
+    assert gf.build_adapter(base).send_cache_key is False
+    assert gf.build_adapter(dict(base, prompt_cache_key=True)).send_cache_key is True
+    doc = yaml.safe_load((pathlib.Path(__file__).parent / "GuardianFoundry.yml").read_text())
+    params = {p["name"]: p for p in doc["configuration"]}
+    assert params["prompt_cache_key"]["type"] == 8 and params["prompt_cache_key"]["defaultvalue"] == "false"
+    chat = [c for c in doc["script"]["commands"] if c["name"] == "guardian-llm-chat"][0]
+    assert "cache_key" in {a["name"] for a in chat["arguments"]}
 
 
 def test_test_module_reports_a_content_filter_block(mocker):

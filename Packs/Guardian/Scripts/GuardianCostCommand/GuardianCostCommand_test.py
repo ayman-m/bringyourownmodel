@@ -88,15 +88,28 @@ def test_summarize_empty_rollup():
     summary = cost.guardian_cost_cmd_summarize({})
     assert summary["by_day"] == {}
     assert summary["by_model"] == {}
-    assert summary["grand_total"] == {"calls": 0, "total_tokens": 0, "usd": 0.0}
+    assert summary["grand_total"] == {"calls": 0, "total_tokens": 0, "prompt_tokens": 0, "cached_tokens": 0, "usd": 0.0}
 
 
 def test_summarize_single_bucket():
     rollup = {"2026-07-05": {"gemini-2.5-flash": {"trigger_a": {"calls": 2, "total_tokens": 100, "usd": 0.01}}}}
     summary = cost.guardian_cost_cmd_summarize(rollup)
-    assert summary["by_day"]["2026-07-05"] == {"calls": 2, "total_tokens": 100, "usd": 0.01}
-    assert summary["by_model"]["gemini-2.5-flash"] == {"calls": 2, "total_tokens": 100, "usd": 0.01}
-    assert summary["grand_total"] == {"calls": 2, "total_tokens": 100, "usd": 0.01}
+    bucket = {"calls": 2, "total_tokens": 100, "prompt_tokens": 0, "cached_tokens": 0, "usd": 0.01}
+    assert summary["by_day"]["2026-07-05"] == bucket
+    assert summary["by_model"]["gemini-2.5-flash"] == bucket
+    assert summary["grand_total"] == bucket
+
+
+def test_summarize_keeps_the_prompt_and_cached_tokens_per_model():
+    rollup = {
+        "2026-07-04": {"gpt-5-mini": {"a": {"calls": 3, "prompt_tokens": 9000, "cached_tokens": 6000, "total_tokens": 9300, "usd": 0.1}}},
+        "2026-07-05": {"gpt-5-mini": {"b": {"calls": 1, "prompt_tokens": 1000, "cached_tokens": 0, "total_tokens": 1100, "usd": 0.1}},
+                       "command-r:35b": {"a": {"calls": 2, "total_tokens": 50, "usd": 0.0}}},
+    }
+    summary = cost.guardian_cost_cmd_summarize(rollup)
+    assert (summary["by_model"]["gpt-5-mini"]["prompt_tokens"], summary["by_model"]["gpt-5-mini"]["cached_tokens"]) == (10000, 6000)
+    assert (summary["by_model"]["command-r:35b"]["prompt_tokens"], summary["by_model"]["command-r:35b"]["cached_tokens"]) == (0, 0)
+    assert summary["grand_total"]["cached_tokens"] == 6000
 
 
 def test_summarize_multiple_days_models_triggers_accumulate():
@@ -160,6 +173,15 @@ def test_this_run_with_loop_and_field(monkeypatch):
     assert this_run["loop_tick"] == 3
     assert this_run["loop_cost_usd"] == 0.05
     assert this_run["loop_cost_tokens_total"] == 5000
+    assert (this_run["loop_cost_tokens_in"], this_run["loop_cost_tokens_cached"], this_run["loop_cost_tokens_out"]) == (None, None, None)
+
+
+def test_this_run_reads_the_split_of_the_session_tokens(monkeypatch):
+    loop = {"status": "running", "tick": 3, "cost_usd": 0.05, "cost_tokens_total": 5000, "cost_tokens_in": 4800,
+            "cost_tokens_cached": 3600, "cost_tokens_out": 200}
+    _install(monkeypatch, incident={"id": "22486"}, ctx={"Guardian": {"Loop": loop}})
+    this_run = cost.guardian_cost_cmd_this_run()
+    assert (this_run["loop_cost_tokens_in"], this_run["loop_cost_tokens_cached"], this_run["loop_cost_tokens_out"]) == (4800, 3600, 200)
 
 
 def test_this_run_malformed_field_ignored(monkeypatch):
@@ -263,3 +285,37 @@ def test_main_hard_error_calls_return_error(monkeypatch):
     with pytest.raises(SystemExit):
         cost.main()
     assert len(csp.RESULTS) == 0
+
+
+def test_render_shows_the_cached_share_of_the_session_and_of_each_model():
+    data = {
+        "this_run": {
+            "incident_id": "22486", "field_cost_usd": 0.05, "loop_present": True, "loop_status": "running", "loop_tick": 3,
+            "loop_cost_usd": 0.05, "loop_cost_tokens_total": 5000, "loop_cost_tokens_in": 4800, "loop_cost_tokens_cached": 3600,
+            "loop_cost_tokens_out": 200,
+        },
+        "by_day": {"2026-07-05": {"calls": 3, "total_tokens": 10100, "prompt_tokens": 10000, "cached_tokens": 6000, "usd": 0.2}},
+        "by_model": {
+            "gpt-5-mini": {"calls": 2, "total_tokens": 10050, "prompt_tokens": 10000, "cached_tokens": 6000, "usd": 0.2},
+            "command-r:35b": {"calls": 1, "total_tokens": 50, "prompt_tokens": 0, "cached_tokens": 0, "usd": 0.0},
+        },
+        "grand_total": {"calls": 3, "total_tokens": 10100, "prompt_tokens": 10000, "cached_tokens": 6000, "usd": 0.2},
+        "ledger_empty": False,
+    }
+    text = cost.guardian_cost_cmd_render(data)
+    assert "- Tokens: 4,800 in, of which 3,600 (75.0%) from the prompt cache; 200 out" in text
+    assert "| Model | Calls | Tokens | From the cache | USD |" in text
+    assert "| gpt-5-mini | 2 | 10,050 | 6,000 of 10,000 in (60.0%) | $0.200000 |" in text
+    assert "| command-r:35b | 1 | 50 | - | $0.000000 |" in text
+    assert "| Day | Calls | Tokens | USD |" in text
+
+
+def test_render_of_a_session_from_before_the_split_shows_no_cache_line():
+    data = {
+        "this_run": {"incident_id": "1", "field_cost_usd": None, "loop_present": True, "loop_status": "done", "loop_tick": 2,
+                     "loop_cost_usd": 0.01, "loop_cost_tokens_total": 100},
+        "by_day": {}, "by_model": {}, "grand_total": {"calls": 0, "total_tokens": 0, "usd": 0.0}, "ledger_empty": True,
+    }
+    text = cost.guardian_cost_cmd_render(data)
+    assert "Run cost so far: $0.010000 (100 tokens)" in text
+    assert "prompt cache" not in text

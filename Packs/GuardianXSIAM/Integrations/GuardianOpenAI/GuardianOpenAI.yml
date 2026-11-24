@@ -147,6 +147,16 @@ configuration:
     Optional JSON object merged into every request body, for server-specific options. Example, to turn Qwen3 thinking
     off on vLLM or SGLang: {"chat_template_kwargs": {"enable_thinking": false}}. It cannot set messages, tools, model
     or stream. Anything that is not a JSON object is refused when you press Test.
+- display: Prompt cache key
+  name: prompt_cache_key
+  type: 8
+  required: false
+  defaultvalue: 'false'
+  additionalinfo: >-
+    Off by default. When ticked, every model call of a Guardian session sends the session's id as the request's
+    prompt_cache_key, which the OpenAI API (and a gateway that passes it on) uses to route the turns of one session to the same prompt cache (it raises the
+    chance of a cache hit and does not guarantee one). Tick it only for a server that accepts the field: a server that
+    does not know it may reject the request.
 - display: Request timeout (seconds)
   name: request_timeout
   type: 0
@@ -247,6 +257,9 @@ script:
     - name: timeout
       required: false
       description: Per-call time limit in seconds. A hard bound for this one call (one attempt, no retries), never longer than the instance's request timeout. Leave empty for the default.
+    - name: cache_key
+      required: false
+      description: Optional. The caller's session id. A provider instance with "Prompt cache key" ticked sends it as the request's prompt_cache_key (the OpenAI-Compatible and Foundry integrations); every other provider ignores it.
     outputs:
     - contextPath: Guardian.LLM.Completion.id
       description: Provider-assigned completion id (null for a request blocked by a content filter before generation).

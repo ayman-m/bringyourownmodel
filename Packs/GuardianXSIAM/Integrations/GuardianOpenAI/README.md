@@ -31,6 +31,7 @@ of them. `GET <Base URL>/models` is used only by `!guardian-openai-list-models`.
 | Max output tokens | no | `max_tokens` (or `max_completion_tokens` for the reasoning family). Give a thinking model a generous cap. |
 | Tool results | no | `native` (default) or `text`, for a gateway that never answers the turn after a `role: tool` message. |
 | Extra request body | no | A JSON object merged into every request; it cannot set `messages`, `tools`, `model` or `stream`. |
+| Prompt cache key | no | Off by default. When ticked, every call of a Guardian session sends the session id as `prompt_cache_key`, which the OpenAI API uses to route one session's turns to the same prompt cache. Tick it only for a server that accepts the field. |
 | Request timeout (seconds) | no | The whole call, retries included. Default `200`, at most `600`. A timeout is not retried. |
 | Trust any certificate (not secure) | no | Tick it for a server whose certificate comes from an internal authority. Applies to Test, chat calls and `!guardian-openai-list-models`; no restart. |
 | Use system proxy settings | no | Standard proxy handling. |

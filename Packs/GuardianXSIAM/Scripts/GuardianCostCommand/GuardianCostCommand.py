@@ -3086,14 +3086,15 @@ def guardian_cost_cmd_load_ledger():
 
 
 def _guardian_cost_cmd_empty_bucket():
-    return {"calls": 0, "total_tokens": 0, "usd": 0.0}
+    return {"calls": 0, "total_tokens": 0, "prompt_tokens": 0, "cached_tokens": 0, "usd": 0.0}
 
 
 def _guardian_cost_cmd_add_bucket(target, source):
     target["calls"] += int(source.get("calls") or 0)
-    total_tokens = source.get("total_tokens")
-    if isinstance(total_tokens, (int, float)) and not isinstance(total_tokens, bool):
-        target["total_tokens"] += int(total_tokens)
+    for key in ("total_tokens", "prompt_tokens", "cached_tokens"):
+        count = source.get(key)
+        if isinstance(count, (int, float)) and not isinstance(count, bool):
+            target[key] += int(count)
     usd = source.get("usd")
     if isinstance(usd, (int, float)) and not isinstance(usd, bool):
         target["usd"] = round(target["usd"] + usd, 8)
@@ -3108,7 +3109,8 @@ def guardian_cost_cmd_summarize(rollup):
     :param rollup: A :func:`guardian_cost_cmd_load_ledger` success payload.
     :type rollup: ``dict``
     :return: ``{"by_day": {day: bucket}, "by_model": {model: bucket}, "grand_total": bucket}``,
-        each bucket ``{"calls", "total_tokens", "usd"}``.
+        each bucket ``{"calls", "total_tokens", "prompt_tokens", "cached_tokens", "usd"}`` (`cached_tokens` is the part of
+        `prompt_tokens` the provider read from its prompt cache).
     :rtype: ``dict``
     """
     by_day = {}
@@ -3143,7 +3145,8 @@ def guardian_cost_cmd_this_run():
     loop is present (e.g. a Playground call, or a fresh incident with no run yet).
 
     :return: ``{"incident_id", "field_cost_usd", "loop_present", "loop_status", "loop_tick",
-        "loop_cost_usd", "loop_cost_tokens_total"}``.
+        "loop_cost_usd", "loop_cost_tokens_total", "loop_cost_tokens_in", "loop_cost_tokens_cached",
+        "loop_cost_tokens_out"}`` (the last three are ``None`` for a session that does not keep the split).
     :rtype: ``dict``
     """
     try:
@@ -3162,6 +3165,7 @@ def guardian_cost_cmd_this_run():
     loop_tick = loop.get("tick") if loop_present else None
     loop_cost_usd = loop.get("cost_usd") if loop_present else None
     loop_cost_tokens_total = loop.get("cost_tokens_total") if loop_present else None
+    split = {key: loop.get("cost_tokens_" + key) if loop_present else None for key in ("in", "cached", "out")}
 
     return {
         "incident_id": incident_id,
@@ -3171,6 +3175,9 @@ def guardian_cost_cmd_this_run():
         "loop_tick": loop_tick,
         "loop_cost_usd": loop_cost_usd,
         "loop_cost_tokens_total": loop_cost_tokens_total,
+        "loop_cost_tokens_in": split["in"],
+        "loop_cost_tokens_cached": split["cached"],
+        "loop_cost_tokens_out": split["out"],
     }
 
 
@@ -3201,19 +3208,37 @@ def guardian_cost_cmd_run():
     )
 
 
-def _guardian_cost_cmd_table(title, rows_dict):
+def _guardian_cost_cmd_count(value):
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _guardian_cost_cmd_cache_text(bucket):
+    """The part of a bucket's input tokens that came from the provider's prompt cache, or ``-`` when it has no input
+    tokens on record."""
+    prompt = _guardian_cost_cmd_count(bucket.get("prompt_tokens"))
+    if not prompt:
+        return "-"
+    cached = min(_guardian_cost_cmd_count(bucket.get("cached_tokens")), prompt)
+    return "{:,} of {:,} in ({:.1%})".format(cached, prompt, cached / prompt)
+
+
+def _guardian_cost_cmd_table(title, rows_dict, show_cache=False):
     """Render one ``{key: {"calls","total_tokens","usd"}}`` mapping as a markdown table,
-    sorted by key for stable/testable output.
+    sorted by key for stable/testable output. ``show_cache`` adds the share of the input tokens that came from the
+    provider's prompt cache.
     """
-    lines = ["### {}".format(title), "", "| {} | Calls | Tokens | USD |".format(title), "|---|---|---|---|"]
+    columns = ["Calls", "Tokens"] + (["From the cache"] if show_cache else []) + ["USD"]
+    lines = ["### {}".format(title), "", "| {} | {} |".format(title, " | ".join(columns)), "|---" * (len(columns) + 1) + "|"]
     if not rows_dict:
-        lines.append("| _(none)_ | | | |")
+        lines.append("| _(none)_ |" + " |" * len(columns))
         return "\n".join(lines)
     for key in sorted(rows_dict):
         bucket = rows_dict[key]
-        lines.append(
-            "| {} | {} | {:,} | ${:.6f} |".format(key, bucket["calls"], bucket["total_tokens"], bucket["usd"])
-        )
+        cells = [str(bucket["calls"]), "{:,}".format(bucket["total_tokens"])]
+        if show_cache:
+            cells.append(_guardian_cost_cmd_cache_text(bucket))
+        cells.append("${:.6f}".format(bucket["usd"]))
+        lines.append("| {} | {} |".format(key, " | ".join(cells)))
     return "\n".join(lines)
 
 
@@ -3237,6 +3262,12 @@ def guardian_cost_cmd_render(data):
         run_cost = this_run["loop_cost_usd"] or 0.0
         run_tokens = this_run["loop_cost_tokens_total"] or 0
         lines.append("- Run cost so far: ${:.6f} ({:,} tokens)".format(run_cost, run_tokens))
+        tokens_in = this_run.get("loop_cost_tokens_in")
+        if isinstance(tokens_in, int) and not isinstance(tokens_in, bool):
+            cached = min(_guardian_cost_cmd_count(this_run.get("loop_cost_tokens_cached")), tokens_in)
+            lines.append("- Tokens: {:,} in, of which {:,} ({}) from the prompt cache; {:,} out".format(
+                tokens_in, cached, "{:.1%}".format(cached / tokens_in) if tokens_in else "-",
+                _guardian_cost_cmd_count(this_run.get("loop_cost_tokens_out"))))
         if this_run["field_cost_usd"] is not None and this_run["field_cost_usd"] != run_cost:
             lines.append(
                 "- `guardiancostusd` field (last persisted): ${:.6f}".format(this_run["field_cost_usd"])
@@ -3252,7 +3283,7 @@ def guardian_cost_cmd_render(data):
 
     lines.append(_guardian_cost_cmd_table("Day", data["by_day"]))
     lines.append("")
-    lines.append(_guardian_cost_cmd_table("Model", data["by_model"]))
+    lines.append(_guardian_cost_cmd_table("Model", data["by_model"], show_cache=True))
     lines.append("")
     grand = data["grand_total"]
     lines.append(

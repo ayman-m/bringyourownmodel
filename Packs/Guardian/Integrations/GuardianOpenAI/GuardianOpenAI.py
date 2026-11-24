@@ -461,6 +461,7 @@ class OpenAIAdapter:
         max_output_tokens: Optional[int] = None,
         tool_result_format: str = TOOL_RESULT_FORMAT_NATIVE,
         extra_body: Optional[Dict[str, Any]] = None,
+        send_cache_key: bool = False,
     ) -> None:
         self.url = normalize_base_url(base_url)
         self.model = model
@@ -477,6 +478,7 @@ class OpenAIAdapter:
             tool_result_format if tool_result_format in TOOL_RESULT_FORMAT_CHOICES else TOOL_RESULT_FORMAT_NATIVE
         )
         self.extra_body = dict(extra_body or {})
+        self.send_cache_key = bool(send_cache_key)
 
     def with_model(self, model: Optional[str]) -> "OpenAIAdapter":
         """This adapter for another model name (the request's ``model``). The catalogue label belongs to the configured
@@ -514,6 +516,8 @@ class OpenAIAdapter:
 
     def build_request_body(self, request: Dict[str, Any]) -> Dict[str, Any]:
         body = {k: v for k, v in request.items() if v is not None}
+        if not self.send_cache_key:
+            body.pop("prompt_cache_key", None)  # a server that does not know the field may reject it: sent only when opted in
         messages = body.get("messages") or []
         if self.tool_result_format == TOOL_RESULT_FORMAT_TEXT:
             body["messages"] = messages_with_tool_results_as_text(messages)
@@ -868,6 +872,7 @@ def build_adapter(params: Dict[str, Any]) -> OpenAIAdapter:
         max_output_tokens=max_output_tokens,
         tool_result_format=tool_result_format,
         extra_body=parse_extra_body(params.get("extra_body")),
+        send_cache_key=argToBoolean(params.get("prompt_cache_key") or False),
     )
 
 
@@ -948,6 +953,8 @@ def guardian_llm_chat_command(client: Client, args: Dict[str, Any]) -> CommandRe
         "temperature": temperature,
         "reasoning_effort": reasoning_effort,
         "parallel_tool_calls": parallel_tool_calls,
+        # the caller's session id; the adapter sends it as `prompt_cache_key` only when the instance option is on
+        "prompt_cache_key": str(args.get("cache_key") or "").strip() or None,
     }
 
     result = client.chat_completion(request, call_timeout=call_timeout, model=(args.get("model") or "").strip() or None)

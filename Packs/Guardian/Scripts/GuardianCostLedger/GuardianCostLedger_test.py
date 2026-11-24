@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import GuardianCostLedger as gcl
 
 
@@ -149,8 +151,24 @@ def test_price_for_model_missing_model_arg_warns_not_crashes():
 def test_price_for_model_partial_entry_defaults_missing_fields_to_zero():
     pricing = {"partial-model": {"input_per_1m": 1.0}}
     price, warning = gcl.guardian_cost_ledger_price_for_model(pricing, "partial-model")
-    assert price == {"input_per_1m": 1.0, "output_per_1m": 0.0, "cached_input_per_1m": 0.0}
+    assert price == {"input_per_1m": 1.0, "output_per_1m": 0.0, "cached_input_per_1m": 1.0}
     assert warning is None
+
+
+def test_price_for_model_without_a_cached_price_prices_cached_tokens_at_the_input_price():
+    pricing = {"no-cache-price": {"input_per_1m": 2.0, "output_per_1m": 8.0}, "bad-cache-price": {
+        "input_per_1m": 2.0, "output_per_1m": 8.0, "cached_input_per_1m": "cheap"}}
+    for model in ("no-cache-price", "bad-cache-price"):
+        price, _warning = gcl.guardian_cost_ledger_price_for_model(pricing, model)
+        assert price["cached_input_per_1m"] == 2.0
+        tokens = gcl.guardian_cost_ledger_normalize_usage({"prompt_tokens": 1_000_000, "cached_tokens": 400_000})
+        assert gcl.guardian_cost_ledger_compute_usd(tokens, price) == pytest.approx(2.0)
+
+
+def test_price_for_model_keeps_an_explicit_cached_price_of_zero():
+    pricing = {"free-cache": {"input_per_1m": 2.0, "output_per_1m": 8.0, "cached_input_per_1m": 0}}
+    price, _warning = gcl.guardian_cost_ledger_price_for_model(pricing, "free-cache")
+    assert price["cached_input_per_1m"] == 0.0
 
 
 # --- guardian_cost_ledger_compute_usd (the math, incl. cached discount) -------
@@ -333,6 +351,24 @@ def test_compute_accumulates_across_multiple_calls(monkeypatch):
     bucket = state["guardian_cost_ledger"]["2026-07-05"]["gemini-2.5-flash"]["triage"]
     assert bucket["calls"] == 2
     assert bucket["prompt_tokens"] == 2000
+
+
+
+def test_compute_counts_the_calls_whose_provider_reported_a_cache_count(monkeypatch):
+    state, _, _ = _install(monkeypatch)
+    for usage in ({"prompt_tokens": 1000, "completion_tokens": 5, "cached_tokens": 0},              # reported: a miss
+                  {"prompt_tokens": 1000, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 900}},
+                  {"prompt_tokens": 1000, "completion_tokens": 5, "cached_tokens": None},           # not reported
+                  {"prompt_tokens": 1000, "completion_tokens": 5}):
+        gcl.guardian_cost_ledger_compute(usage, "gemini-2.5-flash", trigger="triage")
+    bucket = state["guardian_cost_ledger"]["2026-07-05"]["gemini-2.5-flash"]["triage"]
+    assert (bucket["calls"], bucket["cache_reported_calls"], bucket["cached_tokens"]) == (4, 2, 900)
+
+
+def test_a_bucket_of_calls_that_never_reported_a_cache_count_has_no_such_field(monkeypatch):
+    state, _, _ = _install(monkeypatch)
+    gcl.guardian_cost_ledger_compute({"prompt_tokens": 10, "completion_tokens": 5}, "gemini-2.5-flash", trigger="triage")
+    assert "cache_reported_calls" not in state["guardian_cost_ledger"]["2026-07-05"]["gemini-2.5-flash"]["triage"]
 
 
 def test_compute_unknown_model_never_crashes_and_warns(monkeypatch):

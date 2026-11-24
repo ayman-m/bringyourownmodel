@@ -221,6 +221,9 @@ script:
     - name: timeout
       required: false
       description: Per-call time limit in seconds. One deadline for the whole turn (conversation read, submit and poll; no retries), never longer than the instance's request timeout. Leave empty for the default.
+    - name: cache_key
+      required: false
+      description: Optional. The caller's session id. A provider instance with "Prompt cache key" ticked sends it as the request's prompt_cache_key (the OpenAI-Compatible and Foundry integrations); every other provider ignores it.
     outputs:
     - contextPath: Guardian.LLM.Completion.id
       description: Provider-assigned completion id (null for a request blocked by a content filter before generation).

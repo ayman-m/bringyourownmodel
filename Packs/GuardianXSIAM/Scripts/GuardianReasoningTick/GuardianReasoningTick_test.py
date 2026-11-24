@@ -690,6 +690,162 @@ def test_call_llm_command_failure(monkeypatch):
     assert result["kind"] == "error"
     assert "provider down" in result["error"]
 
+# --- the request of a turn is the request of the turn before it, plus what was appended --------------------------
+
+
+_PREFIX_CATALOG = [
+    {"type": "function", "function": {"name": "ip", "description": "Reputation of an IP address.", "parameters": {
+        "type": "object", "properties": {"ip": {"type": "string"}, "long": {"type": "boolean"}}, "required": ["ip"]}}},
+    {"type": "function", "function": {"name": "getEntries", "description": "War Room entries.", "parameters": {
+        "type": "object", "properties": {"id": {"type": "string"}}}}},
+]
+
+
+def _server_round_trip(value):
+    """What the server hands back for a value it stored: the same data, its object keys in another order."""
+    return json.loads(json.dumps(value, sort_keys=True))
+
+
+def _request_texts(request):
+    return json.dumps(request["messages"]), json.dumps(request.get("tools"))
+
+
+def _assert_prefix(earlier, later):
+    """`earlier` (a JSON list) is a byte prefix of `later` (a longer JSON list), all but its closing bracket."""
+    assert earlier.endswith("]") and later.startswith(earlier[:-1]) and later[len(earlier) - 1] == ","
+
+
+def test_the_request_of_a_turn_is_an_exact_prefix_of_the_request_of_the_next_turn():
+    messages = [
+        {"role": "system", "content": "SYSTEM PROMPT"},
+        {"role": "system", "content": "incident pin"},
+        {"role": "user", "content": "<untrusted-case-data>\ninvestigate\n</untrusted-case-data>"},
+    ]
+    # Every turn reads the tool list the server holds (on turn 0 too: the builder's reply comes back through it).
+    catalog = _server_round_trip(_PREFIX_CATALOG)
+    first = tick.guardian_tick_build_request(messages, catalog, "auto", False)
+    messages.append({"role": "assistant", "content": None, "tool_calls": [_tool_call("call_1", "ip", {"ip": "192.0.2.7"})]})
+    messages.append(tick.guardian_tick_tool_message(
+        {"tool_call_id": "call_1", "tool_name": "ip", "status": "ok", "ok": True, "result": {"Score": 1}, "error": None}, 16384))
+    stored = _server_round_trip({"messages": messages, "catalog": catalog})
+    second = tick.guardian_tick_build_request(stored["messages"], stored["catalog"], "auto", False)
+
+    first_messages, first_tools = _request_texts(first)
+    second_messages, second_tools = _request_texts(second)
+    _assert_prefix(first_messages, second_messages)
+    assert second_tools == first_tools
+    assert [tool["function"]["name"] for tool in second["tools"]] == ["ip", "getEntries"]
+    # The schema of a tool is sent as the catalogue holds it: nothing in it is reordered.
+    assert second["tools"][0]["function"]["parameters"] == catalog[0]["function"]["parameters"]
+    assert list(second["tools"][0]["function"]["parameters"]) == list(catalog[0]["function"]["parameters"])
+
+
+def test_the_request_is_the_same_whatever_order_the_message_dicts_were_built_in():
+    tool_call = {"function": {"arguments": "{\"ip\": \"192.0.2.7\"}", "name": "ip"}, "type": "function", "id": "call_1"}
+    built = [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": None, "tool_calls": [dict(reversed(list(tool_call.items())))]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "ip", "content": "{\"status\": \"ok\"}"},
+    ]
+    reordered = [dict(reversed(list(message.items()))) for message in built]
+    reordered[1]["tool_calls"] = [tool_call]
+    tools = [{"type": "function", "function": {"name": "ip", "description": "d", "parameters": {"type": "object"}}}]
+    tools_reordered = [{"function": {"parameters": {"type": "object"}, "description": "d", "name": "ip"}, "type": "function"}]
+
+    assert _request_texts(tick.guardian_tick_build_request(built, tools, "auto")) == _request_texts(
+        tick.guardian_tick_build_request(reordered, tools_reordered, "auto"))
+
+
+def test_the_request_leaves_the_stored_messages_and_their_text_untouched():
+    content = json.dumps({"tool_call_id": "c", "tool_name": "ip", "status": "ok", "result": {"b": 1, "a": 2}})
+    messages = [{"role": "tool", "tool_call_id": "c", "name": "ip", "content": content, "guardian_note": "kept"}]
+    request = tick.guardian_tick_build_request(messages, None, "none")
+
+    assert request["messages"][0]["content"] is content
+    assert request["messages"][0]["guardian_note"] == "kept"
+    assert "tools" not in request
+    assert list(messages[0]) == ["role", "tool_call_id", "name", "content", "guardian_note"]
+
+
+def test_a_tool_result_is_serialized_once_and_the_same_way_every_time():
+    result = {"tool_call_id": "c", "tool_name": "ip", "status": "ok", "ok": True, "result": {"z": 1, "a": [1, 2]}, "error": None}
+
+    first = tick.guardian_tick_tool_message(dict(result), 16384)
+    again = tick.guardian_tick_tool_message(dict(result), 16384)
+
+    assert first == again
+    assert isinstance(first["content"], str)
+
+
+def test_the_request_carries_the_session_as_the_cache_key_only_when_there_is_one():
+    assert tick.guardian_tick_build_request([], None, "auto", cache_key="0f3a")["cache_key"] == "0f3a"
+    assert "cache_key" not in tick.guardian_tick_build_request([], None, "auto")
+
+
+def test_every_model_call_of_a_session_sends_its_session_id_as_the_cache_key(monkeypatch):
+    llm = _llm_handler_sequence([_completion(tool_calls=[_tool_call("call_1", "ip", {"ip": "192.0.2.7"})]),
+                                 _completion(content="Verdict: benign")])
+    ctx = _install(monkeypatch, command_handlers={
+        "GuardianPromptBuilder": _prompt_builder_handler(),
+        "GuardianToolCatalogBuilder": _catalog_builder_handler(_PREFIX_CATALOG),
+        "guardian-llm-chat": llm,
+        "GuardianToolBridge": _tool_bridge_handler(default_result={"status": "ok", "ok": True, "result": {}, "error": None}),
+    })
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 192.0.2.7"})
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 192.0.2.7"})
+
+    session_id = ctx["Guardian"]["Loop"]["session_id"]
+    assert session_id and [call.get("cache_key") for call in llm.calls] == [session_id, session_id]
+
+
+def _catalog_builder_writing_context(holder, catalog):
+    """GuardianToolCatalogBuilder as its main() behaves: the catalogue is returned AND written to Guardian.ToolCatalog
+    (of the context in ``holder["ctx"]``). Both copies come back through the server."""
+    def handle(args):
+        holder["ctx"].setdefault("Guardian", {})["ToolCatalog"] = _server_round_trip(catalog)
+        return [{"Type": 1, "Contents": {"catalog": _server_round_trip(catalog)}}]
+
+    return handle
+
+
+def _recording_llm(completions):
+    """A guardian-llm-chat handler that keeps the request text of every call AT THE TIME OF THE CALL."""
+    texts = []
+
+    def handle(args):
+        texts.append(_request_texts(args))
+        return [{"Type": 1, "Contents": completions[min(len(texts) - 1, len(completions) - 1)]}]
+
+    handle.texts = texts
+    return handle
+
+
+def test_every_turn_of_a_session_sends_the_previous_request_plus_what_was_appended(monkeypatch):
+    llm = _recording_llm([
+        _completion(tool_calls=[_tool_call("call_1", "ip", {"ip": "192.0.2.7"})]),
+        _completion(tool_calls=[_tool_call("call_2", "getEntries", {"id": "999"})]),
+        _completion(content="Verdict: benign"),
+    ])
+    holder = {}
+    handlers = {
+        "GuardianPromptBuilder": _prompt_builder_handler("SYSTEM PROMPT"),
+        "GuardianToolCatalogBuilder": _catalog_builder_writing_context(holder, _PREFIX_CATALOG),
+        "guardian-llm-chat": llm,
+        "GuardianToolBridge": _tool_bridge_handler(default_result={"status": "ok", "ok": True, "result": {"Score": 1}, "error": None}),
+    }
+    ctx = holder["ctx"] = _install(monkeypatch, settings=dict(DEFAULT_SETTINGS, model_tier="large"), command_handlers=handlers)
+
+    for _turn in range(3):
+        tick.guardian_reasoning_tick_run({"prompt": "Investigate 192.0.2.7"})
+        # Between two runs the session state is stored by the server and read back with its keys in another order.
+        ctx["Guardian"] = _server_round_trip(ctx["Guardian"])
+
+    assert len(llm.texts) == 3
+    for (earlier_messages, earlier_tools), (later_messages, later_tools) in zip(llm.texts, llm.texts[1:]):
+        _assert_prefix(earlier_messages, later_messages)
+        assert later_tools == earlier_tools
+
+
 
 # --- guardian_tick_model_turn_with_retry (empty-turn / leaked-tool-call retry) --
 
@@ -7084,6 +7240,68 @@ def test_a_successful_cost_ledger_call_does_not_count_a_failure(monkeypatch):
     tick.guardian_tick_charge_turn_cost({"kind": "message", "usage": {}, "model": "m"}, "run-1", state, "trigger")
 
     assert state["cost_usd"] == 0.01 and "cost_write_failures" not in state
+
+# --- the cached part of a turn is shown and counted ----------------------------------------------------------------
+
+
+def _charge_with_ledger(monkeypatch, usage, usd=0.0516):
+    """Charge one turn through a ledger stub that normalizes `usage` the way GuardianCostLedger does."""
+    monkeypatch.setattr(tick, "guardian_set_incident_fields", lambda iid, fields: {"ok": True, "data": {}})
+    monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": "7"})
+
+    def execute(command, args):
+        raw = json.loads(args["usage"])
+        prompt = int(raw.get("prompt_tokens") or 0)
+        completion = int(raw.get("completion_tokens") or 0)
+        cached = raw.get("cached_tokens")
+        if cached is None:
+            cached = (raw.get("prompt_tokens_details") or {}).get("cached_tokens")
+        tokens = {"prompt_tokens": prompt, "completion_tokens": completion, "cached_tokens": min(int(cached or 0), prompt),
+                  "total_tokens": int(raw.get("total_tokens") or prompt + completion)}
+        return {"ok": True, "error": None, "data": [{"Contents": {"usd": usd, "tokens": tokens}}]}
+
+    monkeypatch.setattr(tick, "guardian_execute", execute)
+    state = {}
+    note = tick.guardian_tick_charge_turn_cost({"kind": "message", "usage": usage, "model": "m"}, "run-1", state, "trigger")
+    return note, state
+
+
+@pytest.mark.parametrize("usage, cached", [
+    # Foundry, OpenAI-compatible, GLM and Vertex hand back the flat `cached_tokens` count.
+    ({"prompt_tokens": 192401, "completion_tokens": 412, "total_tokens": 192813, "cached_tokens": 188000}, 188000),
+    # The OpenAI-native nested shape, which the ledger also reads.
+    ({"prompt_tokens": 192401, "completion_tokens": 412, "prompt_tokens_details": {"cached_tokens": 188000}}, 188000),
+    # A provider that reports a cache count of zero: a miss is shown, not hidden.
+    ({"prompt_tokens": 192401, "completion_tokens": 412, "total_tokens": 192813, "cached_tokens": 0}, 0),
+])
+def test_the_turn_line_shows_the_cached_part_when_the_provider_reports_it(monkeypatch, usage, cached):
+    note, state = _charge_with_ledger(monkeypatch, usage)
+
+    assert note == " (turn cost: $0.0516, 192,401 tokens in, {:,} from the cache, 412 out)".format(cached)
+    assert (state["cost_tokens_in"], state["cost_tokens_cached"], state["cost_tokens_out"]) == (192401, cached, 412)
+
+
+@pytest.mark.parametrize("usage", [
+    # Cohere, and a server that does not say: `cached_tokens` is null or missing.
+    {"prompt_tokens": 16963, "completion_tokens": 412, "total_tokens": 17375, "cached_tokens": None},
+    {"prompt_tokens": 16963, "completion_tokens": 412, "total_tokens": 17375},
+])
+def test_the_turn_line_without_a_cached_count_splits_in_and_out(monkeypatch, usage):
+    note, state = _charge_with_ledger(monkeypatch, usage, usd=0.0062)
+
+    assert note == " (turn cost: $0.0062, 17,375 tokens: 16,963 in, 412 out)"
+    assert (state["cost_tokens_in"], state["cost_tokens_cached"], state["cost_tokens_out"]) == (16963, 0, 412)
+
+
+def test_the_session_keeps_running_totals_of_in_cached_and_out(monkeypatch):
+    _note, state = _charge_with_ledger(monkeypatch, {"prompt_tokens": 1000, "completion_tokens": 10, "cached_tokens": 600})
+    turn = {"kind": "message", "usage": {"prompt_tokens": 1500, "completion_tokens": 20, "cached_tokens": 1000}, "model": "m"}
+    tick.guardian_tick_charge_turn_cost(turn, "run-1", state, "trigger")
+
+    assert (state["cost_tokens_in"], state["cost_tokens_cached"], state["cost_tokens_out"]) == (2500, 1600, 30)
+    assert state["cost_tokens_total"] == 2530
+    assert state["cost_usd"] == pytest.approx(0.1032)
+
 
 
 @pytest.mark.parametrize(

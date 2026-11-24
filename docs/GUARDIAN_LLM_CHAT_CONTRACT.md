@@ -47,6 +47,7 @@ and `reuse`, see `docs/MODEL_SETUP.md`).
 | `parallel_tool_calls` | no | `true`/`false` — may the model emit multiple tool calls in one turn. |
 | `timeout` | no | Per-call time limit in seconds (see below). |
 | `model` | no | Run this call on another model than the instance's configured one (see below). |
+| `cache_key` | no | The caller's session id, for the provider's prompt cache (see below). |
 
 **`timeout` is a hard bound, and every integration MUST honor it.** When given, the whole call —
 every HTTP step it makes, including a submit-then-poll flow like North's — finishes or fails within
@@ -56,6 +57,13 @@ When omitted, the call behaves exactly as before: the instance's own timeout per
 integration's normal retry policy. Callers with their own wall-clock budget use it — today
 `GuardianProbeModel`, so one slow call can't outlive XSOAR's script timeout. It is a transport bound,
 never sent to the provider.
+
+**`cache_key` is optional, and every integration MUST accept it.** `GuardianReasoningTick` sends the session id with every
+call of a session. An integration whose provider takes a cache routing key sends it as that key only when the operator turned the
+instance's **Prompt cache key** option on (off by default): Foundry and OpenAI-Compatible send it as the request's
+`prompt_cache_key`, which routes the turns of one session to the same prompt cache (a better chance of a cache hit, never a
+guarantee; it does not change the answer). Every other integration, and these two with the option off, ignore it, because a
+server that does not know the field may reject the request.
 
 **`model` is optional, and empty or absent means the instance's configured model, exactly as before.** When given
 and different from the configured one, the call runs on that model, and `Guardian.LLM.Completion.model` reports the model

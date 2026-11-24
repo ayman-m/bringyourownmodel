@@ -485,6 +485,7 @@ class FoundryAdapter:
         omit_params: Optional[List[str]] = None,
         max_output_tokens: Optional[int] = None,
         api_version: Optional[str] = None,
+        send_cache_key: bool = False,
     ) -> None:
         self.url = normalize_endpoint(endpoint)
         self.model = model
@@ -501,6 +502,7 @@ class FoundryAdapter:
         self.omit_params = {p for p in (omit_params or []) if p}
         self.max_output_tokens = max_output_tokens
         self.api_version = api_version or None
+        self.send_cache_key = bool(send_cache_key)
 
     def with_model(self, model: Optional[str]) -> "FoundryAdapter":
         """This adapter for another deployment name (the request's ``model``). The model family decides from THAT name
@@ -535,6 +537,8 @@ class FoundryAdapter:
 
     def build_request_body(self, request: Dict[str, Any]) -> Dict[str, Any]:
         body = {k: v for k, v in request.items() if v is not None}
+        if not self.send_cache_key:
+            body.pop("prompt_cache_key", None)  # a deployment that does not know the field may reject it: sent only when opted in
         body["model"] = self.model
         reasoning = self.is_reasoning
 
@@ -873,6 +877,7 @@ def build_adapter(params: Dict[str, Any]) -> FoundryAdapter:
         omit_params=argToList(params.get("omit_params")),
         max_output_tokens=max_output_tokens,
         api_version=(params.get("api_version") or "").strip() or None,
+        send_cache_key=argToBoolean(params.get("prompt_cache_key") or False),
     )
 
 
@@ -936,6 +941,8 @@ def guardian_llm_chat_command(client: Client, args: Dict[str, Any]) -> CommandRe
         "temperature": temperature,
         "reasoning_effort": reasoning_effort,
         "parallel_tool_calls": parallel_tool_calls,
+        # the caller's session id; the adapter sends it as `prompt_cache_key` only when the instance option is on
+        "prompt_cache_key": str(args.get("cache_key") or "").strip() or None,
     }
 
     result = client.chat_completion(request, call_timeout=call_timeout, model=(args.get("model") or "").strip() or None)

@@ -158,6 +158,16 @@ configuration:
   type: 0
   required: false
   additionalinfo: Sent as the api-version query parameter when set. Leave empty for the v1 API (the default), which needs none; only needed for endpoints given as a full /chat/completions URL that still require one.
+- display: Prompt cache key
+  name: prompt_cache_key
+  type: 8
+  required: false
+  defaultvalue: 'false'
+  additionalinfo: >-
+    Off by default. When ticked, every model call of a Guardian session sends the session's id as the request's
+    prompt_cache_key, which the Azure OpenAI service uses to route the turns of one session to the same prompt cache (it raises the
+    chance of a cache hit and does not guarantee one). Tick it only for a deployment of an Azure OpenAI model that accepts the field: a server that
+    does not know it may reject the request.
 - display: Trust any certificate (not secure)
   name: insecure
   type: 8
@@ -244,6 +254,9 @@ script:
     - name: timeout
       required: false
       description: Per-call time limit in seconds. A hard bound for this one call (one attempt, no retries), never longer than the instance's request timeout. Leave empty for the default.
+    - name: cache_key
+      required: false
+      description: Optional. The caller's session id. A provider instance with "Prompt cache key" ticked sends it as the request's prompt_cache_key (the OpenAI-Compatible and Foundry integrations); every other provider ignores it.
     outputs:
     - contextPath: Guardian.LLM.Completion.id
       description: Provider-assigned completion id (null for a request blocked by a content filter before generation).

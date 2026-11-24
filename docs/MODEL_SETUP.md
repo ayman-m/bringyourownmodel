@@ -93,6 +93,7 @@ The four integrations are Python integrations, so they run in Docker, either on 
 | Token scope | leave `https://ai.azure.com/.default` (the scope Microsoft documents); change it only if your resource rejects it |
 | Model family | `auto` (reasoning models are detected from the name; set `reasoning` or `standard` to force it) |
 | Parameters to omit | only if a deployment answers HTTP 400 to a parameter, for example `response_format,parallel_tool_calls` |
+| Prompt cache key | off by default. Ticked, each call of a session sends the session id as `prompt_cache_key`, which Azure OpenAI uses to route one session's turns to the same prompt cache. Tick it only for a deployment of an Azure OpenAI model |
 | Run on | no engine |
 
 ### 3. What must be true for it to work
@@ -188,6 +189,7 @@ Use this for any server that answers `POST <base>/chat/completions` in the OpenA
 | Max output tokens | a cap per call. A thinking model spends output tokens on its thinking before the answer, so give it a generous cap (see the example below) |
 | Tool results | `native` (default). `text` when the turn after a tool call never gets an answer: Guardian then sends the tool call as an assistant line and its result as a user message |
 | Extra request body | a JSON object merged into every request. `{"chat_template_kwargs": {"enable_thinking": false}}` turns Qwen3 thinking off on vLLM and SGLang. It cannot set `messages`, `tools`, `model` or `stream`; a value that is not a JSON object is refused when you press **Test** |
+| Prompt cache key | off by default. Ticked, each call of a session sends the session id as `prompt_cache_key`, which the OpenAI API uses to route one session's turns to the same prompt cache. Tick it only for a server that accepts the field |
 | Request timeout | how long one call may take in all, retries and their waits included: 200 seconds by default, at most 600. A timeout is never retried. A reasoning turn has ten minutes (600 seconds) under either driver (the automation that runs it carries that limit explicitly; the platform's default would stop it after about three minutes), so lower **Reasoning effort** for a model that is only slow instead of raising this |
 | Trust any certificate (not secure) | tick it when the server's certificate comes from an internal certificate authority; no restart is needed (see below) |
 | **Run on** | **Cortex platform: the engine. XSOAR 6: no engine if the server can reach the URL, otherwise the engine** |

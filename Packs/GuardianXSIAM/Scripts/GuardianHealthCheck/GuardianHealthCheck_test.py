@@ -1587,3 +1587,71 @@ def test_the_subagent_time_budget_must_be_in_the_settings(tenant):
     tenant.lists["guardian_settings"] = json.dumps(data)
     row = by_name(run({})[0])["Settings, policy and approvals"]
     assert row["status"] == "FAIL" and "subagent_time_budget_seconds" in row["detail"]
+
+
+# --- the prompt cache line -----------------------------------------------------------------------------------------------------
+
+def _ledger(days, reported=True):
+    """A `guardian_cost_ledger` rollup: {day: {model: (calls, prompt_tokens, cached_tokens)}}; with ``reported`` every call
+    reported a cache count."""
+    def bucket(calls, prompt, cached):
+        out = {"calls": calls, "prompt_tokens": prompt, "cached_tokens": cached, "completion_tokens": 10 * calls,
+               "total_tokens": prompt + 10 * calls, "usd": 0.1}
+        if reported:
+            out["cache_reported_calls"] = calls
+        return out
+    return json.dumps({day: {model: {"investigation": bucket(*counts)} for model, counts in models.items()} for day, models in days.items()})
+
+
+def test_the_prompt_cache_line_shows_the_cached_share_of_the_enabled_model(tenant):
+    tenant.lists["guardian_cost_ledger"] = _ledger({
+        "2026-11-20": {"gpt-5-mini-2025-08-07": (10, 100000, 60000), "gemini-2.5-flash": (5, 50000, 0)},
+        "2026-11-21": {"gpt-5-mini": (5, 100000, 90000)},
+    })
+    line = by_name(run()[0])["Prompt cache"]
+    assert line["status"] == "PASS"
+    assert "150,000 of 200,000 input tokens (75.0%)" in line["detail"] and "15 model call(s)" in line["detail"]
+    assert "gpt-5-mini" in line["detail"]
+
+
+def test_the_prompt_cache_line_warns_when_a_caching_provider_shows_no_hit_over_twenty_turns(tenant):
+    tenant.lists["guardian_cost_ledger"] = _ledger({"2026-11-21": {"gpt-5-mini": (20, 400000, 0)}})
+    line = by_name(run()[0])["Prompt cache"]
+    assert line["status"] == "WARN" and line["problem"] == "prompt_cache_none"
+    assert "something changes the start of the request on every turn" in line["detail"]
+
+
+@pytest.mark.parametrize("ledger, brand", [
+    (None, "GuardianFoundry"),                                                   # no ledger yet
+    ({"2026-11-21": {"gemini-2.5-flash": (40, 400000, 0)}}, "GuardianFoundry"),  # no call of the enabled model
+    ({"2026-11-21": {"gpt-5-mini": (19, 400000, 0)}}, "GuardianFoundry"),        # too few turns to judge
+    ({"2026-11-21": {"gpt-5-mini": (40, 400000, 0)}}, "GuardianCohere"),         # a provider that does not report the cache
+])
+def test_the_prompt_cache_line_is_not_shown_when_there_is_nothing_to_judge(tenant, ledger, brand):
+    if ledger is not None:
+        tenant.lists["guardian_cost_ledger"] = _ledger(ledger)
+    tenant.instances[0]["brand"] = brand
+    assert "Prompt cache" not in by_name(run()[0])
+
+
+@pytest.mark.parametrize("brand", ["GuardianOpenAI", "GuardianFoundry"])
+def test_no_warn_when_the_server_behind_a_caching_provider_reports_no_cache_count(tenant, brand):
+    # a gateway or a model that returns no cached count: the ledger keeps the calls, none of them reported a count
+    tenant.lists["guardian_cost_ledger"] = _ledger({"2026-11-21": {"gpt-5-mini": (40, 400000, 0)}}, reported=False)
+    tenant.instances[0]["brand"] = brand
+    assert "Prompt cache" not in by_name(run()[0])
+
+
+def test_the_warn_counts_only_the_calls_that_reported_a_cache_count(tenant):
+    days = json.loads(_ledger({"2026-11-21": {"gpt-5-mini": (30, 400000, 0)}}))
+    days["2026-11-21"]["gpt-5-mini"]["investigation"]["cache_reported_calls"] = 19
+    tenant.lists["guardian_cost_ledger"] = json.dumps(days)
+    assert "Prompt cache" not in by_name(run()[0])
+
+
+def test_the_prompt_cache_line_reads_only_the_latest_days_with_calls(tenant):
+    days = {"2026-11-{:02d}".format(day): {"gpt-5-mini": (3, 1000, 1000)} for day in range(1, 8)}
+    days["2026-10-01"] = {"gpt-5-mini": (50, 100000, 0)}  # older than the last seven days with calls
+    tenant.lists["guardian_cost_ledger"] = _ledger(days)
+    line = by_name(run()[0])["Prompt cache"]
+    assert line["status"] == "PASS" and "7,000 of 7,000 input tokens (100.0%)" in line["detail"] and "21 model call(s)" in line["detail"]

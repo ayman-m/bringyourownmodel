@@ -117,6 +117,7 @@ self-modification, the eight-step investigation workflow, how to treat untrusted
 ### 9. `guardian_pricing`: what a turn costs
 
 **Role.** Prices per million tokens for each model (`input_per_1m`, `output_per_1m`, `cached_input_per_1m`). `GuardianCostLedger` looks the model up by the name the provider reports to turn token counts into US dollars.
+**Cached input.** A provider with a prompt cache bills the part of a request that repeats the start of an earlier request (in a session: the system prompt, the tool list and the conversation so far) at a lower rate, and reports how many input tokens that was. `cached_input_per_1m` is that rate: those tokens are priced at it and the rest of the input at `input_per_1m`. A row without `cached_input_per_1m` has no cache discount: its cached tokens are priced at `input_per_1m`. Every turn line shows the split, for example `(turn cost: $0.0516, 192,401 tokens in, 188,000 from the cache, 412 out)`; `!guardian-cost` shows the cached share of the session and of each model, and the health check has a "Prompt cache" line.
 **Important.** It ships with one model (`gemini-2.5-flash`). A model with no row, such as a Foundry deployment, shows **USD 0.00** while tokens are still counted. Add a row for your deployment's model name and install again.
 
 ### 10. `guardian_skills_index` and 11-14. the four `guardian_skill_*` lists: skills

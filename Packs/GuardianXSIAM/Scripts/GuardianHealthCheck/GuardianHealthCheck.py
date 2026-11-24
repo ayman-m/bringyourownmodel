@@ -3291,6 +3291,13 @@ GUARDIAN_HC_PROBLEMS = {
         "The model profile carries a warning, quoted in the detail line (for example about the catalogue, a routed model that "
         "is not in it, a stale measurement or tool support).",
         "Resolve what the warning names, then run !guardian-model again."),
+    "prompt_cache_none": (
+        "The provider reports how many input tokens it read from its prompt cache, and over many model calls none were: every "
+        "turn pays the full input price for the whole conversation again.",
+        "Check that the model and the server cache prompts (some self-hosted servers and some models do not, and most cache only "
+        "a prompt above a minimum size), and that nothing between Guardian and the model changes each request, such as a gateway "
+        "that spreads requests over several backends or adds per-request text at the start. Read the turn lines of a session: "
+        "each shows how many tokens came from the cache."),
     "unverified": (
         "The tenant did not answer the question in a shape this check understands, so the items could not be compared.",
         "Look at the item in the console. If everything else passes, this line can be ignored."),
@@ -4325,6 +4332,70 @@ def guardian_hc_model_error(section, name, error, routed):
     return guardian_hc_result(section, name, "FAIL", "the call failed: " + str(error), guardian_hc_classify_error(error) or "model_error")
 
 
+#: The provider integrations whose every completion says how many input tokens came from the provider's prompt cache. Cohere
+#: does not always report it, so no zero share is read as a fault there.
+GUARDIAN_HC_CACHE_REPORTING = ("GuardianFoundry", "GuardianGLM", "GuardianOpenAI", "GuardianVertex")
+#: The prompt cache line reads the ledger's latest days that have calls of the enabled model (the ledger keeps totals per day and
+#: model, not per session), and judges a share of zero only over at least this many model calls that reported a cache count.
+GUARDIAN_HC_CACHE_DAYS = 7
+GUARDIAN_HC_CACHE_MIN_CALLS = 20
+
+
+def guardian_hc_cache_totals(rollup, models, days=GUARDIAN_HC_CACHE_DAYS):
+    """``(calls, prompt_tokens, cached_tokens, days_read, reported_calls)`` of `guardian_cost_ledger` for the model names in
+    ``models`` (a ledger model matches a name exactly or as a dated or tagged form of it, as in guardian_pricing), over the latest
+    ``days`` days that have calls of them. ``reported_calls`` are the calls whose provider reported a cache count (a bucket
+    written before the ledger counted them has none)."""
+    names = {str(name).lower(): {} for name in models if name}
+    totals = [0, 0, 0, 0, 0]
+    if not names or not isinstance(rollup, dict):
+        return tuple(totals)
+    day_keys = sorted((day for day, by_model in rollup.items() if isinstance(by_model, dict)
+                       and re.match(r"^\d{4}-\d{2}-\d{2}$", str(day))), reverse=True)
+    for day in day_keys:
+        found = False
+        for model, triggers in rollup[day].items():
+            if not isinstance(triggers, dict) or guardian_pricing_entry(names, str(model).lower()) is None:
+                continue
+            for bucket in triggers.values():
+                if not isinstance(bucket, dict):
+                    continue
+                for index, key in ((0, "calls"), (1, "prompt_tokens"), (2, "cached_tokens"), (4, "cache_reported_calls")):
+                    value = bucket.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                        totals[index] += int(value)
+                        found = True
+        if found:
+            totals[3] += 1
+            if totals[3] >= days:
+                break
+    return tuple(totals)
+
+
+def guardian_hc_cache_result(section, state, configured, provider):
+    """The "Prompt cache" line, or nothing when there is nothing to judge: no ledger, no call of the enabled model, or a share of
+    zero over too few calls that reported a cache count, or from a provider that does not report its cache."""
+    entry = guardian_hc_get_list(state, "guardian_cost_ledger")
+    if not entry["parsed"] or not configured:
+        return []
+    calls, prompt, cached, days, reported = guardian_hc_cache_totals(entry["data"], configured)
+    if not calls or not prompt:
+        return []
+    model = configured[0]
+    cached = min(cached, prompt)
+    if cached:
+        return guardian_hc_result(section, "Prompt cache", "PASS", "{}: {:,} of {:,} input tokens ({:.1%}) came from the prompt cache over "
+                                  "{} model call(s) in the last {} day(s) with calls".format(model, cached, prompt, cached / prompt, calls, days))
+    reporting = {guardian_hc_normal(name) for name in GUARDIAN_HC_CACHE_REPORTING}
+    reporting |= {guardian_hc_normal(display) for name, display in GUARDIAN_HC_INTEGRATIONS if name in GUARDIAN_HC_CACHE_REPORTING}
+    if reported < GUARDIAN_HC_CACHE_MIN_CALLS or guardian_hc_normal((provider or {}).get("brand")) not in reporting:
+        return []
+    return guardian_hc_result(section, "Prompt cache", "WARN", "{}: none of {:,} input tokens over {} model call(s) in the last {} day(s) "
+                              "with calls came from the prompt cache, although the provider reported a cache count on {} of them: "
+                              "something changes the start of the request on every turn".format(model, prompt, calls, days, reported),
+                              "prompt_cache_none")
+
+
 def guardian_hc_section_model(state):
     section = "Model"
     out = []
@@ -4421,6 +4492,8 @@ def guardian_hc_section_model(state):
         text = "${:.5f}".format(state["model_cost"]) if state["cost_known"] else ">= ${:.5f} (a model is not in guardian_pricing)".format(state["model_cost"])
         return guardian_hc_result(section, "Model cost of this check", "PASS", "{} call(s), {} tokens, {}".format(state["model_calls"], state["model_tokens"], text))
     out += guardian_hc_guard(section, "Model cost of this check", cost)
+    out += guardian_hc_guard(section, "Prompt cache", lambda: guardian_hc_cache_result(
+        section, state, configured, enabled[0] if len(enabled) == 1 else None))
     return out
 
 

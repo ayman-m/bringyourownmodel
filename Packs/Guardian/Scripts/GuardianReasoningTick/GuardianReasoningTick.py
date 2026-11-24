@@ -5679,12 +5679,14 @@ GUARDIAN_TICK_MODEL_ERROR_TAGS = ("MODEL_NOT_AVAILABLE:", "MODEL_SELECTION_UNSUP
 #: The model this run's `guardian-llm-chat` calls are routed to, for the tick that is executing. It is set only
 #: when the run's model snapshot says the model was chosen explicitly (`routed`), never for the instance's own model.
 #: `dropped` holds the provider's error text once a call has been refused: the run then uses the instance default.
-_GUARDIAN_TICK_ROUTE = {"model": None, "dropped": ""}
+#: `cache_key` is the session id, sent with every call of the session.
+_GUARDIAN_TICK_ROUTE = {"model": None, "dropped": "", "cache_key": None}
 
 
 def guardian_tick_arm_route(loop_state):
     """Set the model routing for this tick from the run's model snapshot (`loop_state["model_params"]`): the model is
-    passed to `guardian-llm-chat` only when the snapshot says it was routed, and not after a call was refused."""
+    passed to `guardian-llm-chat` only when the snapshot says it was routed, and not after a call was refused. The
+    session id is the cache key of every call (see :func:`guardian_tick_build_request`)."""
     params = loop_state.get("model_params") if isinstance(loop_state, dict) else None
     model = params.get("model") if isinstance(params, dict) and params.get("routed") is True else None
     if isinstance(model, str) and model.strip() and not loop_state.get("model_route_dropped"):
@@ -5692,6 +5694,8 @@ def guardian_tick_arm_route(loop_state):
     else:
         _GUARDIAN_TICK_ROUTE["model"] = None
     _GUARDIAN_TICK_ROUTE["dropped"] = ""
+    session_id = loop_state.get("session_id") if isinstance(loop_state, dict) else None
+    _GUARDIAN_TICK_ROUTE["cache_key"] = session_id if isinstance(session_id, str) and session_id else None
 
 
 def guardian_tick_note_route_drop(loop_state, prefix_lines):
@@ -5705,6 +5709,72 @@ def guardian_tick_note_route_drop(loop_state, prefix_lines):
         "Model routing: the provider could not serve the routed model `{}` ({}). The rest of this run uses the provider's "
         "configured model.".format((loop_state.get("model_params") or {}).get("model"), reason))
     return True
+
+
+#: The order of the keys of each object of a request, so that a message or a tool definition is sent the same way
+#: whether it was built in this run or read back from the stored session state (where the server may hand it back
+#: with its keys in another order). Keys not named here follow, sorted. Only the envelope is ordered: message texts and
+#: a tool's parameter schema are sent exactly as they are stored.
+GUARDIAN_TICK_MESSAGE_KEY_ORDER = ("role", "content", "tool_calls", "tool_call_id", "name")
+GUARDIAN_TICK_TOOL_CALL_KEY_ORDER = ("id", "type", "function")
+GUARDIAN_TICK_CALL_FUNCTION_KEY_ORDER = ("name", "arguments")
+GUARDIAN_TICK_TOOL_KEY_ORDER = ("type", "function")
+GUARDIAN_TICK_TOOL_FUNCTION_KEY_ORDER = ("name", "description", "parameters")
+
+
+def _guardian_tick_ordered(value, order, nested=None):
+    """A copy of the dict ``value`` with the keys in ``order`` first and the rest sorted; ``nested`` maps a key to the
+    ``(order, nested)`` of its own dict value (or of each dict in its list value). Anything that is not a dict is
+    returned as it is."""
+    if not isinstance(value, dict):
+        return value
+    ordered = {key: value[key] for key in order if key in value}
+    for key in sorted(key for key in value if key not in ordered):
+        ordered[key] = value[key]
+    for key, (inner_order, inner_nested) in (nested or {}).items():
+        inner = ordered.get(key)
+        if isinstance(inner, list):
+            ordered[key] = [_guardian_tick_ordered(item, inner_order, inner_nested) for item in inner]
+        elif isinstance(inner, dict):
+            ordered[key] = _guardian_tick_ordered(inner, inner_order, inner_nested)
+    return ordered
+
+
+def guardian_tick_build_request(messages, tools, tool_choice, parallel_tool_calls=None, response_format=None, model=None,
+                                cache_key=None):
+    """The arguments of one `guardian-llm-chat` call, built from the stored transcript and the tool list. Pure.
+
+    The provider's prompt cache prices the part of a request that repeats an earlier request at a fraction of the input
+    price, so every request is the request of the turn before plus what that turn appended: the messages are sent in
+    their stored order with their stored text, and the tools in the catalogue's order. The keys of each message, tool
+    call and tool definition are put in one fixed order (:data:`GUARDIAN_TICK_MESSAGE_KEY_ORDER` and the rest), so the
+    same message is the same bytes on every turn. The stored messages are not changed.
+
+    ``cache_key`` (the session id) is passed as `guardian-llm-chat`'s `cache_key`: a provider whose instance has
+    "Prompt cache key" on sends it as the request's `prompt_cache_key`, which routes the turns of one session to the
+    same cache; every other provider ignores it.
+    """
+    call_function = (GUARDIAN_TICK_CALL_FUNCTION_KEY_ORDER, None)
+    request_messages = [
+        _guardian_tick_ordered(message, GUARDIAN_TICK_MESSAGE_KEY_ORDER,
+                               {"tool_calls": (GUARDIAN_TICK_TOOL_CALL_KEY_ORDER, {"function": call_function})})
+        for message in messages or []
+    ]
+    call_args = {"messages": request_messages, "tool_choice": tool_choice}
+    if tools:
+        call_args["tools"] = [
+            _guardian_tick_ordered(tool, GUARDIAN_TICK_TOOL_KEY_ORDER, {"function": (GUARDIAN_TICK_TOOL_FUNCTION_KEY_ORDER, None)})
+            for tool in tools
+        ]
+    if parallel_tool_calls is not None:
+        call_args["parallel_tool_calls"] = parallel_tool_calls
+    if response_format is not None:
+        call_args["response_format"] = response_format
+    if model:
+        call_args["model"] = model
+    if cache_key:
+        call_args["cache_key"] = cache_key
+    return call_args
 
 
 def guardian_tick_call_llm(messages, tools, tool_choice, parallel_tool_calls=None, response_format=None):
@@ -5783,17 +5853,9 @@ def guardian_tick_call_llm(messages, tools, tool_choice, parallel_tool_calls=Non
         # rather than needing a guard duplicated at each call site.
         tool_choice = "auto"
 
-    call_args = {"messages": messages, "tool_choice": tool_choice}
-    if tools:
-        call_args["tools"] = tools
-    if parallel_tool_calls is not None:
-        call_args["parallel_tool_calls"] = parallel_tool_calls
-    if response_format is not None:
-        call_args["response_format"] = response_format
-
     routed_model = _GUARDIAN_TICK_ROUTE.get("model")
-    if routed_model:
-        call_args["model"] = routed_model
+    call_args = guardian_tick_build_request(messages, tools, tool_choice, parallel_tool_calls, response_format, routed_model,
+                                            _GUARDIAN_TICK_ROUTE.get("cache_key"))
     result = guardian_execute("guardian-llm-chat", call_args)
     if routed_model and not result["ok"] and any(tag in str(result["error"]) for tag in GUARDIAN_TICK_MODEL_ERROR_TAGS):
         _GUARDIAN_TICK_ROUTE["model"] = None
@@ -5948,7 +6010,8 @@ def guardian_tick_charge_turn_cost(turn, run_id, loop_state, trigger, tick_count
         for forensic correlation only -- not part of its rollup key).
     :type run_id: ``str``
     :param loop_state: The Loop state dict being built this tick.
-        `cost_usd`/`cost_tokens_total` are accumulated here as a side effect.
+        `cost_usd`/`cost_tokens_total` and the split `cost_tokens_in`/`cost_tokens_cached`/`cost_tokens_out` are
+        accumulated here as a side effect.
     :type loop_state: ``dict``
     :param trigger: The trigger/skill label this run's cost rolls up under
         in the shared `guardian_cost_ledger` List (e.g. `Guardian.Loop.skill`
@@ -5963,8 +6026,8 @@ def guardian_tick_charge_turn_cost(turn, run_id, loop_state, trigger, tick_count
         GuardianCompact summarization charge) where an earlier call already
         wrote this tick's count.
     :type tick_count: ``int`` or ``None``
-    :return: A short narration fragment (e.g. ``" (turn cost: $0.0012, 340
-        tokens)"``), or ``""`` if nothing was charged (an "error" turn, a
+    :return: A short narration fragment (see :func:`guardian_tick_cost_fragment`; e.g. ``" (turn cost: $0.0012,
+        340 tokens in, 300 from the cache, 12 out)"``), or ``""`` if nothing was charged (an "error" turn, a
         `GuardianCostLedger` call failure, or a non-numeric `usd` in its
         response).
     :rtype: ``str``
@@ -5992,10 +6055,14 @@ def guardian_tick_charge_turn_cost(turn, run_id, loop_state, trigger, tick_count
         return ""
 
     loop_state["cost_usd"] = round((loop_state.get("cost_usd") or 0.0) + usd, 6)
-    tokens = cost.get("tokens") or {}
+    tokens = cost.get("tokens") if isinstance(cost.get("tokens"), dict) else {}
     total_tokens = tokens.get("total_tokens")
     if isinstance(total_tokens, (int, float)) and not isinstance(total_tokens, bool):
         loop_state["cost_tokens_total"] = int(loop_state.get("cost_tokens_total") or 0) + int(total_tokens)
+    split = guardian_tick_token_split(tokens)
+    if split is not None:
+        for key, count in zip(("cost_tokens_in", "cost_tokens_cached", "cost_tokens_out"), split):
+            loop_state[key] = int(loop_state.get(key) or 0) + count
 
     incident_fields = {"guardiancostusd": loop_state["cost_usd"]}
     if tick_count is not None:
@@ -6022,9 +6089,53 @@ def guardian_tick_charge_turn_cost(turn, run_id, loop_state, trigger, tick_count
         price_warning = " [WARNING: no price row for model '{}' in guardian_pricing -- cost is counted as $0]".format(model)
     field_warning = field_warning + price_warning
 
-    if total_tokens is not None:
-        return " (turn cost: ${:.4f}, {} tokens){}".format(usd, total_tokens, field_warning)
-    return " (turn cost: ${:.4f}){}".format(usd, field_warning)
+    return guardian_tick_cost_fragment(usd, tokens, guardian_tick_reported_cached_tokens(usage) is not None) + field_warning
+
+
+def guardian_tick_reported_cached_tokens(usage):
+    """The cached prompt tokens the provider reported for one call (the flat `cached_tokens` of the contract, or the
+    OpenAI-native `prompt_tokens_details.cached_tokens`), or ``None`` when it reported no count: a provider that does
+    not report the cache is not the same as a request that missed it."""
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("cached_tokens")
+    if value is None and isinstance(usage.get("prompt_tokens_details"), dict):
+        value = usage["prompt_tokens_details"].get("cached_tokens")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return max(int(value), 0)
+
+
+def guardian_tick_token_split(tokens):
+    """``(in, cached, out)`` from the ledger's normalized token counts, or ``None`` when it gave no prompt and completion
+    counts. The cached count is part of the input count, never more than it."""
+    if not isinstance(tokens, dict):
+        return None
+    counts = []
+    for key in ("prompt_tokens", "cached_tokens", "completion_tokens"):
+        value = tokens.get(key, 0 if key == "cached_tokens" else None)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        counts.append(max(int(value), 0))
+    counts[1] = min(counts[1], counts[0])
+    return tuple(counts)
+
+
+def guardian_tick_cost_fragment(usd, tokens, cached_reported):
+    """The cost part of a turn's narration line: the price, the tokens in (and how many of them were read from the
+    provider's prompt cache, when the provider reports it) and the tokens out."""
+    split = guardian_tick_token_split(tokens)
+    total_tokens = tokens.get("total_tokens") if isinstance(tokens, dict) else None
+    if split is None:
+        if total_tokens is not None:
+            return " (turn cost: ${:.4f}, {} tokens)".format(usd, total_tokens)
+        return " (turn cost: ${:.4f})".format(usd)
+    tokens_in, cached, tokens_out = split
+    if cached_reported:
+        return " (turn cost: ${:.4f}, {:,} tokens in, {:,} from the cache, {:,} out)".format(usd, tokens_in, cached, tokens_out)
+    if not isinstance(total_tokens, (int, float)) or isinstance(total_tokens, bool):
+        total_tokens = tokens_in + tokens_out
+    return " (turn cost: ${:.4f}, {:,} tokens: {:,} in, {:,} out)".format(usd, int(total_tokens), tokens_in, tokens_out)
 
 
 def guardian_tick_parse_tool_call(tool_call):
@@ -6631,6 +6742,10 @@ def guardian_tick_default_loop_state(messages, run_id, skill):
         # the incident's GuardianCostUSD field every tick.
         "cost_usd": 0.0,
         "cost_tokens_total": 0,
+        # The same tokens split into input, the part of the input the provider read from its prompt cache, and output.
+        "cost_tokens_in": 0,
+        "cost_tokens_cached": 0,
+        "cost_tokens_out": 0,
         # Repeated-call guard: fingerprint -> {count, first_tick,
         # last_result} for every tool call that has SUCCEEDED at least once
         # this run, plus the run-level count of calls skipped as

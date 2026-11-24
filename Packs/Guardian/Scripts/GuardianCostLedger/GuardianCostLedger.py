@@ -27,7 +27,8 @@ remaining rows silently reports a floor (whatever survived truncation), not the 
 spent. A long-running investigation with many reasoning ticks would hit that if this script
 appended one row per call. Instead `guardian_cost_ledger` is a bare JSON object, shaped
 `{day: {model: {trigger: {calls, prompt_tokens, completion_tokens, cached_tokens,
-total_tokens, usd}}}}`, and every call folds its numbers into the one matching
+total_tokens, usd}}}}` (plus `cache_reported_calls`, the calls whose provider reported a cache count, once
+there is one), and every call folds its numbers into the one matching
 `day/model/trigger` bucket (read-modify-write, adding onto a running total instead of
 appending a new element). The List's size is bounded by the number of distinct
 `(day, model, trigger)` combinations ever seen, not by call count, so it does not reach the
@@ -3467,6 +3468,23 @@ def guardian_cost_ledger_normalize_usage(usage):
     }
 
 
+def guardian_cost_ledger_cache_reported(usage):
+    """Whether the provider reported a cache count for this call (the flat `cached_tokens`, or the OpenAI-native
+    `prompt_tokens_details.cached_tokens`), a zero included. A provider that reports none is not a request that missed
+    the cache, so the health check judges a zero cache share only over the calls that reported one."""
+    if isinstance(usage, str):
+        try:
+            usage = json.loads(usage) if usage.strip() else {}
+        except ValueError:
+            return False
+    if not isinstance(usage, dict):
+        return False
+    value = usage.get("cached_tokens")
+    if value is None and isinstance(usage.get("prompt_tokens_details"), dict):
+        value = usage["prompt_tokens_details"].get("cached_tokens")
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def guardian_cost_ledger_price_for_model(pricing, model):
     """Look up `model`'s price in the `guardian_pricing` dict.
 
@@ -3477,7 +3495,8 @@ def guardian_cost_ledger_price_for_model(pricing, model):
     :return: ``(price, warning)``. `price` is always a complete
         ``{"input_per_1m", "output_per_1m", "cached_input_per_1m"}`` dict
         (missing sub-fields on a partially-specified pricing entry fall back
-        to 0.0 individually, never blocking the other priced fields).
+        to 0.0 individually, never blocking the other priced fields; a
+        missing `cached_input_per_1m` falls back to `input_per_1m` instead).
         `warning` is ``None`` when `model` was found, else a human-readable
         string (never raises -- see the module docstring's "Unknown model").
     :rtype: ``tuple(dict, str or None)``
@@ -3497,10 +3516,15 @@ def guardian_cost_ledger_price_for_model(pricing, model):
         )
 
     price = dict(GUARDIAN_COST_LEDGER_ZERO_PRICE)
+    priced = set()
     for key in price:
         value = entry.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
             price[key] = float(value)
+            priced.add(key)
+    # A row without a cached price has no cache discount: its cached tokens cost what any other input token costs.
+    if "cached_input_per_1m" not in priced:
+        price["cached_input_per_1m"] = price["input_per_1m"]
     return price, None
 
 
@@ -3703,7 +3727,7 @@ def guardian_cost_ledger_save_rollup(rollup):
     )
 
 
-def guardian_cost_ledger_apply_increment(rollup, day, model, trigger, tokens, usd):
+def guardian_cost_ledger_apply_increment(rollup, day, model, trigger, tokens, usd, cache_reported=False):
     """Incrementally fold one call's tokens/USD into the shared rollup dict,
     keyed `day -> model -> trigger`. Mutates `rollup` in place (and returns
     it, for convenient chaining) -- see the module docstring's "Incremental
@@ -3724,6 +3748,8 @@ def guardian_cost_ledger_apply_increment(rollup, day, model, trigger, tokens, us
     :param usd: This call's own USD cost (from
         :func:`guardian_cost_ledger_compute_usd`).
     :type usd: ``float``
+    :param cache_reported: Whether the provider reported a cache count for this call: counted in the bucket's
+        `cache_reported_calls`, which is there only once a call of the bucket reported one.
     :return: `rollup`, mutated in place.
     :rtype: ``dict``
     """
@@ -3746,6 +3772,8 @@ def guardian_cost_ledger_apply_increment(rollup, day, model, trigger, tokens, us
     bucket["cached_tokens"] = bucket.get("cached_tokens", 0) + tokens["cached_tokens"]
     bucket["total_tokens"] = bucket.get("total_tokens", 0) + tokens["total_tokens"]
     bucket["usd"] = round(bucket.get("usd", 0.0) + usd, 8)
+    if cache_reported:
+        bucket["cache_reported_calls"] = bucket.get("cache_reported_calls", 0) + 1
     return rollup
 
 
@@ -3810,7 +3838,7 @@ def guardian_cost_ledger_compute(usage, model, run_id=None, trigger=None):
         )
     else:
         rollup = rollup_result["data"]
-        guardian_cost_ledger_apply_increment(rollup, day, model, trigger, tokens, usd)
+        guardian_cost_ledger_apply_increment(rollup, day, model, trigger, tokens, usd, guardian_cost_ledger_cache_reported(usage))
         save_result = guardian_cost_ledger_save_rollup(rollup)
         if not save_result["ok"]:
             warnings.append("failed to persist 'guardian_cost_ledger': {}".format(save_result["error"]))

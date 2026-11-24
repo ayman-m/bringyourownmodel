@@ -17,6 +17,7 @@ Microsoft Foundry (Azure AI Foundry) provider integration for the Guardian model
 | Parameters to omit | Comma-separated request parameters the deployment rejects. | False |
 | Max output tokens | Optional cap on tokens generated per call. | False |
 | API version (optional) | Sent as `api-version` when set. The v1 API needs none. | False |
+| Prompt cache key | Off by default. When ticked, every call of a Guardian session sends the session id as `prompt_cache_key`, which Azure OpenAI uses to route one session's turns to the same prompt cache (no specific API version is needed). Tick it only for a deployment of an Azure OpenAI model: another model may reject the field. | False |
 | Trust any certificate (not secure) |  | False |
 | Use system proxy settings |  | False |
 

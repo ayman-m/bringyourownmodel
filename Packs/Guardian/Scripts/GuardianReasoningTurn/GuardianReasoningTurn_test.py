@@ -2167,3 +2167,64 @@ def test_a_wake_up_lives_as_long_as_its_wait_in_the_header(ns, monkeypatch):
     assert kept["wake"]["wait"] == "approval:a-1"
     ended = json.loads(ns["guardian_loopstate_pack"](state_of(4), {"token": "t", "wake": {"wait": "approval:a-1", "at": "x", "entry": "e"}}))
     assert "wake" not in ended and "wake" in ns["GUARDIAN_LOOPSTATE_HEADER_KEYS"]
+
+
+# -- the request of a pass is the request of the pass before it, plus what that pass appended ------------------------------------
+class PassServer(FakeServer):
+    """FakeServer that also answers what a real pass of the tick calls: the prompt and tool-list builders, the model, the tool
+    bridge and the cost ledger. `requests` holds the text of every model request at the time it was made."""
+
+    def __init__(self, monkeypatch, completions, catalog):
+        super().__init__(monkeypatch)
+        self.completions = completions
+        self.catalog = catalog
+        self.requests = []
+        self.lists["guardian_settings"] = json.dumps({"model_tier": "large"})
+
+    def execute(self, command, args):
+        if command == "GuardianPromptBuilder":
+            return [{"Type": 1, "Contents": {"prompt": "SYSTEM PROMPT", "meta": {}}}]
+        if command == "GuardianToolCatalogBuilder":
+            return [{"Type": 1, "Contents": {"catalog": json.loads(json.dumps(self.catalog, sort_keys=True))}}]
+        if command == "guardian-llm-chat":
+            self.requests.append((json.dumps(args["messages"]), json.dumps(args.get("tools"))))
+            return [{"Type": 1, "Contents": self.completions[min(len(self.requests), len(self.completions)) - 1]}]
+        if command == "GuardianToolBridge":
+            result = {"tool_call_id": args.get("tool_call_id"), "tool_name": args.get("tool_name"), "status": "ok", "ok": True,
+                      "result": {"Score": 1}, "error": None}
+            return [{"Type": 1, "Contents": {"tool_result": result, "audit": {}}}]
+        if command == "GuardianCostLedger":
+            tokens = {"prompt_tokens": 10, "completion_tokens": 5, "cached_tokens": 0, "total_tokens": 15}
+            return [{"Type": 1, "Contents": {"usd": 0.001, "tokens": tokens}}]
+        return super().execute(command, args)
+
+
+def model_reply(content=None, tool_call=None):
+    message = {"role": "assistant", "content": content}
+    if tool_call:
+        message["tool_calls"] = [tool_call]
+    return {"choices": [{"index": 0, "message": message}], "content_filter": False,
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+
+def test_every_pass_sends_the_request_of_the_pass_before_plus_what_that_pass_appended(ns, monkeypatch):
+    catalog = [{"type": "function", "function": {"name": "ip", "description": "Reputation of an IP address.",
+                                                 "parameters": {"type": "object", "properties": {"ip": {"type": "string"}}}}},
+               {"type": "function", "function": {"name": "getEntries", "description": "War Room entries.",
+                                                 "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}}]
+    replies = [
+        model_reply(tool_call={"id": "call_1", "type": "function", "function": {"name": "ip", "arguments": "{\"ip\": \"192.0.2.7\"}"}}),
+        model_reply(tool_call={"id": "call_2", "type": "function", "function": {"name": "getEntries", "arguments": "{\"id\": \"77\"}"}}),
+        model_reply(content="Verdict: benign"),
+    ]
+    server = PassServer(monkeypatch, replies, catalog)
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "Investigate 192.0.2.7"})
+
+    for _pass in range(3):
+        ns["main"]()
+
+    assert len(server.requests) == 3
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["status"] == "done"
+    for (earlier_messages, earlier_tools), (later_messages, later_tools) in zip(server.requests, server.requests[1:]):
+        assert later_messages.startswith(earlier_messages[:-1]) and later_messages[len(earlier_messages) - 1] == ","
+        assert later_tools == earlier_tools

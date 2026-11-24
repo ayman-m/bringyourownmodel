@@ -31,11 +31,20 @@ outputs:
 - contextPath: Guardian.CostSummary.this_run.loop_cost_tokens_total
   description: Guardian.Loop.cost_tokens_total -- this run's own token accumulator.
   type: Number
+- contextPath: Guardian.CostSummary.this_run.loop_cost_tokens_in
+  description: Guardian.Loop.cost_tokens_in -- this run's input tokens.
+  type: Number
+- contextPath: Guardian.CostSummary.this_run.loop_cost_tokens_cached
+  description: Guardian.Loop.cost_tokens_cached -- the part of this run's input tokens the provider read from its prompt cache.
+  type: Number
+- contextPath: Guardian.CostSummary.this_run.loop_cost_tokens_out
+  description: Guardian.Loop.cost_tokens_out -- this run's output tokens.
+  type: Number
 - contextPath: Guardian.CostSummary.by_day
-  description: 'Per-day totals: {day: {calls, total_tokens, usd}}.'
+  description: 'Per-day totals: {day: {calls, total_tokens, prompt_tokens, cached_tokens, usd}}.'
   type: Unknown
 - contextPath: Guardian.CostSummary.by_model
-  description: 'Per-model totals: {model: {calls, total_tokens, usd}}.'
+  description: 'Per-model totals: {model: {calls, total_tokens, prompt_tokens, cached_tokens, usd}}; cached_tokens is the part of prompt_tokens read from the prompt cache.'
   type: Unknown
 - contextPath: Guardian.CostSummary.grand_total.calls
   description: Total calls across the whole ledger.

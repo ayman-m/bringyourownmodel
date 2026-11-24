@@ -330,6 +330,27 @@ def test_extra_body_is_merged_into_every_request(mocker):
     assert body["messages"] == [{"role": "user", "content": "hi"}]
 
 
+def test_the_cache_key_is_sent_as_prompt_cache_key_only_when_the_instance_option_is_on(mocker):
+    args = {"user_message": "hi", "cache_key": "0f3a9c"}
+    client, mock_http = _client(mocker, return_value=_success_body())
+    guardian_llm_chat_command(client, args)
+    assert "prompt_cache_key" not in mock_http.call_args.kwargs["json_data"]
+
+    client, mock_http = _client(mocker, return_value=_success_body(), send_cache_key=True)
+    guardian_llm_chat_command(client, args)
+    assert mock_http.call_args.kwargs["json_data"]["prompt_cache_key"] == "0f3a9c"
+    guardian_llm_chat_command(client, dict(args, model="other-alias"))  # a routed call keeps it
+    assert mock_http.call_args.kwargs["json_data"]["prompt_cache_key"] == "0f3a9c"
+    guardian_llm_chat_command(client, {"user_message": "hi"})  # a caller with no session sends none
+    assert "prompt_cache_key" not in mock_http.call_args.kwargs["json_data"]
+
+
+def test_omit_params_still_removes_the_prompt_cache_key(mocker):
+    client, mock_http = _client(mocker, return_value=_success_body(), send_cache_key=True, omit_params=["prompt_cache_key"])
+    guardian_llm_chat_command(client, {"user_message": "hi", "cache_key": "0f3a9c"})
+    assert "prompt_cache_key" not in mock_http.call_args.kwargs["json_data"]
+
+
 def test_extra_body_cannot_override_what_guardian_owns(mocker):
     client, mock_http = _client(mocker, return_value=_success_body())
     client.adapter.extra_body = {"messages": [], "tools": [], "model": "other", "stream": True, "top_k": 1}
@@ -959,6 +980,8 @@ def test_build_adapter_defaults():
     adapter = build_adapter({"url": BASE, "model": "m", "api_key": KEY})
     assert adapter.auth_type == "bearer" and adapter.model_tier == "auto" and adapter.reasoning_effort is None and adapter.model_label == ""
     assert adapter.tool_result_format == "native" and adapter.extra_body == {} and adapter.max_output_tokens is None
+    assert adapter.send_cache_key is False
+    assert build_adapter({"url": BASE, "model": "m", "api_key": KEY, "prompt_cache_key": "true"}).send_cache_key is True
 
 
 @pytest.mark.parametrize("params, text", [({"url": BASE, "api_key": KEY}, "Model"), ({"model": "m", "api_key": KEY}, "Base URL"),
@@ -981,7 +1004,7 @@ def test_the_yml_declares_the_contract_command_and_the_list_models_command():
     assert set(commands) == {"guardian-llm-chat", "guardian-openai-list-models"}
     args = {a["name"]: a for a in commands["guardian-llm-chat"]["arguments"]}
     assert set(args) >= {"messages", "system_message", "user_message", "tools", "tool_choice", "response_format", "temperature",
-                         "reasoning_effort", "parallel_tool_calls", "timeout", "model"}
+                         "reasoning_effort", "parallel_tool_calls", "timeout", "model", "cache_key"}
     assert args["model"]["required"] is False and "MODEL_NOT_AVAILABLE:" in args["model"]["description"]
     paths = {o["contextPath"] for o in commands["guardian-llm-chat"]["outputs"]}
     assert {"Guardian.LLM.Completion.usage.cached_tokens", "Guardian.LLM.Completion.content_filter", "Guardian.LLM.Completion.model"} <= paths
@@ -991,7 +1014,8 @@ def test_the_yml_parameters_match_what_the_code_and_the_scripts_read():
     params = {p["name"]: p for p in _doc()["configuration"]}
     # the scripts read `model`, `model_tier` and `request_timeout` off the enabled instance, and `model_label` for the catalogue lookup
     assert {"url", "auth_type", "auth_header", "api_key", "model", "model_label", "model_tier", "model_family", "reasoning_effort", "omit_params",
-            "max_output_tokens", "tool_result_format", "extra_body", "request_timeout", "insecure", "proxy"} == set(params)
+            "max_output_tokens", "tool_result_format", "extra_body", "prompt_cache_key", "request_timeout", "insecure", "proxy"} == set(params)
+    assert params["prompt_cache_key"]["type"] == 8 and params["prompt_cache_key"]["defaultvalue"] == "false"
     assert params["auth_type"]["defaultvalue"] == "bearer" and params["auth_type"]["options"] == ["bearer", "header", "none"]
     assert params["api_key"]["type"] == 4 and params["url"]["required"] and params["model"]["required"]
     assert params["model_tier"]["options"] == ["auto", "small", "medium", "large"] and params["model_tier"]["defaultvalue"] == "auto"

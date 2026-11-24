@@ -659,7 +659,7 @@ def test_the_yml_declares_the_contract_command_and_the_list_models_command():
     assert set(commands) == {"guardian-llm-chat", "guardian-glm-list-models"}
     args = {a["name"]: a for a in commands["guardian-llm-chat"]["arguments"]}
     assert set(args) == {"messages", "system_message", "user_message", "tools", "tool_choice", "response_format", "temperature",
-                         "reasoning_effort", "parallel_tool_calls", "timeout", "model"}
+                         "reasoning_effort", "parallel_tool_calls", "timeout", "model", "cache_key"}
     assert args["model"]["required"] is False and "MODEL_NOT_AVAILABLE:" in args["model"]["description"]
     paths = {o["contextPath"] for o in commands["guardian-llm-chat"]["outputs"]}
     assert {"Guardian.LLM.Completion.usage.cached_tokens", "Guardian.LLM.Completion.content_filter", "Guardian.LLM.Completion.model",
