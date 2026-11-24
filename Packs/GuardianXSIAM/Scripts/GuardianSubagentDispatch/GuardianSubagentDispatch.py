@@ -3082,6 +3082,21 @@ GUARDIAN_SUBAGENT_DEFAULT_MAX_ITERATIONS = 3
 #: rather than a default that could be talked past.
 GUARDIAN_SUBAGENT_HARD_MAX_ITERATIONS = 5
 
+#: The time a dispatch may use, from its start: the model iterations, the tools and the closing summary all run inside the one pass (or
+#: the one script run) that called it, and the limit of the pass is what counts, not this script's own. `guardian_settings`
+#: `subagent_time_budget_seconds` sets it; it is held between the two limits below. When it is spent, no further model iteration and no
+#: further tool call starts; the closing summary turn still runs.
+GUARDIAN_SUBAGENT_TIME_BUDGET_KEY = "subagent_time_budget_seconds"
+GUARDIAN_SUBAGENT_DEFAULT_TIME_BUDGET_SECONDS = 240
+GUARDIAN_SUBAGENT_MIN_TIME_BUDGET_SECONDS = 30
+GUARDIAN_SUBAGENT_MAX_TIME_BUDGET_SECONDS = 480
+GUARDIAN_SUBAGENT_TIME_SKIPPED_NOTE = "[skipped: the time budget for this task is spent, so this tool call was not run]"
+GUARDIAN_SUBAGENT_CLOSING_ITERATIONS = (
+    "Your tool-calling budget for this task is spent. Summarize your findings now in one final message -- no further tool calls are "
+    "possible.")
+GUARDIAN_SUBAGENT_CLOSING_TIME = (
+    "The time for this task is spent. Summarize your findings now in one final message -- no further tool calls are possible.")
+
 #: Byte ceiling for one sub-tool-call's `role:"tool"` message content when the run's input budget is not
 #: known. It follows `GuardianReasoningTick.guardian_tick_tool_message`'s head+tail truncation style. With a
 #: budget the ceiling is the run's per-result limit (`limits["subagent_tool_message_bytes"]`, the same number
@@ -3150,6 +3165,28 @@ GUARDIAN_SUBAGENT_REGISTRY = {
         ),
     },
 }
+
+
+def guardian_subagent_now():
+    """The time now in seconds. A function of its own so that a test can set the clock."""
+    import time
+    return time.time()
+
+
+def guardian_subagent_time_budget():
+    """The time budget of a dispatch in seconds: `subagent_time_budget_seconds` of `guardian_settings`, held between
+    `GUARDIAN_SUBAGENT_MIN_TIME_BUDGET_SECONDS` and `GUARDIAN_SUBAGENT_MAX_TIME_BUDGET_SECONDS`; the default when it is missing or
+    unusable. Never raises."""
+    try:
+        result = guardian_execute("getList", {"listName": "guardian_settings"})
+        contents = guardian_subagent_last_contents(result["data"]) if result["ok"] else None
+        data = json.loads(contents) if isinstance(contents, str) and contents.strip() else contents
+        value = data.get(GUARDIAN_SUBAGENT_TIME_BUDGET_KEY) if isinstance(data, dict) else None
+    except Exception:
+        value = None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return GUARDIAN_SUBAGENT_DEFAULT_TIME_BUDGET_SECONDS
+    return max(GUARDIAN_SUBAGENT_MIN_TIME_BUDGET_SECONDS, min(int(value), GUARDIAN_SUBAGENT_MAX_TIME_BUDGET_SECONDS))
 
 
 def guardian_subagent_last_contents(entries):
@@ -3592,12 +3629,23 @@ def guardian_subagent_run(specialist, task, max_iterations):
     # (each main-loop turn and the forced closing turn) is charged to
     # GuardianCostLedger below and summed here for the returned result.
     cost_usd = 0.0
-    cost_tokens_total = 0
+    usage_total = 0  # not `cost_tokens_total`: the audit write masks a key that holds "token"
 
     per_message_bytes, total_tool_budget = guardian_subagent_limits()
     tool_bytes_left = total_tool_budget
 
+    started = guardian_subagent_now()
+    time_budget = guardian_subagent_time_budget()
+    time_hit = False
+    exit_reason = "iterations"  # the loop ran its iterations out unless something below ends it first
+
+    def time_spent():
+        return guardian_subagent_now() - started >= time_budget
+
     for _iteration in range(max_iterations):
+        if time_spent():
+            time_hit = True
+            break
         iterations_used += 1
         turn = guardian_subagent_call_llm(messages, filtered_catalog, "auto")
 
@@ -3606,7 +3654,7 @@ def guardian_subagent_run(specialist, task, max_iterations):
         # an "error" kind, where nothing reached the provider).
         turn_cost = guardian_subagent_charge_turn_cost(turn, run_id, cost_trigger)
         cost_usd = round(cost_usd + turn_cost["usd"], 6)
-        cost_tokens_total += turn_cost["total_tokens"]
+        usage_total += turn_cost["total_tokens"]
 
         if turn["kind"] == "error":
             return guardian_envelope(
@@ -3618,13 +3666,15 @@ def guardian_subagent_run(specialist, task, max_iterations):
                     "max_iterations": max_iterations,
                     "tool_calls": tool_call_log,
                     "cost_usd": cost_usd,
-                    "cost_tokens_total": cost_tokens_total,
+                    "usage_total": usage_total,
+                    "seconds": round(guardian_subagent_now() - started, 1),
                 },
             )
         if turn["kind"] in ("content_filter", "empty"):
             # Nothing more this specialist can or will say. Stop here; the
             # forced closing-summary path below still runs since final_summary
             # is still None.
+            exit_reason = turn["kind"]
             break
 
         message = turn["message"]
@@ -3632,9 +3682,17 @@ def guardian_subagent_run(specialist, task, max_iterations):
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             final_summary = message.get("content")
+            exit_reason = "none"
             break
 
         for tool_call in tool_calls:
+            if time_hit or time_spent():
+                # every tool call of a message must have its answer, or the provider rejects the next request
+                time_hit = True
+                skipped_id, skipped_name, _arguments = guardian_subagent_parse_tool_call(tool_call)
+                tool_call_log.append({"tool_name": skipped_name, "status": "skipped", "ok": False})
+                messages.append({"role": "tool", "tool_call_id": skipped_id, "content": GUARDIAN_SUBAGENT_TIME_SKIPPED_NOTE})
+                continue
             tool_result = guardian_subagent_dispatch_one_tool_call(tool_call, allowed_tools, run_id, tick_label)
             tool_call_log.append(
                 {
@@ -3656,6 +3714,7 @@ def guardian_subagent_run(specialist, task, max_iterations):
             messages.append(message_out)
 
     bounded_exit = final_summary is None
+    bounded_reason = "none" if not bounded_exit else ("time" if time_hit else exit_reason)
     if final_summary is None:
         # Iteration budget spent (or the model stalled) without a clean
         # final answer: one forced, tools-stripped closing turn. It does not
@@ -3664,23 +3723,24 @@ def guardian_subagent_run(specialist, task, max_iterations):
         messages.append(
             {
                 "role": "user",
-                "content": "Your tool-calling budget for this task is spent. Summarize your findings now "
-                "in one final message -- no further tool calls are possible.",
+                "content": GUARDIAN_SUBAGENT_CLOSING_TIME if bounded_reason == "time" else GUARDIAN_SUBAGENT_CLOSING_ITERATIONS,
             }
         )
         closing_turn = guardian_subagent_call_llm(messages, None, "none")
         # The forced closing turn is a real provider call too: charge it.
         closing_cost = guardian_subagent_charge_turn_cost(closing_turn, run_id, cost_trigger)
         cost_usd = round(cost_usd + closing_cost["usd"], 6)
-        cost_tokens_total += closing_cost["total_tokens"]
+        usage_total += closing_cost["total_tokens"]
         if closing_turn["kind"] == "message":
             final_summary = closing_turn["message"].get("content")
         if not final_summary:
             final_summary = (
-                "(subagent exhausted its iteration budget without producing a final summary; {} tool "
-                "call(s) were made this run -- see tool_calls for details)".format(len(tool_call_log))
+                "(subagent {} without producing a final summary; {} tool "
+                "call(s) were made this run -- see tool_calls for details)".format(
+                    "ran out of time" if bounded_reason == "time" else "exhausted its iteration budget", len(tool_call_log))
             )
 
+    seconds = round(guardian_subagent_now() - started, 1)
     audit_result = guardian_execute(
         "GuardianAuditWrite",
         {
@@ -3693,13 +3753,15 @@ def guardian_subagent_run(specialist, task, max_iterations):
                 "iterations_used": iterations_used,
                 "max_iterations": max_iterations,
                 "bounded_exit": bounded_exit,
+                "bounded_reason": bounded_reason,
+                "seconds": seconds,
                 "tool_calls": tool_call_log,
                 "allowed_tools": list(allowed_tools),
                 # This dispatch's own model-turn cost (charged to
                 # guardian_cost_ledger under `cost_trigger`), surfaced in the
                 # audit row for the same forensic trail as the main tick's.
                 "cost_usd": cost_usd,
-                "cost_tokens_total": cost_tokens_total,
+                "usage_total": usage_total,
             },
         },
     )
@@ -3714,13 +3776,15 @@ def guardian_subagent_run(specialist, task, max_iterations):
             "iterations_used": iterations_used,
             "max_iterations": max_iterations,
             "bounded_exit": bounded_exit,
+            "bounded_reason": bounded_reason,
+            "seconds": seconds,
             "tool_calls": tool_call_log,
             # Subagent LLM-turn cost, billed to guardian_cost_ledger and echoed
             # here for visibility (the parent incident's guardiancostusd field
             # stays the main loop's to write; see
             # guardian_subagent_charge_turn_cost's docstring).
             "cost_usd": cost_usd,
-            "cost_tokens_total": cost_tokens_total,
+            "usage_total": usage_total,
         },
     )
 
@@ -3747,8 +3811,8 @@ def main():
     guardian_ctx_write("SubagentResult", data)
 
     lines = [
-        "Guardian Subagent Dispatch: specialist={} iterations_used={}/{} bounded_exit={}".format(
-            data["specialist"], data["iterations_used"], data["max_iterations"], data["bounded_exit"]
+        "Guardian Subagent Dispatch: specialist={} iterations_used={}/{} bounded_exit={} bounded_reason={} seconds={}".format(
+            data["specialist"], data["iterations_used"], data["max_iterations"], data["bounded_exit"], data["bounded_reason"], data["seconds"]
         ),
         "",
         data["summary"] or "(no summary produced)",

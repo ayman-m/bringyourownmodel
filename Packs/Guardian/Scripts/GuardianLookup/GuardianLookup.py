@@ -2994,7 +2994,9 @@ def guardian_inbox_results(event, readable):
 GUARDIAN_LOOPSTATE_PREFIX = "guardian_loopstate_"
 GUARDIAN_LOOPSTATE_VERSION = 1
 GUARDIAN_LOOPSTATE_NOT_FOUND_HINT = "item not found"
-GUARDIAN_LOOPSTATE_HEADER_KEYS = ("token", "driver", "begun_at", "heartbeat", "passes", "pass_limit", "inflight", "status", "session_id", "tick")
+#: `wake` is the record of the wake-up that was scheduled for the wait the session is parked on: ``{wait, at, entry}``. It lives only while the
+#: record says the session is waiting (see `guardian_loopstate_pack`).
+GUARDIAN_LOOPSTATE_HEADER_KEYS = ("token", "driver", "begun_at", "heartbeat", "passes", "pass_limit", "inflight", "status", "session_id", "tick", "wake")
 
 
 def guardian_loopstate_name(incident_id):
@@ -3037,6 +3039,8 @@ def guardian_loopstate_pack(state, header=None):
         waiting = _guardian_loopstate_waiting(state)
         if waiting:
             record["waiting"] = waiting
+    if "waiting" not in record:
+        record.pop("wake", None)  # a wake-up belongs to one wait: a session that is not waiting has none
     return json.dumps(record, separators=(",", ":"))
 
 

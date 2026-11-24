@@ -1,0 +1,41 @@
+args:
+- name: wait
+  description: "The wait to end: `approval:<approval id>` or `analyst:<since_epoch>`. A wake-up for another wait than the one the session is parked on does nothing."
+  required: true
+  isArray: false
+  default: false
+  secret: false
+- name: deadline
+  description: "The deadline of the wait, in seconds since the epoch."
+  required: true
+  isArray: false
+  default: false
+  secret: false
+- name: minute
+  description: "The minute of the hour (0-59) this run was scheduled for. When it runs before the deadline it uses this to find how far the server's schedule clock is from UTC, and schedules itself again."
+  required: false
+  isArray: false
+  default: false
+  secret: false
+comment: >-
+  `!guardian-wake wait=<wait id> deadline=<epoch> minute=<M>` ends the wait of a session that is parked on a manual task, at the wait's
+  deadline. The reasoning script schedules it, once per wait, for the minute after the deadline; you do not run it by hand. It does
+  nothing, and returns nothing, unless the session of this incident is a running loop session that waits for exactly the wait named; at the
+  deadline it completes the wait task and says so in one line. A wait that is still far from its deadline is scheduled again. This is an
+  operator-only command and is not on the agent's tool allowlist.
+commonfields:
+  id: guardian-wake
+  version: -1
+enabled: true
+name: guardian-wake
+outputs: []
+script: '-'
+system: false
+tags: []
+timeout: '0'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.11.10.116949
+fromversion: 6.10.0
+marketplaces:
+- xsoar

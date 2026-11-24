@@ -188,7 +188,7 @@ Use this for any server that answers `POST <base>/chat/completions` in the OpenA
 | Max output tokens | a cap per call. A thinking model spends output tokens on its thinking before the answer, so give it a generous cap (see the example below) |
 | Tool results | `native` (default). `text` when the turn after a tool call never gets an answer: Guardian then sends the tool call as an assistant line and its result as a user message |
 | Extra request body | a JSON object merged into every request. `{"chat_template_kwargs": {"enable_thinking": false}}` turns Qwen3 thinking off on vLLM and SGLang. It cannot set `messages`, `tools`, `model` or `stream`; a value that is not a JSON object is refused when you press **Test** |
-| Request timeout | how long one call may take in all, retries and their waits included: 200 seconds by default, at most 600. A timeout is never retried. A reasoning turn that runs longer than about three minutes can be cut off by the platform's scheduled-entry limit (seen on XSOAR 6.14, not documented by the vendor), so lower **Reasoning effort** for a model that is only slow instead of raising this |
+| Request timeout | how long one call may take in all, retries and their waits included: 200 seconds by default, at most 600. A timeout is never retried. A reasoning turn has ten minutes (600 seconds) under either driver (the automation that runs it carries that limit explicitly; the platform's default would stop it after about three minutes), so lower **Reasoning effort** for a model that is only slow instead of raising this |
 | Trust any certificate (not secure) | tick it when the server's certificate comes from an internal certificate authority; no restart is needed (see below) |
 | **Run on** | **Cortex platform: the engine. XSOAR 6: no engine if the server can reach the URL, otherwise the engine** |
 
@@ -222,7 +222,7 @@ A gateway at `https://llm.example.internal` (no `/v1`), bearer key, serving a Qw
 | Model size | `large` |
 | Reasoning effort | `medium`. Without it the model thinks at its own default (`xhigh` for Qwen3.8), which is slow, and Guardian's probe caps one call at 130 seconds and a whole run at 240. The field is also what lets the probe's own low-effort request reach the server (see "Check it"). `Not sent` is the choice for a model that does not think |
 | Max output tokens | generous, for example `32768`: thinking is paid for in output tokens before the answer starts. This is a starting figure, not a measured one; Foundry's reasoning models set no default either and say only "generous". Raise it if replies end with `length` and no content, and never lower it to save cost |
-| Request timeout | `180`: it covers retries too, and a reasoning turn that outlasts about three minutes can be cut off by the platform. Raise it (to 600 at most) only to test a very slow model by hand, with `!guardian-llm-chat` and `timeout`, outside the reasoning loop |
+| Request timeout | `180`: it covers retries too, and a reasoning turn has ten minutes (600 seconds) under either driver. Raise it (to 600 at most) only to test a very slow model by hand, with `!guardian-llm-chat` and `timeout`, outside the reasoning loop |
 | Tool results | `native`; change to `text` only if the turn after a tool call never gets an answer |
 | Trust any certificate (not secure) | ticked, if the gateway's certificate comes from an internal authority |
 

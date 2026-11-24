@@ -214,6 +214,9 @@ def test_a_session_with_no_heartbeat_at_all_counts_as_having_no_pass_in_flight(m
 def test_the_stall_limit_comes_from_the_settings(monkeypatch):
     lists = {"guardian_loopstate_77": owned(state_of(), heartbeat=HEARTBEAT_FRESH)}  # five minutes old
     server = FakeServer(monkeypatch, lists=dict(lists, **settings_list(stalled_run_minutes=3)))
+    assert stop.guardian_stop_run("x")[1]["how"] == "pass"  # raised to 12: five minutes without a heartbeat is a pass that is running
+    stale = {"guardian_loopstate_77": owned(state_of(), heartbeat=HEARTBEAT_STALE)}
+    server = FakeServer(monkeypatch, lists=dict(stale, **settings_list(stalled_run_minutes=3)))
     assert stop.guardian_stop_run("x")[1]["how"] == "written"
     server = FakeServer(monkeypatch, lists=dict(lists, **settings_list(stalled_run_minutes=30)))
     assert stop.guardian_stop_run("x")[1]["how"] == "pass"
@@ -521,3 +524,9 @@ def test_the_audit_detail_of_a_stop_survives_the_redactor_and_the_scrubber_that_
     assert stop.guardian_redact(audit["detail"]) == audit["detail"]
     text = json.dumps(audit["detail"])
     assert stop.guardian_scrub_secrets(text) == text
+
+
+def test_a_stalled_run_limit_under_twelve_minutes_is_raised_to_twelve(monkeypatch):
+    for stored, used in ((3, 12), (11, 12), (12, 12), (15, 15), (40, 40)):
+        FakeServer(monkeypatch, lists=settings_list(stalled_run_minutes=stored))
+        assert stop.guardian_stop_settings()["stalled_run_minutes"] == used, stored

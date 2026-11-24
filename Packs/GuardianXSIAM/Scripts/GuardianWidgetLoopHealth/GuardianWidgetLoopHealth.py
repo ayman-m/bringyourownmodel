@@ -3110,6 +3110,8 @@ GUARDIAN_LOOP_HEALTH_NOT_FOUND_HINT = "item not found"
 #: (`GUARDIAN_HK_STALLED_RUN_MINUTES_KEY`/`GUARDIAN_HK_DEFAULT_STALLED_RUN_MINUTES`).
 GUARDIAN_LOOP_HEALTH_STALLED_MINUTES_KEY = "stalled_run_minutes"
 GUARDIAN_LOOP_HEALTH_DEFAULT_STALLED_MINUTES = 15
+#: The least value of `stalled_run_minutes` (a lower one is raised to this; one turn may run for ten minutes with no heartbeat).
+GUARDIAN_LOOP_HEALTH_MIN_STALLED_MINUTES = 12
 
 #: Max incidents pulled per `/incidents/search` call: the same cap as
 #: `GuardianHousekeeping.guardian_hk_search_active_agent_run_incidents`.
@@ -3273,7 +3275,7 @@ def guardian_widget_loophealth_load_settings():
     value = data.get(GUARDIAN_LOOP_HEALTH_STALLED_MINUTES_KEY)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         return GUARDIAN_LOOP_HEALTH_DEFAULT_STALLED_MINUTES
-    return int(value)
+    return max(int(value), GUARDIAN_LOOP_HEALTH_MIN_STALLED_MINUTES)
 
 
 def guardian_widget_loophealth_load_kill_switch():

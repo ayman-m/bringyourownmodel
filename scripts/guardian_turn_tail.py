@@ -254,7 +254,7 @@ def guardian_turn_install():
     if prior is None:
         prior = int(start["tick"]) if isinstance(start, dict) and guardian_turn_number(start.get("tick")) >= 0 else 0
     seen["passes"] = prior + 1
-    seen["header"] = {"begun_at": begun_at, "pass_limit": held.get("pass_limit")}
+    seen["header"] = {"begun_at": begun_at, "pass_limit": held.get("pass_limit"), "wake": held.get("wake")}  # a wake-up lives as long as its wait
     if isinstance(seen["override"], dict):
         seen["override"]["passes"] = seen["passes"]
     globals()["GUARDIAN_TICK_BEGUN_AT"] = begun_at
@@ -303,7 +303,11 @@ def guardian_turn_guard():
 def guardian_turn_mark(attempt):
     """Write the turn's start mark into the List together with the state it starts from, the heartbeat and the pass count, before
     the model call."""
-    inflight = {"turn": guardian_turn_start_key(), "attempt": attempt, "started_at": guardian_turn_now_iso()}
+    now = guardian_turn_now_iso()
+    earlier = _GUARDIAN_TURN_SEEN["record"].get("inflight") if isinstance(_GUARDIAN_TURN_SEEN["record"], dict) else None
+    # `started_at` is the first start of this turn: it is kept when the attempt count goes up, for the line that ends the session
+    first = earlier.get("started_at") if attempt > 1 and isinstance(earlier, dict) and earlier.get("started_at") else now
+    inflight = {"turn": guardian_turn_start_key(), "attempt": attempt, "started_at": first, "attempt_started_at": now}
     _GUARDIAN_TURN_SEEN["marked"] = guardian_turn_commit(_GUARDIAN_TURN_SEEN["start_state"], inflight=inflight, heartbeat=guardian_turn_now_iso())[0]
 
 
@@ -576,25 +580,85 @@ def guardian_turn_begin_failed(driver, reason, notes):
     return " ".join(notes + ["Guardian session could not begin: {}.".format(reason)])
 
 
+#: The command that ends a wait at its deadline (see GuardianWake), and what the schedule is called in the answer of `check`.
+GUARDIAN_TURN_WAKE_COMMAND = "guardian-wake"
+
+
+def guardian_turn_wait_id(wait):
+    """What names one wait: ``approval:<approval id>`` or ``analyst:<since_epoch>``. The same text is in the command that is scheduled."""
+    if wait.get("kind") == "approval":
+        return "approval:{}".format(wait.get("approval_id"))
+    return "analyst:{}".format(wait.get("since_epoch"))
+
+
+def guardian_turn_wake_minute(deadline_epoch):
+    """The UTC minute of the hour of the moment one minute after the deadline: the minute the wake-up is scheduled for."""
+    import time as _time
+    return _time.gmtime(int(deadline_epoch) + 60).tm_min
+
+
+def guardian_turn_schedule_wake(incident_id, held, state, wait):
+    """Schedule ONE `!guardian-wake` for the minute after the deadline of the wait the pass is about to park on, unless the header says
+    that one was scheduled for this very wait. Returns ``(wake, line)``: `wake` is ``"scheduled"`` or ``"not scheduled: <why>"`` (the
+    answer's key), `line` is the line to show when it could not be scheduled, else ``None``. Never raises: the pass parks whatever
+    happens here, and the hourly sweep ends a wait that nothing else ends."""
+    wait_id = guardian_turn_wait_id(wait)
+    try:
+        earlier = held.get("wake")
+        if isinstance(earlier, dict) and earlier.get("wait") == wait_id:
+            return "scheduled", None
+        minute = guardian_turn_wake_minute(wait["deadline_epoch"])
+        command = "!{} wait={} deadline={} minute={}".format(GUARDIAN_TURN_WAKE_COMMAND, wait_id, wait["deadline_epoch"], minute)
+        result = guardian_execute("scheduleEntry", {"command": command, "cron": "{} * * * *".format(minute), "times": 1})
+        if not result["ok"]:
+            raise ValueError("the server refused it: {}".format(guardian_scrub_secrets(str(result["error"]))[:120]))
+        contents = None
+        for entry in result["data"] or []:
+            if isinstance(entry, dict) and entry.get("Contents") is not None:
+                contents = entry["Contents"]
+        entry_id = contents.get("id") if isinstance(contents, dict) else None
+        if not isinstance(entry_id, str) or not entry_id:
+            raise ValueError("the server's answer holds no entry id")
+        header = {key: held[key] for key in GUARDIAN_LOOPSTATE_HEADER_KEYS if held.get(key) is not None}
+        header["wake"] = {"wait": wait_id, "at": guardian_turn_now_iso(), "entry": entry_id}
+        # a failed header write is tolerated: the next check would schedule a second wake-up for this wait, which does no harm
+        guardian_loopstate_write_fenced(incident_id, guardian_loopstate_pack(state, header), held.get("token"))
+        return "scheduled", None
+    except Exception as ex:
+        why = guardian_scrub_secrets(str(ex))[:160]
+        return "not scheduled: {}".format(why), ("Guardian: this wait could not be scheduled to end at its deadline ({}); the hourly housekeeping "
+                                                 "sweep ends it.".format(why))
+
+
 def guardian_turn_check(incident_id):
     """`session_action=check`: has the wait that the session parked on been resolved while the playbook was getting to its manual
     task? Writes `Guardian.Wait {resolved: yes|no, kind, why}`. `no` only when the session is owned, running and waiting, before its
     deadline, the approval is still pending in the ledger (read fresh) and nothing in the inbox needs it to run (no unseen
     `stop` or `wake`, no chat for a question, no queued chat message of the older kind). Anything else, and any failure, is `yes`: a
-    session that is parked must never hang."""
+    session that is parked must never hang.
+
+    When the answer is `no` (the pass is about to park) one `!guardian-wake` is scheduled for the minute after the wait's deadline, so
+    that a wait nobody answers ends within about a minute of its limit: `Guardian.Wait.wake` says `scheduled`, or `not scheduled: <why>`
+    with one line in the War Room (the hourly sweep then ends the wait). Nothing here fails the task or raises."""
     answer = {"resolved": "yes", "kind": None, "why": "the check could not be made"}
+    view = {}
     try:
-        answer = guardian_turn_check_answer(incident_id)
+        answer = guardian_turn_check_answer(incident_id, view)
     except Exception as ex:
         answer = {"resolved": "yes", "kind": None, "why": "the check failed: {}".format(guardian_scrub_secrets(str(ex))[:120])}
+    line = None
+    if answer.get("resolved") == "no" and view.get("wait"):
+        answer["wake"], line = guardian_turn_schedule_wake(incident_id, view["record"], view["state"], view["wait"])
     try:
         _GUARDIAN_TURN_TICK_WRITE("Wait", answer)
     except Exception as ex:
         demisto.error("GuardianReasoningTurn: could not write Guardian.Wait: {}".format(ex))
+    if line:
+        return_results(CommandResults(readable_output=line, ignore_auto_extract=True))
     return answer
 
 
-def guardian_turn_check_answer(incident_id):
+def guardian_turn_check_answer(incident_id, view=None):
     record, state, _read_ok = guardian_loopstate_read_record(incident_id)  # a read that failed is "no owner": the answer is yes
     held = record or {}
     if not held.get("token") or not isinstance(state, dict):
@@ -620,6 +684,8 @@ def guardian_turn_check_answer(incident_id):
         queued = _GUARDIAN_TURN_TICK_READ(GUARDIAN_LOOP_CONTEXT_KEY + ".pending_user_input")
         if isinstance(queued, list) and queued:
             return {"resolved": "yes", "kind": kind, "why": "an analyst message is waiting"}
+    if isinstance(view, dict):
+        view.update(record=held, state=state, wait=wait)
     return {"resolved": "no", "kind": kind, "why": "still waiting"}
 
 
@@ -788,7 +854,7 @@ def guardian_turn_end_in_error(text, reason, turns_run, started, run_id):
     seen = _GUARDIAN_TURN_SEEN
     state = guardian_turn_trip_state(text)
     seen["staged"] = state
-    seen["stored"], seen["store_bytes"] = guardian_turn_commit(state)
+    seen["stored"], seen["store_bytes"] = guardian_turn_commit(state, heartbeat=guardian_turn_now_iso())  # a pass like any other: it moves the heartbeat
     seen["persisted"] = True
     fields = {"run_id": run_id, "status": "error", "turns_run": turns_run, "continue": False, "reason": reason,
               "elapsed_seconds": int(_time.time() - started), "state_source": seen["source"], "list_saved": seen["stored"], "list_bytes": 0}

@@ -68,3 +68,8 @@ def test_documents_the_approvals_ledger_and_trace_commands_for_a_server_without_
     text = help_cmd.guardian_help_text()
     assert "!guardian-approvals [all=true]" in text and "approval id that `!guardian-approve` and `!guardian-deny` need" in text
     assert "!guardian-ledger" in text and "!guardian-trace" in text and "held to 30,000 bytes" in text
+
+
+def test_documents_the_wake_command_as_one_the_script_schedules_and_the_operator_does_not_run():
+    text = help_cmd.guardian_help_text()
+    assert "!guardian-wake wait=<wait id> deadline=<epoch> minute=<M>" in text and "You do not run this one" in text and "backstop" in text

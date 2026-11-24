@@ -1508,3 +1508,29 @@ def test_the_report_note_switch_must_be_in_the_settings(tenant):
     tenant.lists["guardian_settings"] = json.dumps(data)
     row = by_name(run({})[0])["Settings, policy and approvals"]
     assert row["status"] == "FAIL" and "report_note_enabled" in row["detail"]
+
+
+@pytest.mark.parametrize("stored", [3, 11, 11.5])
+def test_a_stored_stalled_run_limit_under_twelve_is_a_warn_that_says_it_is_raised(tenant, stored):
+    _settings_with(tenant, stalled_run_minutes=stored)
+    row = by_name(run({})[0])["Stalled run minutes"]
+    assert row["status"] == "WARN" and row["problem"] == "stalled_run_minutes_low"
+    assert row["detail"] == "stalled_run_minutes is {}: raised to 12: one turn may run for ten minutes".format(stored)
+    make_problem_keys_known([row])
+    assert "stalled_run_minutes_low" in hc.GUARDIAN_HC_PROBLEMS and "12" in hc.GUARDIAN_HC_PROBLEMS["stalled_run_minutes_low"][1]
+
+
+@pytest.mark.parametrize("stored", [12, 15, 60, 0, -1, "soon", True, None])
+def test_a_stalled_run_limit_of_twelve_or_more_or_an_unusable_one_is_no_warn(tenant, stored):
+    _settings_with(tenant, stalled_run_minutes=stored)
+    assert "Stalled run minutes" not in by_name(run({})[0])
+
+
+def test_the_subagent_time_budget_must_be_in_the_settings(tenant):
+    assert "subagent_time_budget_seconds" in hc.GUARDIAN_HC_SETTINGS_KEYS
+    data = json.loads(tenant.lists["guardian_settings"])
+    assert data["subagent_time_budget_seconds"] == 240 and "_comment_subagent_time_budget_seconds" in data
+    del data["subagent_time_budget_seconds"]
+    tenant.lists["guardian_settings"] = json.dumps(data)
+    row = by_name(run({})[0])["Settings, policy and approvals"]
+    assert row["status"] == "FAIL" and "subagent_time_budget_seconds" in row["detail"]

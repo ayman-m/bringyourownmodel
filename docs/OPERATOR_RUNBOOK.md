@@ -321,20 +321,30 @@ button and the reasoning script tell you when a session has ended.
 conclusion. A question to the analyst waits `awaiting_minutes` (30), then the model goes on with its own judgement. Both are counted in
 time, not in turns. Under the `loop` driver the pass that ends waiting parks on a manual task tagged `guardian-wait`. Approving,
 denying, replying (`!guardian-chat`) and `!guardian-stop` complete that task, and the next pass reads what happened
-(`!guardian-approve` and `!guardian-deny` complete it themselves, for the incident the approval belongs to). A resolution can land
+(`!guardian-approve` and `!guardian-deny` complete it themselves, for the incident the approval belongs to). A wait that nobody answers ends itself within about a minute of its limit: when the pass is about to park, it schedules one `!guardian-wake` for the minute after the wait's deadline (the War Room shows one scheduling entry per wait; the command returns nothing unless that wait is still the one the session is parked on, then completes the wait task and says so in one line, and a pass that cannot schedule it says so once). The pass that runs next finds the deadline passed and does what it always did. A resolution can land
 a moment before the task becomes active, so it is tried up to four times, three seconds apart. If it is still missed (or the
 event itself had not landed yet when the pass checked), the hourly `GuardianHousekeeping` sweep completes the wait of any session whose
 approval is resolved, whose wait has passed its deadline, or whose inbox holds a `stop` event (or, for a question, a chat message) that
-the session has not applied: **a session under the `loop` driver can therefore wait up to one hour longer than its limit.** The kill
+the session has not applied: **the sweep is the backstop for a wait whose wake-up was not scheduled or did not run: such a session can wait up to one hour longer than its limit.** The kill
 switch does not complete the task: a session that is parked sees the kill switch when it is next woken. A session under the `scheduled` driver polls
 for itself and needs none of this.
+
+**Time limits.** One turn has ten minutes (600 seconds) under either driver: the automations that can run longer than the server's default of
+about three minutes carry an explicit limit of 600 seconds (the reasoning script, the report, the summary, the sweep, the health check, the
+model probe, the sub-agent dispatch and the evaluation and capture scripts; the list is pinned by a test, and a new automation that calls a model is added
+to it). Only the limit of the automation that is started first counts: a script that runs another with `executeCommand` does not give it its own. Under the
+loop driver a turn that is stopped at the limit is run once more by the turn's own guard, and when it is stopped twice the session ends in error.
+Under the scheduled driver a run has the same ten minutes; when a run is stopped at the limit its chain ends, the session's playbook publishes the
+session as error when it is still attached, and otherwise the hourly sweep closes it as stalled. Because a turn may run for ten minutes with no heartbeat, a
+`stalled_run_minutes` under 12 is raised to 12 (the health check warns for a stored value under 12). A sub-agent dispatch keeps inside
+`subagent_time_budget_seconds` (240 by default, held between 30 and 480) so that it cannot use the whole turn.
 
 **Stopping a session.** `!guardian-stop reason="..."` in the incident's War Room stops the session of that incident: it ends at its next
 pass with status `stopped` and a reason that gives why and, when the platform gives the name of the user who ran the command, who. An
 approval that is still pending is expired, and one that a person approved but that was never run is marked as not run. Every stop is
 recorded as an audit row. A session that is closed from outside (by `!guardian-stop` writing the final state, or by the hourly sweep) also
 has everything in its inbox marked as applied, so a message sent while it was dead does not re-open it later; a message sent after the close
-does. A session that has already ended is left as it is. If the session's heartbeat is missing or older than `stalled_run_minutes` (15) no pass can be running,
+does. A session that has already ended is left as it is. If the session's heartbeat is missing or older than `stalled_run_minutes` (15; a lower value is raised to 12) no pass can be running,
 and the command writes the final `stopped` state itself. A stopped session can be continued with `Guardian Resume Session`. (The kill
 switch, section 5, stops every session; a session that is parked on a wait halts when it is woken.)
 

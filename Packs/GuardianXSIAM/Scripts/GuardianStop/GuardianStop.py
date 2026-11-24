@@ -3022,6 +3022,8 @@ GUARDIAN_STOP_FINAL_STATUSES = ("done", "stopped", "error")
 GUARDIAN_STOP_SETTINGS_LIST_NAME = "guardian_settings"
 GUARDIAN_STOP_APPROVALS_LEDGER_LIST_NAME = "guardian_approvals_ledger"
 GUARDIAN_STOP_DEFAULT_STALLED_RUN_MINUTES = 15
+#: The least `stalled_run_minutes` is allowed: one turn may run for ten minutes with no heartbeat, so a lower value is raised to this.
+GUARDIAN_STOP_MIN_STALLED_RUN_MINUTES = 12
 #: How many applied inbox event ids a session keeps (the tick's own limit).
 GUARDIAN_STOP_SEEN_MAX = 500
 GUARDIAN_STOP_REASON_MAX_CHARS = 300
@@ -3077,7 +3079,7 @@ def guardian_stop_settings():
     if isinstance(data, dict):
         minutes = data.get("stalled_run_minutes")
         if isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes > 0:
-            settings["stalled_run_minutes"] = minutes
+            settings["stalled_run_minutes"] = max(minutes, GUARDIAN_STOP_MIN_STALLED_RUN_MINUTES)
         settings["incident_fields_enabled"] = data.get("incident_fields_enabled") is not False
     return settings
 

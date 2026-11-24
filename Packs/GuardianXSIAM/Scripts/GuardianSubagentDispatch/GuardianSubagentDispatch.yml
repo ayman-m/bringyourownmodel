@@ -51,9 +51,17 @@ outputs:
   type: Number
 - contextPath: Guardian.SubagentResult.bounded_exit
   description: >-
-    True if the iteration budget ran out before the specialist gave a final answer, so a final turn was forced
-    to produce the summary.
+    True if the run did not end with the specialist's own final answer, so a final turn was forced to produce the
+    summary; bounded_reason says why.
   type: Boolean
+- contextPath: Guardian.SubagentResult.bounded_reason
+  description: >-
+    Why the run was bounded: iterations (the iteration budget ran out), time (the time budget of subagent_time_budget_seconds was spent),
+    content_filter or empty (the model's turn had nothing to say), or none (the specialist gave its final answer in time).
+  type: String
+- contextPath: Guardian.SubagentResult.seconds
+  description: How many seconds the dispatch took, from its start to its summary.
+  type: Number
 - contextPath: Guardian.SubagentResult.tool_calls
   description: >-
     A short log of every tool call the run made or refused (tool_name, status, ok). Raw tool results are not
@@ -62,7 +70,7 @@ outputs:
 script: '-'
 system: false
 tags: []
-timeout: '0'
+timeout: 600ns
 type: python
 subtype: python3
 dockerimage: demisto/python3:3.11.10.116949

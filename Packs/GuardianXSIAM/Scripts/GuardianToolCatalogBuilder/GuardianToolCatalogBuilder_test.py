@@ -1033,3 +1033,25 @@ def test_build_tool_catalog_never_exposes_guardian_stop(monkeypatch):
     assert result["ok"] is True
     assert result["data"]["catalog"] == []
     assert result["data"]["excluded_by_operator_boundary"] == ["guardian-stop"]
+
+
+SCHEDULING_COMMANDS = ["scheduleEntry", "ScheduleCommand", "stopScheduleEntry"]
+
+
+def test_build_tool_catalog_never_offers_the_scheduling_commands_even_when_allowlisted(monkeypatch):
+    """A scheduled command runs later, outside the bridge: the shipped denylist keeps
+    all three out of the catalogue even when an operator's runtime allowlist names them."""
+    commands = [_command(name) for name in SCHEDULING_COMMANDS]
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"BrandA": commands + [IP_COMMAND]}))
+    _install_default_lists(
+        monkeypatch,
+        allowlist={"_comment": "x", "commands": SCHEDULING_COMMANDS + ["ip"]},
+        denylist=_shipped_list_payload("guardian_tool_denylist"),
+    )
+
+    result = tcb.guardian_build_tool_catalog()
+
+    assert result["ok"] is True
+    names = {fn["function"]["name"] for fn in result["data"]["catalog"]}
+    assert names == {"ip"}
+    assert set(SCHEDULING_COMMANDS) <= set(result["data"]["excluded_by_denylist"])

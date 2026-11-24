@@ -3009,7 +3009,9 @@ def guardian_inbox_results(event, readable):
 GUARDIAN_LOOPSTATE_PREFIX = "guardian_loopstate_"
 GUARDIAN_LOOPSTATE_VERSION = 1
 GUARDIAN_LOOPSTATE_NOT_FOUND_HINT = "item not found"
-GUARDIAN_LOOPSTATE_HEADER_KEYS = ("token", "driver", "begun_at", "heartbeat", "passes", "pass_limit", "inflight", "status", "session_id", "tick")
+#: `wake` is the record of the wake-up that was scheduled for the wait the session is parked on: ``{wait, at, entry}``. It lives only while the
+#: record says the session is waiting (see `guardian_loopstate_pack`).
+GUARDIAN_LOOPSTATE_HEADER_KEYS = ("token", "driver", "begun_at", "heartbeat", "passes", "pass_limit", "inflight", "status", "session_id", "tick", "wake")
 
 
 def guardian_loopstate_name(incident_id):
@@ -3052,6 +3054,8 @@ def guardian_loopstate_pack(state, header=None):
         waiting = _guardian_loopstate_waiting(state)
         if waiting:
             record["waiting"] = waiting
+    if "waiting" not in record:
+        record.pop("wake", None)  # a wake-up belongs to one wait: a session that is not waiting has none
     return json.dumps(record, separators=(",", ":"))
 
 
@@ -3258,7 +3262,7 @@ GUARDIAN_HC_MODEL_CALL_RESERVE_SECONDS = 10
 #: The routing table of the pack (its skills must exist) and the settings keys every shipped `guardian_settings` has.
 GUARDIAN_HC_ROUTES_LIST = "guardian_incident_routes"
 GUARDIAN_HC_SETTINGS_KEYS = ("model_tier", "max_repeats", "approval_sla_minutes", "audit_retention_days", "job_guard_max_consecutive_failures",
-                             "session_driver", "awaiting_minutes", "report_note_enabled")
+                             "session_driver", "awaiting_minutes", "report_note_enabled", "subagent_time_budget_seconds")
 #: The values `guardian_settings.session_driver` may take.
 GUARDIAN_HC_SESSION_DRIVERS = ("loop", "scheduled")
 
@@ -3319,7 +3323,7 @@ GUARDIAN_HC_SCRIPTS = (
     "GuardianToolRegistryRefresh", "GuardianTriageApply", "GuardianTriageResult", "GuardianWidgetApprovalsQueue",
     "GuardianWidgetCost", "GuardianWidgetEventFeed", "GuardianWidgetLoopHealth", "GuardianWidgetToolLedger",
     "guardian-approvals", "guardian-approve", "guardian-chat", "guardian-compact", "guardian-cost", "guardian-deny", "guardian-help",
-    "guardian-killswitch", "guardian-ledger", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-stop", "guardian-tools", "guardian-trace"
+    "guardian-killswitch", "guardian-ledger", "guardian-model", "guardian-plan", "guardian-probe-model", "guardian-stop", "guardian-tools", "guardian-trace", "guardian-wake"
 )
 
 GUARDIAN_HC_PLAYBOOKS = (
@@ -3495,6 +3499,10 @@ GUARDIAN_HC_PROBLEMS = {
         "guardian_settings.session_driver is neither loop nor scheduled, so Guardian uses the loop driver.",
         "Set session_driver to loop (a session runs as passes of the playbook Guardian Session Turn) or to scheduled (the reasoning script "
         "schedules its own follow-up turns) in the pack's guardian_settings file and upload the List again."),
+    "stalled_run_minutes_low": (
+        "guardian_settings.stalled_run_minutes is under 12. Every script that reads it raises the value to 12, because one turn may run for "
+        "ten minutes and no heartbeat moves during it, so a lower value would close a session that is still working.",
+        "Set stalled_run_minutes to 12 or more (the pack ships 15) in the pack's guardian_settings file and upload the List again."),
     "incident_fields_off": (
         "guardian_settings.incident_fields_enabled is false, so Guardian writes no run status and no heartbeat to the incident: the hourly "
         "watchdog finds sessions by the run status field, so it finds none, and the run status field and the heartbeat are not there for "
@@ -3992,6 +4000,20 @@ def guardian_hc_run_status_fields_result(section, settings):
                                                                       "the hourly watchdog finds sessions by them")]
 
 
+#: The least `stalled_run_minutes` the scripts that read it use: one turn may run for ten minutes, during which no heartbeat moves.
+GUARDIAN_HC_MIN_STALLED_RUN_MINUTES = 12
+
+
+def guardian_hc_stalled_minutes_result(section, settings):
+    """A WARN for a stored `stalled_run_minutes` under the least the scripts use (they raise it); nothing otherwise."""
+    minutes = settings.get("stalled_run_minutes")
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 < minutes < GUARDIAN_HC_MIN_STALLED_RUN_MINUTES:
+        return []
+    return [guardian_hc_result(section, "Stalled run minutes", "WARN",
+                               "stalled_run_minutes is {}: raised to {}: one turn may run for ten minutes".format(
+                                   minutes, GUARDIAN_HC_MIN_STALLED_RUN_MINUTES), "stalled_run_minutes_low")]
+
+
 def guardian_hc_audit_size(state):
     """A WARN when the shared audit List is large. Only `GuardianHousekeeping` moves rows out of it, and only rows older than
     `audit_retention_days`: with the Job found enabled (``state["housekeeping_enabled"]``, left by the Jobs check) the cause is that the
@@ -4097,6 +4119,7 @@ def guardian_hc_section_lists(state):
                 driver_text = GUARDIAN_HC_SESSION_DRIVER_TEXT.get(str(driver).strip().lower() if "session_driver" in settings["data"] else None)
                 results.append(guardian_hc_result(section, "Session driver", "PASS", driver_text))
             results += guardian_hc_run_status_fields_result(section, settings["data"])
+            results += guardian_hc_stalled_minutes_result(section, settings["data"])
         return results
     out += guardian_hc_guard(section, "Settings, policy and approvals", settings_policy)
 

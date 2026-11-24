@@ -357,3 +357,9 @@ def test_the_audit_detail_of_a_stop_survives_the_redactor_and_the_scrubber_that_
     assert stop.guardian_redact(audit["detail"]) == audit["detail"]
     text = json.dumps(audit["detail"])
     assert stop.guardian_scrub_secrets(text) == text
+
+
+def test_a_stalled_run_limit_under_twelve_minutes_is_raised_to_twelve(monkeypatch):
+    for stored, used in ((3, 12), (11, 12), (12, 12), (15, 15), (40, 40)):
+        FakeServer(monkeypatch, lists=settings_list(stalled_run_minutes=stored))
+        assert stop.guardian_stop_settings()["stalled_run_minutes"] == used, stored

@@ -71,7 +71,7 @@ MODEL_ERROR_PREFIXES = (MODEL_SELECTION_UNSUPPORTED_PREFIX, "MODEL_NOT_AVAILABLE
 # constant here because GuardianCommon's tier logic is copied into scripts, never integrations.
 DEFAULT_MODEL_TIER = "auto"
 MODEL_TIER_CHOICES = ("auto", "small", "medium", "large")
-# Per-HTTP-call timeout. Kept comfortably under XSOAR 6's ~3-minute scheduled-entry ceiling so
+# Per-HTTP-call timeout. Kept well under the ten minutes (600 seconds) that one reasoning turn has, so
 # a single guardian-llm-chat can never blow the reasoning tick's budget.
 DEFAULT_TIMEOUT = 120
 DEFAULT_RETRIES = 2

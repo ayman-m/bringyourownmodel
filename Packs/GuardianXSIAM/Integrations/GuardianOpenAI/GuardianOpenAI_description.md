@@ -25,7 +25,7 @@ to it. Enable **exactly one** Guardian provider integration at a time.
 - **Extra request body**: a JSON object merged into every request. `{"chat_template_kwargs": {"enable_thinking": false}}` turns thinking off on vLLM and SGLang.
 - **Max output tokens**: a thinking model spends output tokens before the answer, so give it a generous cap.
 - **Tool results**: `native` first; `text` when the turn after a tool call never gets an answer.
-- **Request timeout**: the whole call, retries included (default 200, at most 600). Lower the reasoning effort for a slow model instead of raising it past about three minutes.
+- **Request timeout**: the whole call, retries included (default 200, at most 600). Lower the reasoning effort for a slow model: a reasoning turn has ten minutes (600 seconds) under either driver.
 - **Trust any certificate (not secure)**: tick it when the server's certificate comes from an internal certificate authority. It applies to Test, the chat calls and `!guardian-openai-list-models`, and needs no restart.
 
 Click **Test** to run a 1-token completion. A 401 means the key or the authentication type is wrong, a 403 means no access, a 404 means the Base URL or

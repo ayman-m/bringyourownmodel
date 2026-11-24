@@ -17,7 +17,7 @@ change when you switch to it. Enable **exactly one** Guardian provider integrati
 ### Instance settings
 
 - **Reasoning effort**: GLM-5.3 always thinks; `low`, `high` or `max` set how much. `Not sent` leaves the server default, `max`,
-  which is the slowest. Choose `high` or `low` if reasoning turns come near the platform's scheduled-entry limit (about three minutes).
+  which is the slowest. Choose `high` or `low` if reasoning turns come near the ten minutes (600 seconds) that one turn has under either driver.
 - **Thinking**: leave on `Not sent`. GLM-5.3 and the GLM-5.3 Flash models refuse `disabled`.
 - **Max output tokens**: the thinking counts against it, so give a generous cap or leave it empty.
 - **Request timeout**: the whole call, retries included (default 200, at most 600).

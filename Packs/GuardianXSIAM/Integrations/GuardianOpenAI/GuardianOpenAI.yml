@@ -154,9 +154,8 @@ configuration:
   defaultvalue: '200'
   additionalinfo: >-
     How long one call may take in all, retries and their waits included (default 200 seconds, at most 600). A timeout
-    is not retried. A thinking model can take minutes on a hard turn; a reasoning turn that runs longer than about three
-    minutes can be cut off by the platform's scheduled-entry limit, so lower the reasoning effort instead of raising this
-    for a model that is only slow.
+    is not retried. A thinking model can take minutes on a hard turn; a reasoning turn has ten minutes (600 seconds) under
+    either driver, so lower the reasoning effort instead of raising this for a model that is only slow.
 - display: Trust any certificate (not secure)
   name: insecure
   type: 8

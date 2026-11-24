@@ -4257,7 +4257,7 @@ def test_guardian_stop_is_operator_only_denied_even_when_allowlisted_and_in_neit
         assert "guardian-stop" not in (Path(__file__).resolve().parents[2] / "Lists" / list_file).read_text()
 
 
-@pytest.mark.parametrize("name", ["guardian-approvals", "guardian-ledger", "guardian-trace"])
+@pytest.mark.parametrize("name", ["guardian-approvals", "guardian-ledger", "guardian-trace", "guardian-wake"])
 def test_the_approvals_ledger_and_trace_commands_are_operator_only_denied_even_when_allowlisted(monkeypatch, name):
     assert name in gtb.GUARDIAN_OPERATOR_ONLY_COMMANDS
     audit = _install_gates(monkeypatch, runtime_allowlist={"commands": [name]}, policy={})
@@ -4266,3 +4266,43 @@ def test_the_approvals_ledger_and_trace_commands_are_operator_only_denied_even_w
     assert len(audit["calls"]) == 1
     for list_file in ("list-guardian_tool_allowlist.json", "list-guardian_policy.json"):
         assert name not in (Path(__file__).resolve().parents[2] / "Lists" / list_file).read_text()
+
+
+# Commands that schedule work: refused by the denylist even when an operator's runtime allowlist names them.
+SCHEDULING_COMMANDS = ["scheduleEntry", "ScheduleCommand", "stopScheduleEntry"]
+
+
+@pytest.mark.parametrize("name", SCHEDULING_COMMANDS)
+def test_the_shipped_denylist_refuses_the_scheduling_commands_even_when_allowlisted_and_allowed(monkeypatch, name):
+    shipped = json.loads(_shipped_list_text("guardian_tool_denylist"))
+    assert name in shipped["denied"]
+    audit = _install_gates(
+        monkeypatch, denylist=shipped, runtime_allowlist={"commands": [name]}, policy={name: "allow"}
+    )
+    result = gtb.guardian_tool_bridge_run(name, {})
+    tool_result = result["data"]["tool_result"]
+    assert tool_result["status"] == "denied" and "guardian_tool_denylist" in tool_result["error"]
+    assert len(audit["calls"]) == 1 and audit["calls"][0]["status"] == "denied"
+    allowlist_text = (REPO_ROOT / "Packs" / "Guardian" / "Lists" / "list-guardian_tool_allowlist.json").read_text()
+    assert name not in allowlist_text
+
+
+def test_task_complete_is_not_denied_and_parks_for_approval_when_an_operator_allowlists_it(monkeypatch):
+    """taskComplete is a human-gated capability: the policy tier decides, not the denylist."""
+    shipped_denylist = json.loads(_shipped_list_text("guardian_tool_denylist"))
+    shipped_policy = json.loads(_shipped_list_text("guardian_policy"))
+    assert "taskComplete" not in shipped_denylist["denied"]
+    assert shipped_policy["taskComplete"] == "require_approval"
+    executed = []
+    audit = _install_gates(
+        monkeypatch,
+        denylist=shipped_denylist,
+        runtime_allowlist={"commands": ["taskComplete"]},
+        policy={"taskComplete": "require_approval"},
+        command_handlers={"taskComplete": lambda args: executed.append(args) or _ok_handler("Done")(args)},
+    )
+    result = gtb.guardian_tool_bridge_run("taskComplete", {"id": "5", "incidentId": "1"})
+    tool_result = result["data"]["tool_result"]
+    assert tool_result["status"] == "pending_approval"
+    assert executed == []
+    assert len(audit["calls"]) == 1 and audit["calls"][0]["status"] != "denied"

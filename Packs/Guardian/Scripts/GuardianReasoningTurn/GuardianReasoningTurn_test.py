@@ -55,6 +55,8 @@ class FakeServer:
         self.list_write_fails = list_write_fails
         self.lands_after = lands_after            # writes of Guardian.Loop to ignore before one lands
         self.posted = []
+        self.schedules = []                       # every scheduleEntry the script asked for
+        self.schedule_reply = "ok"                # "ok", "error", "raise" or "no id"
         self.field_writes = []                    # the custom fields each save of the incident wrote, in order
         self.incident_fields = {}
         monkeypatch.setattr(demisto_mock, "executeCommand", self.execute)
@@ -86,6 +88,15 @@ class FakeServer:
                 return [{"Type": 4, "ContentsFormat": "text", "Contents": "Item not found (9)"}]
             self.lists[name] = args["listData"]
             return [{"Type": 1, "ContentsFormat": "text", "Contents": "Done"}]
+        if command == "scheduleEntry":
+            self.schedules.append(dict(args))
+            if self.schedule_reply == "raise":
+                raise RuntimeError("the scheduler fell over")
+            if self.schedule_reply == "error":
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": "scheduling is not available"}]
+            if self.schedule_reply == "no id":
+                return [{"Type": 1, "ContentsFormat": "text", "Contents": "scheduled"}]
+            return [{"Type": 1, "ContentsFormat": "json", "Contents": {"id": "entry-{}@77".format(len(self.schedules))}}]
         if command == "getContext":
             loop = self.committed if self.committed is not None else self.context_loop
             return [{"Type": 1, "ContentsFormat": "json", "Contents": {"context": {"Guardian": {"Loop": loop} if loop is not None else {}}}}]
@@ -581,7 +592,7 @@ def test_a_turn_is_marked_started_before_the_model_call_and_the_mark_is_gone_whe
 
     monkeypatch.setattr(demisto_mock, "executeCommand", spy)
     run_turn(ns, server, monkeypatch, state_of(2))
-    assert marks[0] == {"turn": 1, "attempt": 1, "started_at": marks[0]["started_at"]} and marks[1] is None
+    assert marks[0] == {"turn": 1, "attempt": 1, "started_at": marks[0]["started_at"], "attempt_started_at": marks[0]["started_at"]} and marks[1] is None
     assert "inflight" not in json.loads(server.lists["guardian_loopstate_77"])
 
 
@@ -613,6 +624,53 @@ def test_the_second_unfinished_start_ends_the_session_with_status_error_and_one_
     stored = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
     assert stored["status"] == "error" and "inflight" not in json.loads(server.lists["guardian_loopstate_77"])
     assert [k for k, _ in server.ctx_writes] == ["Guardian.Step", "Guardian.Loop"]
+
+
+def test_the_second_start_of_a_turn_keeps_the_time_of_the_first_in_its_mark(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(2), list_text=with_mark(ns, state_of(2), 2, 1))  # attempt 1 started 07:00:00
+    marks = []
+    original = server.execute
+
+    def spy(command, args):
+        if command == "setList":
+            marks.append(json.loads(args["listData"]).get("inflight"))
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", spy)
+    ns["guardian_tick_now"] = lambda: NOW
+    run_turn(ns, server, monkeypatch, state_of(3))
+    assert marks[0]["attempt"] == 2 and marks[0]["started_at"] == "2026-11-12T07:00:00Z" and marks[0]["attempt_started_at"] == HEARTBEAT
+    # a first start has its own time as both
+    server = FakeServer(monkeypatch, context_loop=state_of(1), list_text=packed(ns, state_of(1)))
+    marks.clear()
+    monkeypatch.setattr(demisto_mock, "executeCommand", spy)
+    original = server.execute
+    run_turn(ns, server, monkeypatch, state_of(2))
+    assert marks[0]["attempt"] == 1 and marks[0]["started_at"] == marks[0]["attempt_started_at"] == HEARTBEAT
+
+
+def test_the_line_that_ends_the_session_shows_the_first_start_and_counts_the_turn_from_one(ns, monkeypatch):
+    # the header's `inflight.turn` counts from 0; the line says "model turn 3" for turn 2, with the first start (not the second attempt's)
+    record = json.loads(packed(ns, state_of(2)))
+    record["inflight"] = {"turn": 2, "attempt": 2, "started_at": "2026-11-12T07:00:00Z", "attempt_started_at": "2026-11-12T07:09:00Z"}
+    server = FakeServer(monkeypatch, context_loop=state_of(2), list_text=json.dumps(record))
+    ns["guardian_reasoning_tick_run"] = lambda a: (_ for _ in ()).throw(AssertionError("no model call may happen"))
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+    ns["main"]()
+    (line,) = [e["HumanReadable"] for e in server.posted if isinstance(e, dict) and "was started 2 times" in str(e.get("HumanReadable"))]
+    assert "model turn 3 was started 2 times and never finished (first start 2026-11-12T07:00:00Z)" in line
+    assert "07:09:00" not in line and "turn 2" not in line
+
+
+def test_the_pass_that_ends_the_session_refreshes_the_heartbeat_of_the_header(ns, monkeypatch):
+    server = FakeServer(monkeypatch, context_loop=state_of(2), list_text=with_mark(ns, state_of(2), 2, 2))
+    ns["guardian_reasoning_tick_run"] = lambda a: (_ for _ in ()).throw(AssertionError("no model call may happen"))
+    ns["guardian_tick_now"] = lambda: NOW
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "p"})
+    before = json.loads(server.lists["guardian_loopstate_77"]).get("heartbeat")
+    ns["main"]()
+    header = json.loads(server.lists["guardian_loopstate_77"])
+    assert header["status"] == "error" and header["heartbeat"] == HEARTBEAT and before != HEARTBEAT
 
 
 def test_the_guard_also_covers_a_first_turn_that_has_no_state_yet(ns, monkeypatch):
@@ -1092,7 +1150,7 @@ def check(ns, monkeypatch, state, token="tok-1", ledger=None, inbox=None, queued
 
 def test_check_says_no_while_an_approval_is_still_pending_before_its_deadline(ns, monkeypatch):
     answer = check(ns, monkeypatch, waiting_state())
-    assert answer == {"resolved": "no", "kind": "approval", "why": "still waiting"}
+    assert answer == {"resolved": "no", "kind": "approval", "why": "still waiting", "wake": "scheduled"}
 
 
 def test_check_says_no_while_a_question_is_still_unanswered_before_its_deadline(ns, monkeypatch):
@@ -2003,3 +2061,109 @@ def test_resume_true_does_not_re_open_a_session_that_was_closed_from_outside_for
     assert stored_status(ns, before, driver) in ("stopped", None)
     after = begin_stored(ns, monkeypatch, driver, dict(closed), [CHAT, inbox_event("c2", "chat", "sent after the close")], "true")
     assert stored_status(ns, after, driver) == "running"
+
+
+# -- check: one wake-up per wait, for the minute after its deadline ---------------------------------------------------------------
+def wake_minute(epoch):
+    import time as _time
+    return _time.gmtime(epoch + 60).tm_min
+
+
+def test_check_schedules_one_wake_up_for_the_minute_after_the_deadline_and_records_it_in_the_header(ns, monkeypatch):
+    state = waiting_state()
+    server = FakeServer(monkeypatch, context_loop=state, list_text=owned(ns, state))
+    server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "pending"}])
+    ns["guardian_tick_now"] = lambda: NOW
+    run_action(ns, monkeypatch, "check")
+    deadline = NOW + 3000
+    minute = wake_minute(deadline)
+    assert server.schedules == [{"command": "!guardian-wake wait=approval:a-1 deadline={} minute={}".format(deadline, minute),
+                                 "cron": "{} * * * *".format(minute), "times": 1}]
+    header = json.loads(server.lists["guardian_loopstate_77"])
+    assert header["wake"] == {"wait": "approval:a-1", "at": HEARTBEAT, "entry": "entry-1@77"} and header["token"] == "tok-1"
+    assert ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])["pending"]["approval_id"] == "a-1"  # the state is untouched
+    assert [v for k, v in server.ctx_writes if k == "Guardian.Wait"][-1]["wake"] == "scheduled"
+    assert not [e for e in server.posted if isinstance(e, dict) and "could not be scheduled" in str(e.get("HumanReadable"))]
+
+
+def test_a_second_check_of_the_same_wait_schedules_nothing_and_a_new_wait_schedules_again(ns, monkeypatch):
+    state = waiting_state()
+    server = FakeServer(monkeypatch, context_loop=state, list_text=owned(ns, state))
+    server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "pending"}, {"approval_id": "a-2", "status": "pending"}])
+    ns["guardian_tick_now"] = lambda: NOW
+    run_action(ns, monkeypatch, "check")
+    run_action(ns, monkeypatch, "check")
+    assert len(server.schedules) == 1 and [v["wake"] for k, v in server.ctx_writes if k == "Guardian.Wait"] == ["scheduled", "scheduled"]
+    other = waiting_state()
+    other["pending"] = {"approval_id": "a-2", "since_epoch": NOW - 30, "deadline_epoch": NOW + 2000}
+    server.lists["guardian_loopstate_77"] = owned(ns, other)  # the session was woken, ran, and parked on another approval: no `wake` in its header
+    run_action(ns, monkeypatch, "check")
+    assert len(server.schedules) == 2 and "wait=approval:a-2 " in server.schedules[1]["command"]
+
+
+def test_a_question_wait_is_named_by_its_start_and_has_its_own_deadline(ns, monkeypatch):
+    state = waiting_state("analyst")
+    server = FakeServer(monkeypatch, context_loop=state, list_text=owned(ns, state))
+    run_action(ns, monkeypatch, "check")
+    assert server.schedules[0]["command"].startswith("!guardian-wake wait=analyst:{} deadline={} ".format(NOW - 60, NOW + 1700))
+    assert json.loads(server.lists["guardian_loopstate_77"])["wake"]["wait"] == "analyst:{}".format(NOW - 60)
+
+
+@pytest.mark.parametrize("deadline, minute", [
+    (1_800_000_000, 1),            # 08:00:00 -> the minute after is 08:01
+    (1_800_000_000 + 59 * 60 + 30, 0),   # 08:59:30 -> 09:00:30: the minute rolls over the hour
+    (1_800_000_000 + 59 * 60, 0),        # 08:59:00 -> 09:00
+    (1_800_000_000 + 58 * 60 + 59, 59),  # 08:58:59 -> 08:59:59: still the 59th minute
+    (1_800_000_000 + 15 * 3600 + 59 * 60 + 30, 0),   # 23:59:30 -> 00:00:30 of the next day
+    (1_800_000_000 + 37 * 60 + 10, 38),
+])
+def test_the_cron_minute_is_the_utc_minute_of_the_deadline_plus_a_minute(ns, deadline, minute):
+    assert ns["guardian_turn_wake_minute"](deadline) == minute
+
+
+@pytest.mark.parametrize("reply", ["error", "raise", "no id"])
+def test_a_schedule_that_fails_parks_anyway_says_so_once_and_leaves_the_wait_to_the_sweep(ns, monkeypatch, reply):
+    state = waiting_state()
+    server = FakeServer(monkeypatch, context_loop=state, list_text=owned(ns, state))
+    server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "pending"}])
+    server.schedule_reply = reply
+    before = server.lists["guardian_loopstate_77"]
+    run_action(ns, monkeypatch, "check")
+    answer = [v for k, v in server.ctx_writes if k == "Guardian.Wait"][-1]
+    assert answer["resolved"] == "no" and answer["wake"].startswith("not scheduled: ")
+    lines = [str(e.get("HumanReadable")) for e in server.posted if isinstance(e, dict) and "could not be scheduled" in str(e.get("HumanReadable"))]
+    assert len(lines) == 1 and "hourly housekeeping sweep ends it" in lines[0]
+    assert [e for e in server.posted if isinstance(e, dict) and e.get("IgnoreAutoExtract")] and server.lists["guardian_loopstate_77"] == before
+
+
+def test_a_header_write_that_fails_does_not_stop_the_pass_from_parking(ns, monkeypatch):
+    state = waiting_state()
+    server = FakeServer(monkeypatch, context_loop=state, list_text=owned(ns, state))
+    server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "pending"}])
+    original = server.execute
+
+    def refusing(command, args):
+        if command == "setList" and args.get("listName") == "guardian_loopstate_77":
+            return [{"Type": 4, "ContentsFormat": "text", "Contents": "disk full"}]
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", refusing)
+    run_action(ns, monkeypatch, "check")
+    answer = [v for k, v in server.ctx_writes if k == "Guardian.Wait"][-1]
+    assert answer["resolved"] == "no" and answer["wake"] == "scheduled" and len(server.schedules) == 1
+
+
+def test_no_wake_up_is_scheduled_when_the_check_says_yes(ns, monkeypatch):
+    for state in (waiting_state(), ):
+        server = FakeServer(monkeypatch, context_loop=state, list_text=owned(ns, state))
+        server.lists["guardian_approvals_ledger"] = json.dumps([{"approval_id": "a-1", "status": "approved"}])
+        run_action(ns, monkeypatch, "check")
+        assert server.schedules == [] and "wake" not in [v for k, v in server.ctx_writes if k == "Guardian.Wait"][-1]
+
+
+def test_a_wake_up_lives_as_long_as_its_wait_in_the_header(ns, monkeypatch):
+    waiting = waiting_state()
+    kept = json.loads(ns["guardian_loopstate_pack"](waiting, {"token": "t", "wake": {"wait": "approval:a-1", "at": "x", "entry": "e"}}))
+    assert kept["wake"]["wait"] == "approval:a-1"
+    ended = json.loads(ns["guardian_loopstate_pack"](state_of(4), {"token": "t", "wake": {"wait": "approval:a-1", "at": "x", "entry": "e"}}))
+    assert "wake" not in ended and "wake" in ns["GUARDIAN_LOOPSTATE_HEADER_KEYS"]

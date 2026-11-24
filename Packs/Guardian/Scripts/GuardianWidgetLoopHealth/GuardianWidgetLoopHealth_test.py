@@ -408,3 +408,9 @@ def test_main_end_to_end(monkeypatch):
     metrics = {row["Metric"]: row["Value"] for row in displayed["data"]}
     assert metrics["running"] == 1
     assert metrics["kill_switch"] == "OFF"
+
+
+def test_load_settings_raises_a_value_under_twelve_to_twelve(monkeypatch):
+    for stored, used in ((3, 12), (11, 12), (12, 12), (45, 45)):
+        monkeypatch.setattr(gwlh.demisto, "executeCommand", lambda c, a, stored=stored: _entries(json.dumps({"stalled_run_minutes": stored})))
+        assert gwlh.guardian_widget_loophealth_load_settings() == used, stored

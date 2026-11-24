@@ -3122,6 +3122,8 @@ GUARDIAN_HK_AWAITING_MINUTES_KEY = "awaiting_minutes"
 GUARDIAN_HK_DEFAULT_APPROVAL_SLA_MINUTES = 60
 GUARDIAN_HK_DEFAULT_AUDIT_RETENTION_DAYS = 30
 GUARDIAN_HK_DEFAULT_STALLED_RUN_MINUTES = 15
+#: The least `stalled_run_minutes` is allowed: a lower value is raised to this (see the `_comment` of the setting).
+GUARDIAN_HK_MIN_STALLED_RUN_MINUTES = 12
 GUARDIAN_HK_DEFAULT_AWAITING_MINUTES = 30
 
 #: The actor/tag this script's own audit rows and War Room notes carry.
@@ -3250,9 +3252,10 @@ def guardian_hk_load_settings():
         "audit_retention_days": _positive_int(
             data.get(GUARDIAN_HK_AUDIT_RETENTION_KEY), GUARDIAN_HK_DEFAULT_AUDIT_RETENTION_DAYS
         ),
-        "stalled_run_minutes": _positive_int(
+        # one turn may run for ten minutes with no heartbeat in between, so a smaller value would close a session that is working
+        "stalled_run_minutes": max(_positive_int(
             data.get(GUARDIAN_HK_STALLED_RUN_MINUTES_KEY), GUARDIAN_HK_DEFAULT_STALLED_RUN_MINUTES
-        ),
+        ), GUARDIAN_HK_MIN_STALLED_RUN_MINUTES),
         "awaiting_minutes": _positive_int(
             data.get(GUARDIAN_HK_AWAITING_MINUTES_KEY), GUARDIAN_HK_DEFAULT_AWAITING_MINUTES
         ),

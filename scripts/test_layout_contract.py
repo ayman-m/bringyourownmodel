@@ -115,7 +115,7 @@ ISSUE_NAMES = {
 
 
 #: automations only the XSOAR 6 pack has (the Cortex pack does not ship the no-scheduling mode they belong to)
-XSOAR_ONLY = {"GuardianReasoningTurn"}
+XSOAR_ONLY = {"GuardianReasoningTurn", "guardian-wake"}  # the loop driver and the command that ends its waits exist in the XSOAR edition only
 
 
 def test_the_two_editions_have_the_same_layout_scripts_and_tags():

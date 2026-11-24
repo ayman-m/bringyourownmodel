@@ -3036,7 +3036,7 @@ GUARDIAN_HC_MODEL_CALL_RESERVE_SECONDS = 10
 #: The routing table of the pack (its skills must exist) and the settings keys every shipped `guardian_settings` has.
 GUARDIAN_HC_ROUTES_LIST = "guardian_issue_routes"
 GUARDIAN_HC_SETTINGS_KEYS = ("model_tier", "max_repeats", "approval_sla_minutes", "audit_retention_days", "job_guard_max_consecutive_failures",
-                             "awaiting_minutes", "report_note_enabled")
+                             "awaiting_minutes", "report_note_enabled", "subagent_time_budget_seconds")
 
 #: The triage skill the read-only skill check loads, and the same skill the bridge probe asks for.
 GUARDIAN_HC_TRIAGE_SKILL = "cortex_triage"
@@ -3316,6 +3316,10 @@ GUARDIAN_HC_PROBLEMS = {
         "guardian_settings.session_driver is neither loop nor scheduled, so Guardian uses the loop driver.",
         "Set session_driver to loop (a session runs as passes of the playbook Guardian Session Turn) or to scheduled (the reasoning script "
         "schedules its own follow-up turns) in the pack's guardian_settings file and upload the List again."),
+    "stalled_run_minutes_low": (
+        "guardian_settings.stalled_run_minutes is under 12. Every script that reads it raises the value to 12, because one turn may run for "
+        "ten minutes and no heartbeat moves during it, so a lower value would close a session that is still working.",
+        "Set stalled_run_minutes to 12 or more (the pack ships 15) in the pack's guardian_settings file and upload the List again."),
     "incident_fields_off": (
         "guardian_settings.incident_fields_enabled is false, so Guardian writes no run status and no heartbeat to the incident: the hourly "
         "watchdog finds sessions by the run status field, so it finds none, and the run status field and the heartbeat are not there for "
@@ -3868,6 +3872,20 @@ def guardian_hc_run_status_fields_result(section, settings):
                                                                       "the hourly watchdog finds sessions by them")]
 
 
+#: The least `stalled_run_minutes` the scripts that read it use: one turn may run for ten minutes, during which no heartbeat moves.
+GUARDIAN_HC_MIN_STALLED_RUN_MINUTES = 12
+
+
+def guardian_hc_stalled_minutes_result(section, settings):
+    """A WARN for a stored `stalled_run_minutes` under the least the scripts use (they raise it); nothing otherwise."""
+    minutes = settings.get("stalled_run_minutes")
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 < minutes < GUARDIAN_HC_MIN_STALLED_RUN_MINUTES:
+        return []
+    return [guardian_hc_result(section, "Stalled run minutes", "WARN",
+                               "stalled_run_minutes is {}: raised to {}: one turn may run for ten minutes".format(
+                                   minutes, GUARDIAN_HC_MIN_STALLED_RUN_MINUTES), "stalled_run_minutes_low")]
+
+
 def guardian_hc_audit_size(state):
     """A WARN when the shared audit List is large. Only `GuardianHousekeeping` moves rows out of it, and only rows older than
     `audit_retention_days`: with the Job found enabled (``state["housekeeping_enabled"]``, left by the Jobs check) the cause is that the
@@ -3965,6 +3983,7 @@ def guardian_hc_section_lists(state):
         settings = guardian_hc_get_list(state, "guardian_settings")
         if usable("guardian_settings") and isinstance(settings["data"], dict):
             results += guardian_hc_run_status_fields_result(section, settings["data"])
+            results += guardian_hc_stalled_minutes_result(section, settings["data"])
         return results
     out += guardian_hc_guard(section, "Settings, policy and approvals", settings_policy)
 

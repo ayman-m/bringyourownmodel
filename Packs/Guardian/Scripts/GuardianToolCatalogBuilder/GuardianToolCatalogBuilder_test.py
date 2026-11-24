@@ -909,7 +909,7 @@ def test_build_tool_catalog_never_exposes_guardian_stop(monkeypatch):
     assert result["data"]["excluded_by_operator_boundary"] == ["guardian-stop"]
 
 
-@pytest.mark.parametrize("name", ["guardian-approvals", "guardian-ledger", "guardian-trace"])
+@pytest.mark.parametrize("name", ["guardian-approvals", "guardian-ledger", "guardian-trace", "guardian-wake"])
 def test_build_tool_catalog_never_exposes_the_approvals_ledger_and_trace_commands(monkeypatch, name):
     assert name in tcb.GUARDIAN_OPERATOR_ONLY_COMMANDS
     monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"Guardian": [_command(name, description="An operator command.")]}))
@@ -979,3 +979,25 @@ def test_the_run_context_carries_the_counts_of_the_on_box_summary_and_not_its_ex
     on_box = {"total_commands": 4, "brand_count": 1, "allowlisted_present": 2, "not_allowlisted": 2, "brands": [{"brand": "x", "read_examples": ["a"]}]}
     assert tcb.guardian_on_box_counts(on_box) == {"TotalCommands": 4, "BrandCount": 1, "AllowlistedPresent": 2, "NotAllowlisted": 2}
     assert tcb.guardian_on_box_counts(None) is None
+
+
+SCHEDULING_COMMANDS = ["scheduleEntry", "ScheduleCommand", "stopScheduleEntry"]
+
+
+def test_build_tool_catalog_never_offers_the_scheduling_commands_even_when_allowlisted(monkeypatch):
+    """A scheduled command runs later, outside the bridge: the shipped denylist keeps
+    all three out of the catalogue even when an operator's runtime allowlist names them."""
+    commands = [_command(name) for name in SCHEDULING_COMMANDS]
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"BrandA": commands + [IP_COMMAND]}))
+    _install_default_lists(
+        monkeypatch,
+        allowlist={"_comment": "x", "commands": SCHEDULING_COMMANDS + ["ip"]},
+        denylist=_shipped_list_payload("guardian_tool_denylist"),
+    )
+
+    result = tcb.guardian_build_tool_catalog()
+
+    assert result["ok"] is True
+    names = {fn["function"]["name"] for fn in result["data"]["catalog"]}
+    assert names == {"ip"}
+    assert set(SCHEDULING_COMMANDS) <= set(result["data"]["excluded_by_denylist"])

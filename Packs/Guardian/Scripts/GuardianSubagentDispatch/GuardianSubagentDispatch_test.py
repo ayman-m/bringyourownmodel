@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import GuardianSubagentDispatch as gsd
 
 
@@ -520,7 +522,7 @@ def test_subagent_turn_charges_cost_ledger(monkeypatch):
     assert charge["model"] == "gemini-2.5-flash"
     # The dispatch result surfaces the accumulated cost (canned $0.0012/345tok).
     assert result["data"]["cost_usd"] == 0.0012
-    assert result["data"]["cost_tokens_total"] == 345
+    assert result["data"]["usage_total"] == 345
     # And the audit row carries the same cost story.
     assert sink["audit_calls"][0]["detail"]["cost_usd"] == 0.0012
 
@@ -538,7 +540,7 @@ def test_subagent_charges_every_turn_including_forced_closing(monkeypatch):
     assert len(sink["llm_calls"]) == 4
     assert len(sink["cost_calls"]) == 4  # one charge per real provider turn
     assert result["data"]["cost_usd"] == round(0.0012 * 4, 6)
-    assert result["data"]["cost_tokens_total"] == 345 * 4
+    assert result["data"]["usage_total"] == 345 * 4
 
 
 def test_subagent_cost_ledger_failure_does_not_break_run(monkeypatch):
@@ -621,3 +623,128 @@ def test_every_subagent_request_stays_within_the_input_budget(monkeypatch):
         tools = _decode(call["tools"]) if call.get("tools") else None
         total = sum(gsd.guardian_estimate_tokens(m) for m in sent) + (gsd.guardian_estimate_tokens(tools) if tools else 0)
         assert total <= budget, total
+
+
+# --- the time budget ---------------------------------------------------------------------------------------------------------
+
+class _Clock(object):
+    """A clock the test moves: every model call and every tool call of the dispatch takes the given number of seconds."""
+    def __init__(self, monkeypatch, model_seconds=0.0, tool_seconds=0.0, budget=240):
+        self.t = 1000.0
+        monkeypatch.setattr(gsd, "guardian_subagent_now", lambda: self.t)
+        monkeypatch.setattr(gsd, "guardian_subagent_time_budget", lambda: budget)
+        call_llm, dispatch = gsd.guardian_subagent_call_llm, gsd.guardian_subagent_dispatch_one_tool_call
+
+        def slow_llm(*args, **kwargs):
+            reply = call_llm(*args, **kwargs)
+            self.t += model_seconds
+            return reply
+
+        def slow_tool(*args, **kwargs):
+            reply = dispatch(*args, **kwargs)
+            self.t += tool_seconds
+            return reply
+
+        monkeypatch.setattr(gsd, "guardian_subagent_call_llm", slow_llm)
+        monkeypatch.setattr(gsd, "guardian_subagent_dispatch_one_tool_call", slow_tool)
+
+
+def _sent_messages(call):
+    """The messages of a model call (an encoded text on the Cortex platform, a list on XSOAR 6)."""
+    messages = call["messages"]
+    return gsd.guardian_arg_decode(messages) if isinstance(messages, str) else messages
+
+
+def _tool_calls(*calls):
+    return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
+        {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}} for cid, name, args in calls]}}]}
+
+
+def test_the_budget_stops_a_third_iteration_and_the_closing_turn_still_runs(monkeypatch):
+    sink = _install(monkeypatch, llm_turns=[_assistant_tool_call("c1", "url", {"url": "a"}), _assistant_tool_call("c2", "url", {"url": "b"}),
+                                            _assistant_final("what I found")])
+    _Clock(monkeypatch, model_seconds=130, budget=240)  # the first iteration ends at 130 s, the second at 260 s: the third never starts
+    data = gsd.guardian_subagent_run("phishing-analyst", "Is it phishing?", 5)["data"]
+    assert data["iterations_used"] == 2 and data["bounded_exit"] is True and data["bounded_reason"] == "time"
+    assert len(sink["llm_calls"]) == 3  # two iterations and the one closing summary
+    closing = sink["llm_calls"][-1]
+    assert closing["tool_choice"] == "none" and "tools" not in closing
+    last = _sent_messages(closing)[-1]["content"]
+    assert "The time for this task is spent." in last and "tool-calling budget" not in last
+    assert data["summary"] == "what I found" and data["seconds"] == 390.0
+
+
+def test_tool_calls_that_were_not_started_are_answered_with_a_note_that_they_were_skipped(monkeypatch):
+    sink = _install(monkeypatch, llm_turns=[_tool_calls(("c1", "url", {"url": "a"}), ("c2", "domain", {"domain": "b"}),
+                                                       ("c3", "url", {"url": "c"}), ("c4", "domain", {"domain": "d"})),
+                                            _assistant_final("partial findings")])
+    _Clock(monkeypatch, tool_seconds=100, budget=150)  # the first two tools start before 150 s, the others after it
+    data = gsd.guardian_subagent_run("phishing-analyst", "x", 3)["data"]
+    assert len(sink["bridge_calls"]) == 2
+    assert [(c["tool_name"], c["status"], c["ok"]) for c in data["tool_calls"]] == [
+        ("url", "ok", True), ("domain", "ok", True), ("url", "skipped", False), ("domain", "skipped", False)]
+    closing_messages = _sent_messages(sink["llm_calls"][-1])
+    answers = {m["tool_call_id"]: m["content"] for m in closing_messages if m["role"] == "tool"}
+    assert sorted(answers) == ["c1", "c2", "c3", "c4"]  # every tool call has its answer, or the provider rejects the next request
+    assert answers["c3"] == answers["c4"] == gsd.GUARDIAN_SUBAGENT_TIME_SKIPPED_NOTE and "time budget" in answers["c3"]
+    assert data["bounded_reason"] == "time" and data["iterations_used"] == 1
+
+
+def test_no_tool_call_starts_once_the_budget_is_spent_even_when_the_model_is_quick(monkeypatch):
+    sink = _install(monkeypatch, llm_turns=[_tool_calls(("c1", "url", {"url": "a"})), _assistant_final("done")])
+    _Clock(monkeypatch, model_seconds=300, budget=240)
+    data = gsd.guardian_subagent_run("phishing-analyst", "x", 3)["data"]
+    assert sink["bridge_calls"] == [] and [c["status"] for c in data["tool_calls"]] == ["skipped"] and data["bounded_reason"] == "time"
+
+
+def test_a_dispatch_that_finishes_in_time_is_unchanged(monkeypatch):
+    sink = _install(monkeypatch, llm_turns=[_assistant_tool_call("c1", "url", {"url": "a"}), _assistant_final("all good")])
+    _Clock(monkeypatch, model_seconds=10, tool_seconds=5, budget=240)
+    data = gsd.guardian_subagent_run("phishing-analyst", "x", 3)["data"]
+    assert data["summary"] == "all good" and data["bounded_exit"] is False and data["bounded_reason"] == "none"
+    assert data["iterations_used"] == 2 and data["seconds"] == 25.0 and len(sink["bridge_calls"]) == 1 and len(sink["llm_calls"]) == 2
+    assert [c["status"] for c in data["tool_calls"]] == ["ok"]
+
+
+def test_the_reason_a_run_was_bounded_is_iterations_content_filter_or_empty(monkeypatch):
+    _Clock(monkeypatch, budget=240)
+    _install(monkeypatch, llm_turns=[_assistant_tool_call("c1", "url", {"url": "a"}), _assistant_final("closing")])
+    data = gsd.guardian_subagent_run("phishing-analyst", "x", 1)["data"]
+    assert (data["bounded_exit"], data["bounded_reason"]) == (True, "iterations")
+    _install(monkeypatch, llm_turns=[{"content_filter": True, "content_filter_detail": {"message": "blocked"}, "usage": {}}, _assistant_final("closing")])
+    data = gsd.guardian_subagent_run("phishing-analyst", "x", 3)["data"]
+    assert (data["bounded_exit"], data["bounded_reason"]) == (True, "content_filter")
+    _install(monkeypatch, llm_turns=[{"choices": []}, _assistant_final("closing")])
+    data = gsd.guardian_subagent_run("phishing-analyst", "x", 3)["data"]
+    assert (data["bounded_exit"], data["bounded_reason"]) == (True, "empty")
+
+
+def test_the_audit_detail_says_why_how_long_and_keeps_its_token_count_through_the_redactor(monkeypatch):
+    sink = _install(monkeypatch, llm_turns=[_assistant_tool_call("c1", "url", {"url": "a"}), _assistant_final("closing")])
+    _Clock(monkeypatch, model_seconds=250, budget=240)
+    gsd.guardian_subagent_run("phishing-analyst", "x", 3)
+    detail = sink["audit_calls"][0]["detail"]
+    assert detail["bounded_reason"] == "time" and detail["seconds"] == 500.0 and detail["usage_total"] == 345 * 2
+    assert "cost_tokens_total" not in detail and gsd.guardian_redact(detail) == detail  # `cost_tokens_total` was masked as `***`
+
+
+@pytest.mark.parametrize("stored, used", [(None, 240), (240, 240), (100, 100), (30, 30), (29, 30), (1, 30), (480, 480), (481, 480), (9999, 480),
+                                          (0, 240), (-5, 240), ("soon", 240), (True, 240), (60.9, 60)])
+def test_the_time_budget_setting_is_held_between_thirty_and_480_seconds(monkeypatch, stored, used):
+    data = {} if stored is None else {"subagent_time_budget_seconds": stored}
+    monkeypatch.setattr(gsd, "guardian_execute", lambda command, args: {"ok": True, "data": [{"Type": 1, "Contents": json.dumps(data)}], "error": None})
+    assert gsd.guardian_subagent_time_budget() == used
+
+
+def test_an_unreadable_settings_list_leaves_the_default_budget(monkeypatch):
+    monkeypatch.setattr(gsd, "guardian_execute", lambda command, args: {"ok": False, "data": None, "error": "boom", "retryable": False})
+    assert gsd.guardian_subagent_time_budget() == gsd.GUARDIAN_SUBAGENT_DEFAULT_TIME_BUDGET_SECONDS == 240
+    monkeypatch.setattr(gsd, "guardian_execute", lambda command, args: (_ for _ in ()).throw(RuntimeError("down")))
+    assert gsd.guardian_subagent_time_budget() == 240
+
+
+def test_the_yml_declares_the_two_new_outputs():
+    import pathlib
+    import yaml
+    outputs = [o["contextPath"] for o in yaml.safe_load(pathlib.Path(gsd.__file__).with_suffix(".yml").read_text())["outputs"]]
+    assert "Guardian.SubagentResult.bounded_reason" in outputs and "Guardian.SubagentResult.seconds" in outputs

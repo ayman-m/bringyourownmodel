@@ -171,7 +171,7 @@ def test_load_settings_honors_overrides(monkeypatch):
                         {
                             "approval_sla_minutes": 30,
                             "audit_retention_days": 7,
-                            "stalled_run_minutes": 5,
+                            "stalled_run_minutes": 20,
                             "awaiting_minutes": 10,
                             "watchdog_policy": {"running": "rearm"},
                         }
@@ -183,7 +183,7 @@ def test_load_settings_honors_overrides(monkeypatch):
     settings = hk.guardian_hk_load_settings()
     assert settings["approval_sla_minutes"] == 30
     assert settings["audit_retention_days"] == 7
-    assert settings["stalled_run_minutes"] == 5
+    assert settings["stalled_run_minutes"] == 20
     assert settings["awaiting_minutes"] == 10
     assert "watchdog_policy" not in settings  # an old key is ignored
 
@@ -1299,3 +1299,11 @@ def test_main_probe_mode_entry_is_posted_with_ignore_auto_extract(monkeypatch):
 
     assert len(hk.RESULTS) == 1
     assert hk.RESULTS[0].to_context()["IgnoreAutoExtract"] is True
+
+
+@pytest.mark.parametrize("stored, used", [(5, 12), (1, 12), (11, 12), (12, 12), (15, 15), (45, 45), (0, 15), ("soon", 15), (None, 15)])
+def test_a_stalled_run_limit_under_twelve_minutes_is_raised_to_twelve(monkeypatch, stored, used):
+    # one turn may run for ten minutes and no heartbeat moves during it: a smaller limit would close a session that is working
+    data = {} if stored is None else {"stalled_run_minutes": stored}
+    _install(monkeypatch, {"getList": _get_list_router({"guardian_settings": json.dumps(data)})})
+    assert hk.guardian_hk_load_settings()["stalled_run_minutes"] == used
