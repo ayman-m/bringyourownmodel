@@ -2,7 +2,7 @@
     "name": "Guardian",
     "description": "The native XSOAR 6 AI incident-investigation agent.",
     "support": "community",
-    "currentVersion": "1.0.7",
+    "currentVersion": "1.1.0",
     "author": "Bring Your Own Model community",
     "url": "https://github.com/ayman-m/bringyourownmodel",
     "email": "",

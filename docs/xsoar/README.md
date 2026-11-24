@@ -13,7 +13,7 @@ Paths below are relative to the unzipped download (`Guardian-XSOAR-v<version>/`)
 | Indicator fields | 10 | `IndicatorFields/` |
 | Lists | 21 | `Lists/` |
 | Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere, GLM), unified YAML | 5 | `Integrations/` |
-| Automations, unified YAML | 87 | `Scripts/` |
+| Automations, unified YAML | 91 | `Scripts/` |
 | Playbooks (eleven of them deprecated `(no scheduling)` copies, kept for one release) | 32 | `Playbooks/` |
 | Layouts (1 incident layout, 1 indicator layout) | 2 | `Layouts/` |
 | Incident types | 2 | `IncidentTypes/` |
