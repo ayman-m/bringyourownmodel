@@ -167,11 +167,11 @@ model catalogue on every run (`guardian_settings.model_tier` is only for a model
 
 ## What's in the pack
 
-`Packs/Guardian` — **3 integrations · 87 automations · 28 playbooks · 21 lists · 17 incident fields · 10 indicator fields · 2 incident
+`Packs/Guardian` — **5 integrations · 87 automations · 32 playbooks · 21 lists · 17 incident fields · 10 indicator fields · 2 incident
 types · 1 indicator type · 6 jobs · 2 layouts · 5 widgets · 1 dashboard · 1 pre-process rule.** The Cortex pack, `Packs/GuardianXSIAM`, is a separately
-maintained copy: **3 integrations · 87 automations · 21 playbooks · 28 lists · 17 issue fields · 10 indicator fields · 2 issue
+maintained copy: **5 integrations · 87 automations · 21 playbooks · 28 lists · 17 issue fields · 10 indicator fields · 2 issue
 types · 1 indicator type · 6 jobs · 2 layouts · 5 widgets · 1 dashboard · 1 native dashboard**, no pre-process rule (see its `DIVERGENCE.md`). The Cortex platform
-package cuts 23 automations, 4 playbooks, the layouts, the Jobs, the indicator type and the indicator fields out of it: 3 integrations · 64 automations · 17 playbooks · 28 lists · 17 issue fields · 2 issue types.
+package cuts 23 automations, 4 playbooks, the layouts, the Jobs, the indicator type and the indicator fields out of it: 5 integrations · 64 automations · 17 playbooks · 28 lists · 17 issue fields · 2 issue types.
 
 - **Reasoning core** — `GuardianReasoningTick` (the loop), `GuardianPromptBuilder`,
   `GuardianToolCatalogBuilder` (native commands → OpenAI tools, priority-ordered + token-budgeted),

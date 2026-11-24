@@ -9,12 +9,12 @@ Paths below are relative to the unzipped download (`Guardian-XSOAR-v<version>/`)
 
 | Content type | Count | Folder inside the pack zip |
 |---|---|---|
-| Incident fields | 15 | `IncidentFields/` |
+| Incident fields | 17 | `IncidentFields/` |
 | Indicator fields | 10 | `IndicatorFields/` |
 | Lists | 21 | `Lists/` |
-| Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere), unified YAML | 4 | `Integrations/` |
-| Automations, unified YAML | 85 | `Scripts/` |
-| Playbooks | 17 | `Playbooks/` |
+| Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere, GLM), unified YAML | 5 | `Integrations/` |
+| Automations, unified YAML | 87 | `Scripts/` |
+| Playbooks (eleven of them deprecated `(no scheduling)` copies, kept for one release) | 32 | `Playbooks/` |
 | Layouts (1 incident layout, 1 indicator layout) | 2 | `Layouts/` |
 | Incident types | 2 | `IncidentTypes/` |
 | Indicator type | 1 | `IndicatorTypes/` |
@@ -221,7 +221,7 @@ The automations and integrations run in Docker images. A server that cannot reac
 
 | Image | Used by |
 |---|---|
-| `demisto/python3:3.11.10.116949` | all 85 automations, and the integrations Guardian Cohere and Guardian OpenAI-Compatible |
+| `demisto/python3:3.11.10.116949` | all 87 automations, and the integrations Guardian Cohere, Guardian OpenAI-Compatible and Guardian GLM |
 | `demisto/crypto:1.0.0.13447173` | the integration Guardian Foundry |
 | `demisto/googleapi-python3:1.0.0.10507473` | the integration Guardian Vertex |
 

@@ -11,10 +11,10 @@ Paths below are relative to the unzipped download (`Guardian-XSIAM-v<version>/`)
 
 | Content type | Count | Folder inside the pack zip | On Cortex XSIAM |
 |---|---|---|---|
-| Issue (incident) fields | 15 | `IncidentFields/` | installed |
+| Issue (incident) fields | 17 | `IncidentFields/` | installed |
 | Indicator fields | 10 | `IndicatorFields/` | installed, used by the SOC Agent indicator layout |
 | Lists | 28 | `Lists/` | installed |
-| Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere), unified YAML | 4 | `Integrations/` | installed |
+| Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere, GLM), unified YAML | 5 | `Integrations/` | installed |
 | Automations, unified YAML | 87 | `Scripts/` | installed |
 | Playbooks | **21** | `Playbooks/` | installed, **then adopted** (below) |
 | Layouts (1 issue layout, 1 indicator layout) | 2 | `Layouts/` | installed |

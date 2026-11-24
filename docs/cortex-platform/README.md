@@ -11,10 +11,10 @@ Paths below are relative to the unzipped download (`Guardian-Cortex-Platform-v<v
 
 | Content type | Count | Folder inside the pack zip | On the Cortex platform |
 |---|---|---|---|
-| Issue (incident) fields | 15 | `IncidentFields/` | installed |
+| Issue (incident) fields | 17 | `IncidentFields/` | installed |
 | Lists | 28 | `Lists/` | installed |
-| Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere), unified YAML | 4 | `Integrations/` | installed |
-| Automations, unified YAML | 63 | `Scripts/` | installed |
+| Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere, GLM), unified YAML | 5 | `Integrations/` | installed |
+| Automations, unified YAML | 64 | `Scripts/` | installed |
 | Playbooks | **17** | `Playbooks/` | installed, **then adopted** (below) |
 | Issue (incident) types | 2 | `IncidentTypes/` | installed (without a layout) |
 | Widgets, dashboard | 5, 1 | `Widgets/`, `Dashboards/` | **in the zip, not installed by the Cortex platform**: use the `!GuardianWidget...` commands |

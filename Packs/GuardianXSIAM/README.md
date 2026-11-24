@@ -62,7 +62,7 @@ swapping which integration instance is enabled.
 
 ## What's in the pack
 
-The folder holds 3 integrations, 86 automations, 21 playbooks, 28 lists, 15 issue fields and 2 issue types. It also holds the content that only some
+The folder holds 5 integrations, 87 automations, 21 playbooks, 28 lists, 17 issue fields and 2 issue types. It also holds the content that only some
 editions install: 2 layouts, 6 Jobs, 1 indicator type with 10 indicator fields (and the automations and playbooks that serve them), 5 widgets and 1 dashboard in
 the XSOAR format (a Cortex tenant does not install these two), and 1 native dashboard (`XSIAMDashboards`). There is no pre-process rule. An edition without layouts and Jobs
 carries fewer automations and playbooks than the counts above.
