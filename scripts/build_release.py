@@ -236,6 +236,20 @@ def shared_task_id_problems(zf: zipfile.ZipFile) -> list[str]:
             for (field, ident), labels in sorted(owners.items()) if len(labels) > 1]
 
 
+def task_key_problems(zf: zipfile.ZipFile) -> list[str]:
+    """One message per task of a playbook of the package whose top-level ``id`` is not its key in ``tasks``. The server keys a running
+    task by that id, so two tasks with the same id overwrite one another in the incident's copy of the playbook."""
+    problems: list[str] = []
+    for n in zf.namelist():
+        if not (n.startswith("Playbooks/") and n.endswith(".yml")):
+            continue
+        body = yaml.safe_load(zf.read(n)) or {}
+        label = str(body.get("name") or body.get("id") or n)
+        problems += [f"playbook '{label}': the task with key {key} has the id {task.get('id')}"
+                     for key, task in (body.get("tasks") or {}).items() if str(task.get("id")) != str(key)]
+    return problems
+
+
 def verify_zip(pack: str, marketplace: str, zip_path: Path, patterns: list[re.Pattern], edition: str | None = None) -> dict[str, int]:
     zf = zipfile.ZipFile(zip_path)
     names = zf.namelist()
@@ -282,6 +296,7 @@ def verify_zip(pack: str, marketplace: str, zip_path: Path, patterns: list[re.Pa
                 problems.append(f"{n}: marketplaces {tags} does not include {marketplace}")
     # 5. no two playbooks share a task id
     problems += shared_task_id_problems(zf)
+    problems += task_key_problems(zf)
     # 6. forbidden text
     for n in names:
         if Path(n).suffix in TEXT_SUFFIXES:

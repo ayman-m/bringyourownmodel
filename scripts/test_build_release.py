@@ -427,6 +427,41 @@ def test_the_verification_of_a_package_fails_on_a_shared_task_id(tmp_path, monke
     assert br.verify_zip("Guardian", "xsoar", _write(tmp_path, files, "ok.zip"), [])["Playbooks"] == 2
 
 
+# --- every task of a playbook has its key as its id ------------------------------
+
+def _linked_playbook(name, tasks):
+    return yaml.safe_dump({"id": name, "name": name, "tasks": tasks})
+
+
+def test_a_task_whose_id_is_not_its_key_is_named_with_both(tmp_path):
+    tasks = {"0": {"id": "0", "nexttasks": {"#none#": ["12"]}}, "12": {"id": "4"}, "13": {"id": "4"}}
+    path = _write(tmp_path, {"Playbooks/playbook-A.yml": _linked_playbook("A", tasks)})
+    assert br.task_key_problems(zipfile.ZipFile(path)) == [
+        "playbook 'A': the task with key 12 has the id 4", "playbook 'A': the task with key 13 has the id 4"]
+
+
+def test_a_task_without_an_id_is_named_too(tmp_path):
+    path = _write(tmp_path, {"Playbooks/playbook-A.yml": _linked_playbook("A", {"0": {"id": "0"}, "1": {}})})
+    assert br.task_key_problems(zipfile.ZipFile(path)) == ["playbook 'A': the task with key 1 has the id None"]
+
+
+def test_playbooks_whose_task_ids_are_their_keys_pass_and_other_files_are_not_read(tmp_path):
+    tasks = {"0": {"id": "0", "nexttasks": {"#none#": ["1"]}}, "1": {"id": "1"}}
+    path = _write(tmp_path, {"Playbooks/playbook-A.yml": _linked_playbook("A", tasks), "Scripts/script-S.yml": _script("S")})
+    assert br.task_key_problems(zipfile.ZipFile(path)) == []
+
+
+def test_the_verification_of_a_package_fails_on_a_task_whose_id_is_not_its_key(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(br, "expected_counts", lambda pack, edition=None: {
+        "Integrations": 0, "Scripts": 0, "Playbooks": 1, "Lists": 0, "Jobs": 0, "Layouts": 0, "IndicatorTypes": 0, "IndicatorFields": 0})
+    bad = {"0": {"id": "0", "taskid": "a", "task": {"id": "a"}, "nexttasks": {"#none#": ["3"]}}, "3": {"id": "4", "taskid": "b", "task": {"id": "b"}}}
+    with pytest.raises(SystemExit):
+        br.verify_zip("Guardian", "xsoar", _write(tmp_path, {"Playbooks/playbook-A.yml": _linked_playbook("A", bad)}), [])
+    assert "playbook 'A': the task with key 3 has the id 4" in capsys.readouterr().err
+    good = {"0": bad["0"], "3": {"id": "3", "taskid": "b", "task": {"id": "b"}}}
+    assert br.verify_zip("Guardian", "xsoar", _write(tmp_path, {"Playbooks/playbook-A.yml": _linked_playbook("A", good)}, "ok.zip"), [])["Playbooks"] == 1
+
+
 def test_the_report_shows_a_path_inside_the_repository_relative_and_one_outside_it_absolute(tmp_path):
     inside = br.ROOT / "release" / "Guardian-X.zip"
     assert br.display_path(inside) == str(Path("release") / "Guardian-X.zip")

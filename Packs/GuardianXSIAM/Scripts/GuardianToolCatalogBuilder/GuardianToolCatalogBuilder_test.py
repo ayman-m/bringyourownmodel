@@ -1055,3 +1055,18 @@ def test_build_tool_catalog_never_offers_the_scheduling_commands_even_when_allow
     names = {fn["function"]["name"] for fn in result["data"]["catalog"]}
     assert names == {"ip"}
     assert set(SCHEDULING_COMMANDS) <= set(result["data"]["excluded_by_denylist"])
+
+
+def test_on_box_numbers_add_up_with_the_denylisted_and_operator_only_commands_as_the_remainder():
+    """The text of !guardian-tools says the commands in neither the allowlist number nor the table are the denylisted and the Guardian
+    operator-only ones: total = on the allowlist and present + left out + those."""
+    supported = {
+        "Brand": [_command("ad-get-user"), _command("ad-search"), _command("demisto-api-delete"), _command("guardian-approve"),
+                  _command("guardian-stop"), _command("ews-get-folder")],
+        "Other": [_command("demisto-api-delete"), _command("whatever")],
+    }
+    summary = tcb.guardian_summarize_on_box(supported, ["ad-get-user"], {"demisto-api-delete"}, set())
+    remainder = {"demisto-api-delete", "guardian-approve", "guardian-stop"}
+    assert summary["total_commands"] == 7
+    assert summary["allowlisted_present"] == 1 and summary["not_allowlisted"] == 3
+    assert summary["total_commands"] - summary["allowlisted_present"] - summary["not_allowlisted"] == len(remainder)

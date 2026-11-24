@@ -120,6 +120,40 @@ def test_no_generated_playbook_shares_a_task_id_with_its_source_or_with_another_
             assert not set(_task_ids(spec)) & set(owner), spec["name"]
 
 
+def test_every_generated_playbook_has_the_key_of_each_task_as_its_id_and_the_ids_are_unique():
+    """The server keys a running task by its top-level id, so a copied task that kept the id of its source overwrote the task that had that
+    id as its key."""
+    generated = {name: _new(name) for name in NEW_NAMES + [RESUME]}
+    generated.update({gp.deprecated_name(n): _deprecated(n) for n in NEW_NAMES})
+    generated.update({gp.deprecated_name(n): _copy(n) for n in COPIED})
+    assert len(generated) == len(NEW_NAMES) + 1 + len(DEPRECATED_NAMES)
+    for name, spec in generated.items():
+        assert [key for key, task in spec["tasks"].items() if task["id"] != key] == [], name
+        ids = [task["id"] for task in spec["tasks"].values()]
+        assert len(ids) == len(set(ids)), name
+        assert gp.key_problems(spec) == [], name
+
+
+def test_the_investigate_playbook_has_its_24_tasks_with_their_keys_as_ids():
+    spec = _new(gp.INVESTIGATE_PLAYBOOK)
+    assert list(spec["tasks"]) == ["0", "1", "2", "3", "4", "5", "6", "7", "38", "39", "42", "40", "41", "13", "12", "14", "16", "17",
+                                   "36", "47", "31", "91", "32", "33"]
+    assert {key: task["id"] for key, task in spec["tasks"].items()} == {key: key for key in spec["tasks"]}
+
+
+def test_a_builder_that_leaves_a_copied_tasks_old_id_or_a_link_to_an_absent_task_is_refused_when_the_playbook_is_finished():
+    spec = _new(gp.INVESTIGATE_PLAYBOOK)
+    spec["tasks"]["12"]["id"] = "4"
+    with pytest.raises(SystemExit) as caught:
+        gp._finish(spec)
+    assert "task key 12 has id 4" in str(caught.value)
+    spec = _new(gp.INVESTIGATE_PLAYBOOK)
+    spec["tasks"]["7"]["nexttasks"] = {"#none#": ["999"]}
+    with pytest.raises(SystemExit) as caught:
+        gp._finish(spec)
+    assert "999" in str(caught.value)
+
+
 def test_the_ids_are_the_same_on_every_run_and_do_not_depend_on_the_folder(root):
     first = {p.name: t for p, t in gp.expected_files().items()}
     second = {p.name: t for p, t in gp.expected_files().items()}

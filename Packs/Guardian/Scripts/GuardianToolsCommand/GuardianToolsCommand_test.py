@@ -311,3 +311,22 @@ def test_run_passes_the_summary_through(monkeypatch):
     _install(monkeypatch, _getlist_ok({"commands": ["ip"]}), catalog_handler)
     result = tools.guardian_tools_run()
     assert result["data"]["on_box"]["not_allowlisted"] == 1
+
+
+def test_render_says_what_the_commands_in_neither_number_are_so_that_the_numbers_add_up():
+    """On a lab 712 commands were installed, 21 on the allowlist and present, 631 in the table: the other 60 are the commands the
+    count leaves out of both (Guardian's own operator-only commands and the denylisted ones), and the text now says so."""
+    data = {"list_name": "guardian_tool_allowlist", "count": 21, "commands": ["ip"],
+            "on_box": {"total_commands": 712, "brand_count": 40, "allowlisted_present": 21, "not_allowlisted": 631, "brands": []}}
+    text = tools.guardian_tools_render(data)
+    assert "712 command(s) on 40 brand(s)" in text and "21 are on the allowlist and present" in text and "**631** are not offered" in text
+    assert "and 60 are not in the table because the agent never gets them" in text
+    assert "operator-only commands" in text and "denylist (21 + 631 + 60 = 712)" in text
+
+
+def test_render_adds_no_clause_for_commands_in_neither_number_when_there_are_none():
+    data = {"list_name": "x", "count": 1, "commands": ["ip"],
+            "on_box": {"total_commands": 5, "brand_count": 1, "allowlisted_present": 1, "not_allowlisted": 4,
+                       "brands": [{"brand": "b", "commands": 4, "read": 4, "write": 0, "unknown": 0, "read_examples": []}]}}
+    text = tools.guardian_tools_render(data)
+    assert "never gets them" not in text and "**4** are not offered to the agent and are in the table below." in text

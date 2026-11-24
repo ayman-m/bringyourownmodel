@@ -408,7 +408,7 @@ tasks:
         }
       }
   '13':
-    id: '3'
+    id: '13'
     taskid: 862bd0af-8035-5868-a567-63712dfab246
     type: regular
     task:
@@ -440,7 +440,7 @@ tasks:
         }
       }
   '12':
-    id: '4'
+    id: '12'
     taskid: f837db4c-c792-5ef0-b0df-00e386e03eca
     type: regular
     task:
@@ -472,7 +472,7 @@ tasks:
         }
       }
   '14':
-    id: '5'
+    id: '14'
     taskid: c94c601a-9c3c-54d4-83fe-868c07b5a7ff
     type: playbook
     task:
@@ -554,7 +554,7 @@ tasks:
         }
       }
   '17':
-    id: '6'
+    id: '17'
     taskid: 2ccab76a-7f13-5d5d-ae45-83598583e12a
     type: regular
     task:

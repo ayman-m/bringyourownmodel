@@ -49,3 +49,22 @@ def test_the_taskid_of_every_task_equals_its_inner_task_id():
     different = [(name, key) for name, spec in _playbooks().items() for key, task in spec["tasks"].items()
                  if task["taskid"] != task["task"]["id"]]
     assert different == []
+
+
+def test_the_id_of_every_task_is_its_key_and_is_unique_within_its_playbook():
+    """The server keys a running task by its top-level id: a task whose id is another task's key overwrites it in the incident's copy."""
+    different = [(name, key, task.get("id")) for name, spec in _playbooks().items() for key, task in spec["tasks"].items()
+                 if str(task.get("id")) != str(key)]
+    assert different == []
+    for name, spec in _playbooks().items():
+        ids = [str(task.get("id")) for task in spec["tasks"].values()]
+        assert len(ids) == len(set(ids)), name
+
+
+def test_the_start_task_and_every_next_task_of_every_playbook_is_a_key_of_it():
+    for name, spec in _playbooks().items():
+        keys = {str(key) for key in spec["tasks"]}
+        assert str(spec["starttaskid"]) in keys, name
+        absent = [(key, target) for key, task in spec["tasks"].items() for targets in (task.get("nexttasks") or {}).values()
+                  for target in targets if str(target) not in keys]
+        assert absent == [], name

@@ -305,7 +305,25 @@ def _inputs(keys, defaults: dict | None = None) -> list:
              "description": INPUT_DESCRIPTIONS[name], "playbookInputQuery": None} for name in keys]
 
 
+def key_problems(spec: dict) -> list:
+    """What is wrong with the top-level ``id`` of the tasks of ``spec``: the server keys a running task by that id, so it must be
+    the task's key in ``tasks``, which makes the ids unique. A task copied from another playbook and given a new key keeps the old
+    id unless the builder sets it, and two tasks then overwrite one another in the incident's copy."""
+    problems = ["%s: task key %s has id %s" % (spec["name"], key, task.get("id")) for key, task in spec["tasks"].items()
+                if str(task.get("id")) != str(key)]
+    targets = [str(target) for task in spec["tasks"].values() for targets in (task.get("nexttasks") or {}).values() for target in targets]
+    problems += ["%s: a next task is %s, which is not a key" % (spec["name"], target) for target in targets if target not in
+                 {str(key) for key in spec["tasks"]}]
+    if str(spec.get("starttaskid")) not in {str(key) for key in spec["tasks"]}:
+        problems.append("%s: the start task %s is not a key" % (spec["name"], spec.get("starttaskid")))
+    return problems
+
+
 def _finish(spec: dict) -> dict:
+    problems = key_problems(spec)
+    if problems:
+        raise SystemExit("error: a generated playbook has tasks whose id is not their key, or links to a task that is absent: "
+                         + "; ".join(problems))
     _layout(spec)
     own_ids(spec)
     return spec
@@ -537,6 +555,9 @@ def build_investigate_playbook(defaults: dict, converted: dict, name: str = INVE
         "32": _task_of(parent, "32"),
         "33": _task_of(parent, "33"),
     }
+    # A copied task keeps the id it had in its source playbook, and several of them are given a new key: the id of every task is its key.
+    for key, task in tasks.items():
+        task["id"] = key
     # The arguments of every copied task are the original's. Where a description speaks of the triage that this playbook does not run,
     # it says what the task does here instead; the session's earlier state is cleared with its step, as the first release of this
     # playbook did.

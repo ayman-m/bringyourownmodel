@@ -3452,15 +3452,21 @@ def guardian_tools_render_on_box(on_box):
     commands are left out (read / write / unclear) and a few read-only examples. Pure."""
     if not isinstance(on_box, dict):
         return []
+    total, present, left_out = (on_box.get(key) or 0 for key in ("total_commands", "allowlisted_present", "not_allowlisted"))
+    # Every installed name is on the allowlist and present, or left out (the table below), or one of the names the count leaves
+    # out of both: Guardian's own operator-only commands and the denylisted ones, which the agent never gets.
+    never_offered = max(total - present - left_out, 0)
     lines = [
         "",
         "### On this server but not allowlisted",
         "",
-        "{} command(s) on {} brand(s) are installed; {} of them are on the allowlist and present, and **{}** are not "
-        "offered to the agent. Read-only ones can be added to `guardian_tool_allowlist` (a write needs `guardian_policy` "
-        "approval). The read/write label comes from the command name and `guardian_policy`; it is a hint, not a gate.".format(
-            on_box.get("total_commands", 0), on_box.get("brand_count", 0), on_box.get("allowlisted_present", 0),
-            on_box.get("not_allowlisted", 0)),
+        "{} command(s) on {} brand(s) are installed (a name that several brands carry is counted once): {} are on the allowlist "
+        "and present, **{}** are not offered to the agent and are in the table below{}. Read-only ones can be added to "
+        "`guardian_tool_allowlist` (a write needs `guardian_policy` approval). The read/write label comes from the command name and "
+        "`guardian_policy`; it is a hint, not a gate.".format(
+            total, on_box.get("brand_count", 0), present, left_out,
+            ", and {} are not in the table because the agent never gets them: Guardian's own operator-only commands and the commands "
+            "on the denylist ({} + {} + {} = {})".format(never_offered, present, left_out, never_offered, total) if never_offered else ""),
         "",
     ]
     rows = on_box.get("brands") or []
