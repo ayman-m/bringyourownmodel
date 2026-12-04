@@ -15,7 +15,7 @@ Paths below are relative to the unzipped download (`Guardian-XSIAM-v<version>/`)
 | Indicator fields | 10 | `IndicatorFields/` | installed, used by the SOC Agent indicator layout |
 | Lists | 28 | `Lists/` | installed |
 | Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere, GLM), unified YAML | 5 | `Integrations/` | installed |
-| Automations, unified YAML | 90 | `Scripts/` | installed |
+| Automations, unified YAML | 91 | `Scripts/` | installed |
 | Playbooks | **21** | `Playbooks/` | installed, **then adopted** (below) |
 | Layouts (1 issue layout, 1 indicator layout) | 2 | `Layouts/` | installed |
 | Issue (incident) types | 2 | `IncidentTypes/` | installed |

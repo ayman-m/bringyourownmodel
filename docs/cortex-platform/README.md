@@ -14,7 +14,7 @@ Paths below are relative to the unzipped download (`Guardian-Cortex-Platform-v<v
 | Issue (incident) fields | 17 | `IncidentFields/` | installed |
 | Lists | 28 | `Lists/` | installed |
 | Integrations (Foundry, Vertex, OpenAI-Compatible, Cohere, GLM), unified YAML | 5 | `Integrations/` | installed |
-| Automations, unified YAML | 69 | `Scripts/` | installed |
+| Automations, unified YAML | 70 | `Scripts/` | installed |
 | Playbooks | **17** | `Playbooks/` | installed, **then adopted** (below) |
 | Issue (incident) types | 2 | `IncidentTypes/` | installed (without a layout) |
 | Widgets, dashboard | 5, 1 | `Widgets/`, `Dashboards/` | **in the zip, not installed by the Cortex platform**: use the `!GuardianWidget...` commands |
