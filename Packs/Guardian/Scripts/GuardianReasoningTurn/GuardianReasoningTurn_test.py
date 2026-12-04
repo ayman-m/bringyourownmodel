@@ -2228,3 +2228,93 @@ def test_every_pass_sends_the_request_of_the_pass_before_plus_what_that_pass_app
     for (earlier_messages, earlier_tools), (later_messages, later_tools) in zip(server.requests, server.requests[1:]):
         assert later_messages.startswith(earlier_messages[:-1]) and later_messages[len(earlier_messages) - 1] == ","
         assert later_tools == earlier_tools
+
+
+# -- a pass keeps the session's tool list and what it stored, through the List -------------------------------------------------
+class StoringPassServer(PassServer):
+    """PassServer whose bridge cuts the first result (and hands back the full payload), records every bridge call, and whose
+    tool-list builder answers a different list after the first build (as `!guardian-tools` or a sub-agent would)."""
+
+    def __init__(self, monkeypatch, ns, completions, catalog):
+        super().__init__(monkeypatch, completions, catalog)
+        self.bridge_args = []
+        self.builds = 0
+        self.files = []
+        ns["fileResult"] = lambda name, data: self.files.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-{}".format(len(self.files))}
+
+    def execute(self, command, args):
+        if command == "GuardianToolCatalogBuilder":
+            self.builds += 1
+            if self.builds > 1:
+                return [{"Type": 1, "Contents": {"catalog": [{"type": "function", "function": {"name": "whois"}}]}}]
+        if command == "GuardianToolBridge":
+            self.bridge_args.append(dict(args))
+            if len(self.bridge_args) == 1:
+                result = {"tool_call_id": args.get("tool_call_id"), "tool_name": args.get("tool_name"), "status": "ok", "ok": True,
+                          "result": "head...tail", "error": None, "truncated": True, "truncation_note": "cut."}
+                return [{"Type": 1, "Contents": {"tool_result": result, "audit": {}, "full_payload": {"rows": [{"n": n} for n in range(99)]}}}]
+        return super().execute(command, args)
+
+
+def test_a_pass_stores_a_cut_result_and_a_later_pass_reads_it_with_the_tool_list_it_began_with(ns, monkeypatch):
+    catalog = [{"type": "function", "function": {"name": "ip", "description": "ip", "parameters": {"type": "object", "properties": {}}}},
+               {"type": "function", "function": {"name": "GuardianEvidenceRead", "description": "reads",
+                                                 "parameters": {"type": "object", "properties": {}}}}]
+    replies = [
+        model_reply(tool_call={"id": "call_1", "type": "function", "function": {"name": "ip", "arguments": "{\"ip\": \"192.0.2.7\"}"}}),
+        model_reply(tool_call={"id": "call_2", "type": "function", "function": {"name": "GuardianEvidenceRead",
+                                                                                "arguments": "{\"evidence\": \"E1\", \"mode\": \"info\"}"}}),
+        model_reply(content="Verdict: benign"),
+    ]
+    server = StoringPassServer(monkeypatch, ns, replies, catalog)
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "Investigate 192.0.2.7"})
+
+    ns["main"]()
+    state = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert state["evidence_index"][0]["id"] == "E1" and state["evidence_index"][0]["file"] == "guardian-evidence-ip-call_1.json"
+    assert [t["function"]["name"] for t in json.loads(state["tool_catalog_json"])] == ["ip", "GuardianEvidenceRead"]
+
+    for _pass in range(2):
+        ns["_GUARDIAN_TICK_STORED_TEXTS"].update(session=None, texts={})  # each pass is a new process: nothing in memory
+        ns["main"]()
+
+    read = json.loads(server.bridge_args[1]["tool_args"])
+    assert read["file"] == "guardian-evidence-ip-call_1.json" and read["file_id"] == "fid-1"
+    assert len({tools for _messages, tools in server.requests}) == 1  # the same tool list on every pass
+    tool_message = [m for m in json.loads(server.requests[1][0]) if m["role"] == "tool"][0]
+    assert json.loads(tool_message["content"])["evidence"]["id"] == "E1"
+
+
+def test_a_state_the_list_cannot_take_with_its_history_buffer_is_saved_after_the_buffer_is_written_out(ns, monkeypatch):
+    server = FakeServer(monkeypatch)
+    files = []
+    ns["fileResult"] = lambda name, data: files.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-h"}
+    original = server.execute
+
+    def refuse_a_state_with_a_buffer(command, args):
+        if command in ("setList", "createList") and args.get("listName") == "guardian_loopstate_77":
+            state = ns["guardian_loopstate_unpack"](args["listData"])
+            if isinstance(state, dict) and state.get("history_buffer"):
+                return [{"Type": 4, "ContentsFormat": "text", "Contents": "the list is too large"}]
+        return original(command, args)
+
+    monkeypatch.setattr(demisto_mock, "executeCommand", refuse_a_state_with_a_buffer)
+    state = state_of(4, evidence_index=[{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history",
+                                         "pending": True}],
+                     history_buffer={"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]})
+    run_turn(ns, server, monkeypatch, state)
+
+    saved = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert "history_buffer" not in saved and saved["evidence_index"][0]["file_id"] == "fid-h" and len(files) == 1
+    assert json.loads(files[0][1]) == [{"role": "tool", "content": "cleared"}]
+
+
+def test_a_session_the_turn_script_ends_in_error_writes_its_history_buffer_out(ns, monkeypatch):
+    files = []
+    ns["fileResult"] = lambda name, data: files.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-h"}
+    server = FakeServer(monkeypatch, context_loop=state_of(1))
+    state = state_of(2, **{"evidence_index": [{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history", "pending": True}],
+                "history_buffer": {"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]}})
+    run_turn(ns, server, monkeypatch, state, reschedule=False, narration="tick 2: nothing left to schedule")
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and "history_buffer" not in loop and len(files) == 1

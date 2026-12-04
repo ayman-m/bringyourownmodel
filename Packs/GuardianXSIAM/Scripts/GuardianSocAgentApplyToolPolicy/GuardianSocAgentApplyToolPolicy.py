@@ -17,6 +17,10 @@ SOC_AGENT_TYPE = "SOC Agent"
 POLICY_FIELD = "socagenttoolpolicy"
 RUNTIME_ALLOWLIST = "guardian_tool_allowlist_runtime"
 AVAILABLE_TOOLS = "guardian_tool_available"
+#: Tools every Guardian session has whatever the approved policy says: the reader of stored results, which only reads what the
+#: session's own allowed calls returned (GuardianToolBridge allows it the same way). It is written into the runtime allowlist so
+#: the list says what the agent really has.
+BUILT_IN_TOOLS = ("GuardianEvidenceRead",)
 
 
 def _errors(entries):
@@ -118,14 +122,17 @@ def guardian_soc_agent_apply_tool_policy(reason):
     runtime_ok, runtime = _get_json_list(RUNTIME_ALLOWLIST)
     if not runtime_ok:
         return False, {"error": "runtime allowlist is unavailable; refresh available tools first: {}".format(runtime)}
+    command_count = len(approved)
+    approved = approved + [name for name in BUILT_IN_TOOLS if name not in approved]
     write_ok, write_error, _entries = _execute("setList", {"listName": RUNTIME_ALLOWLIST, "listData": json.dumps({"commands": approved})})
     if not write_ok:
         return False, {"error": "failed to update runtime allowlist: {}".format(write_error)}
     audit_ok, audit_error, _audit_entries = _execute("GuardianAuditWrite", {
         "action": "guardian-soc-agent-apply-tool-policy", "target": RUNTIME_ALLOWLIST, "status": "ok",
-        "actor": "operator", "detail": {"reason": reason, "command_count": len(approved), "snapshot_refreshed_at": snapshot.get("refreshed_at")},
+        "actor": "operator", "detail": {"reason": reason, "command_count": command_count, "snapshot_refreshed_at": snapshot.get("refreshed_at")},
     })
-    return True, {"applied": approved, "command_count": len(approved), "reason": reason, "audited": audit_ok, "audit_error": audit_error or None}
+    return True, {"applied": approved, "command_count": command_count, "built_in": list(BUILT_IN_TOOLS), "reason": reason,
+                  "audited": audit_ok, "audit_error": audit_error or None}
 
 
 def main():

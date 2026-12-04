@@ -1,0 +1,150 @@
+args:
+- name: evidence
+  description: 'Id of the stored result (E1, ...) or history (H1, ...).'
+  required: true
+  isArray: false
+  default: false
+  secret: false
+- name: mode
+  description: 'info (default), search, range, tail or rows.'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+  auto: PREDEFINED
+  predefined:
+  - info
+  - search
+  - range
+  - tail
+  - rows
+- name: pattern
+  description: 'search: text to find (regex=true for a regular expression).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: regex
+  description: 'search: true for a regular expression.'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: context_lines
+  description: 'search: lines around a match (2).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: max_matches
+  description: 'search: matches per answer (20).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: start_match
+  description: 'search: first match to show.'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: start_line
+  description: 'range: first line (1).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: line_count
+  description: 'range, tail: lines (200).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: offset
+  description: 'range: byte offset, for a very long line.'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: length
+  description: 'range with offset: bytes.'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: path
+  description: 'rows: which list (info names them).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: fields
+  description: 'rows: fields to keep.'
+  required: false
+  isArray: true
+  default: false
+  secret: false
+- name: where
+  description: 'rows: field=value or field~text, comma-joined.'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: start_row
+  description: 'rows: first matching row.'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: row_count
+  description: 'rows: rows (50).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: max_bytes
+  description: 'Largest answer in bytes (16000).'
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: file
+  description: Set by the reasoning loop (the stored file's name); never offered to the model. A person leaves it empty.
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: file_id
+  description: Set by the reasoning loop (the stored file's id); never offered to the model.
+  required: false
+  isArray: false
+  default: false
+  secret: false
+- name: limit_bytes
+  description: Set by the reasoning loop (the largest answer that fits the turn); never offered to the model.
+  required: false
+  isArray: false
+  default: false
+  secret: false
+comment: >-
+  Reads part of a large tool result Guardian stored whole (E1, E2, ...) or of cleared conversation history (H1, ...). Use it
+  instead of running the tool again to see more of the same result. Modes: info, search, range, tail, rows.
+commonfields:
+  id: GuardianEvidenceRead
+  version: -1
+enabled: true
+name: GuardianEvidenceRead
+script: '-'
+system: false
+tags: []
+timeout: '0'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.11.10.116949
+fromversion: 6.10.0
+marketplaces:
+- xsoar

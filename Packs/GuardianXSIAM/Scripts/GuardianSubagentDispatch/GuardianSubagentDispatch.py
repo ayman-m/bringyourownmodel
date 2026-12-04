@@ -82,6 +82,7 @@ Scope notes
 """
 
 import json
+import re
 
 import demistomock as demisto  # noqa: F401
 from CommonServerPython import *  # noqa: F401
@@ -3063,6 +3064,553 @@ def guardian_session_view(incident_id):
     return {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
 
 
+# --- Stored results: a tool result or a cleared part of the transcript, kept whole for the model to read -----------------
+#: A tool result larger than the inline limit, and every part of the transcript a clearing removes, is posted whole as a
+#: War Room file with this tag and registered in the session's `evidence_index` under an id (`E1`, `E2`, ... for results,
+#: `H1`, ... for cleared history). The model reads any part of it with GuardianEvidenceRead, which reads only such files.
+GUARDIAN_EVIDENCE_TAG = "guardian-evidence"
+GUARDIAN_EVIDENCE_READER = "GuardianEvidenceRead"
+GUARDIAN_EVIDENCE_FILE_PATTERN_STR = r"^guardian-evidence-[A-Za-z0-9.:_-]+\.json$"
+GUARDIAN_EVIDENCE_SHAPE_MAX_CHARS = 400
+GUARDIAN_EVIDENCE_ARGS_MAX_CHARS = 160
+
+
+def guardian_evidence_file_ok(name):
+    """Whether ``name`` is the name of a file Guardian stores (and so one GuardianEvidenceRead may read)."""
+    return isinstance(name, str) and bool(re.match(GUARDIAN_EVIDENCE_FILE_PATTERN_STR, name))
+
+
+def guardian_evidence_text(payload):
+    """The text a stored payload is kept as: a string as it is, anything else as indented JSON (one value per line, so the
+    lines of the file can be searched and read in ranges)."""
+    if isinstance(payload, str):
+        return payload
+    try:
+        return json.dumps(payload, indent=2, default=str)
+    except Exception:
+        return str(payload)
+
+
+def guardian_evidence_shape(payload, text=None):
+    """A short description of a stored payload: for JSON, the paths that hold a list of objects with their number of rows and
+    the field names of the first rows (``$`` is the top level, ``a.b`` a key path); for text, its lines. Pure."""
+    text = guardian_evidence_text(payload) if text is None else text
+    lines = text.count("\n") + 1
+    if isinstance(payload, str):
+        return "text, {} line(s)".format(lines)
+    found = []
+
+    def walk(value, path, depth):
+        if len(found) >= 6 or depth > 4:
+            return
+        if isinstance(value, list):
+            rows = [item for item in value[:50] if isinstance(item, dict)]
+            if rows:
+                fields = []
+                for row in rows[:3]:
+                    fields.extend(str(key) for key in row if str(key) not in fields)
+                found.append("{}: {} rows ({})".format(path or "$", len(value), ", ".join(fields[:12])))
+            return
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                walk(inner, "{}.{}".format(path, key) if path else str(key), depth + 1)
+
+    walk(payload, "", 0)
+    kind = "JSON list" if isinstance(payload, list) else "JSON object" if isinstance(payload, dict) else "JSON value"
+    if not found and isinstance(payload, dict):
+        found.append("keys: " + ", ".join(str(key) for key in list(payload)[:15]))
+    shape = "{}, {} line(s){}".format(kind, lines, "; " + "; ".join(found) if found else "")
+    return shape[:GUARDIAN_EVIDENCE_SHAPE_MAX_CHARS]
+
+
+def guardian_evidence_args(arguments):
+    """A tool call's arguments in short, secrets scrubbed, for the record of a stored result."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        except ValueError:
+            pass
+    try:
+        text = arguments if isinstance(arguments, str) else json.dumps(arguments, sort_keys=True, default=str)
+    except Exception:
+        text = str(arguments)
+    return guardian_scrub_secrets(text or "")[:GUARDIAN_EVIDENCE_ARGS_MAX_CHARS]
+
+
+def guardian_evidence_next_id(index, prefix="E"):
+    """The next free id of ``prefix`` (``E`` or ``H``) in an evidence index."""
+    numbers = [0]
+    for record in index if isinstance(index, list) else []:
+        record_id = str(record.get("id") or "") if isinstance(record, dict) else ""
+        if record_id.startswith(prefix) and record_id[len(prefix):].isdigit():
+            numbers.append(int(record_id[len(prefix):]))
+    return "{}{}".format(prefix, max(numbers) + 1)
+
+
+def guardian_evidence_post(name, text):
+    """Post ``text`` as the War Room file ``name``, tagged GUARDIAN_EVIDENCE_TAG. Returns ``(file_id, error)``: the file id
+    the server gave it (``""`` when it gave none) and ``None``, or ``(None, error text)`` when it could not be posted. Never
+    raises."""
+    try:
+        entry = fileResult(name, text)
+        if not isinstance(entry, dict):
+            return None, "the file entry could not be made"
+        entry["Tags"] = [GUARDIAN_EVIDENCE_TAG]
+        # A stored result repeats indicators; an entry that holds them is otherwise auto-extracted (the server may not keep
+        # this flag on a file entry; it is harmless).
+        entry["IgnoreAutoExtract"] = True
+        demisto.results(entry)
+        return str(entry.get("FileID") or ""), None
+    except Exception as exc:
+        return None, str(exc)[:200]
+
+
+def guardian_evidence_record(index, kind, name, file_id, text, payload, tick, tool=None, arguments=None, **extra):
+    """Add the record of a stored file to ``index`` (a list, changed in place) and return it: ``{id, file, file_id, kind, tool,
+    args, bytes, lines, shape, tick}`` plus ``extra`` (for example `covers` of a history file, or `origin`)."""
+    record = {
+        "id": guardian_evidence_next_id(index, "H" if kind == "history" else "E"),
+        "file": name,
+        "file_id": file_id or "",
+        "kind": kind,
+        "tool": tool or "",
+        "args": guardian_evidence_args(arguments) if arguments is not None else "",
+        "bytes": len(text.encode("utf-8", errors="replace")),
+        "lines": text.count("\n") + 1,
+        "shape": guardian_evidence_shape(payload, text),
+        "tick": tick,
+    }
+    record.update({key: value for key, value in extra.items() if value is not None})
+    index.append(record)
+    return record
+
+
+def guardian_evidence_find(index, evidence_id):
+    """The record of ``evidence_id`` (``E3``, ``h2``) in an evidence index, or ``None``."""
+    wanted = str(evidence_id or "").strip().upper()
+    for record in index if isinstance(index, list) else []:
+        if isinstance(record, dict) and str(record.get("id") or "").upper() == wanted:
+            return record
+    return None
+
+
+def guardian_evidence_ids(index):
+    """The ids of an evidence index, in the order they were stored."""
+    return [str(record.get("id")) for record in index if isinstance(record, dict) and record.get("id")] \
+        if isinstance(index, list) else []
+
+
+def guardian_evidence_note(record, reader=True):
+    """What the model is told about a stored result: its id, its size, and how to read it."""
+    if not reader:
+        return ("The whole result ({:,} bytes) is stored in the War Room as {} (file {}); it cannot be read from inside this "
+                "session, because the reader of stored results is not offered.".format(record["bytes"], record["id"], record["file"]))
+    return ("The whole result ({:,} bytes) is stored as {}. Read any part of it with {} evidence={} (mode=search to find a "
+            "value, mode=rows to filter rows, mode=range or mode=tail to read lines) instead of running the tool again.".format(
+                record["bytes"], record["id"], GUARDIAN_EVIDENCE_READER, record["id"]))
+
+
+# --- Reading a stored result: GuardianEvidenceRead's answer on a text ------------------------------------------------
+# The tool reads the text from its War Room file; a script that stored the text in this run answers from memory with the
+# same code, so a specialist can read inside its dispatch what it stored there.
+GUARDIAN_EVREAD_MODES = ("info", "search", "range", "tail", "rows")
+GUARDIAN_EVREAD_DEFAULT_MAX_BYTES = 16000
+GUARDIAN_EVREAD_MIN_MAX_BYTES = 1000
+#: The largest answer when the caller passes no limit and the run's own numbers cannot be read.
+GUARDIAN_EVREAD_FALLBACK_LIMIT_BYTES = 64000
+GUARDIAN_EVREAD_DEFAULT_LINES = 200
+GUARDIAN_EVREAD_MAX_LINES = 5000
+GUARDIAN_EVREAD_DEFAULT_CONTEXT = 2
+GUARDIAN_EVREAD_MAX_CONTEXT = 10
+GUARDIAN_EVREAD_DEFAULT_MATCHES = 20
+GUARDIAN_EVREAD_MAX_MATCHES = 200
+GUARDIAN_EVREAD_DEFAULT_ROWS = 50
+GUARDIAN_EVREAD_MAX_ROWS = 1000
+#: A line longer than this is shown as a window of this many characters (around the match, for a search), with the byte
+#: offset to read the rest with `mode=range offset=... length=...`.
+GUARDIAN_EVREAD_LINE_CHARS = 2000
+GUARDIAN_EVREAD_PATTERN_MAX_CHARS = 300
+#: A regular-expression search stops scanning after this many seconds and says so.
+GUARDIAN_EVREAD_SCAN_SECONDS = 5.0
+#: A nested quantifier such as `(a+)+` can make one line take minutes to match: such a pattern is refused.
+GUARDIAN_EVREAD_NESTED_QUANTIFIER_STR = r"\([^()]*[+*][^()]*\)\s*[+*{]"
+
+
+class GuardianEvidenceReadError(Exception):
+    """A request this script answers with an error the caller can act on."""
+
+
+def guardian_evread_int(args, name, default, low, high):
+    raw = args.get(name)
+    if raw in (None, ""):
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise GuardianEvidenceReadError("`{}` must be a whole number, got {!r}.".format(name, raw))
+    return max(low, min(value, high))
+
+
+def guardian_evread_limit(args):
+    """The largest answer allowed: the `limit_bytes` the reasoning script passes (half of what one result may take in the
+    turn), else half of the run's inline limit, else GUARDIAN_EVREAD_FALLBACK_LIMIT_BYTES."""
+    limit = guardian_evread_int(args, "limit_bytes", 0, 0, 10 ** 9)
+    if not limit:
+        try:
+            params, _source = guardian_run_model_params()
+            limit = (_guardian_positive_int(((params or {}).get("limits") or {}).get("evidence_truncate_bytes")) or 0) // 2
+        except Exception:
+            limit = 0
+    return max(limit or GUARDIAN_EVREAD_FALLBACK_LIMIT_BYTES, GUARDIAN_EVREAD_MIN_MAX_BYTES)
+
+
+def guardian_evread_json(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def guardian_evread_offsets(lines):
+    """The byte offset at which each line starts."""
+    offsets, position = [], 0
+    for line in lines:
+        offsets.append(position)
+        position += len(line.encode("utf-8", errors="replace")) + 1
+    return offsets
+
+
+def guardian_evread_window(line, number, offset, center=None):
+    """A line as shown: whole when short, else a window of GUARDIAN_EVREAD_LINE_CHARS characters (around ``center``, a character
+    position) with where the rest is."""
+    if len(line) <= GUARDIAN_EVREAD_LINE_CHARS:
+        return line
+    start = 0 if center is None else max(0, min(center - GUARDIAN_EVREAD_LINE_CHARS // 2, len(line) - GUARDIAN_EVREAD_LINE_CHARS))
+    end = start + GUARDIAN_EVREAD_LINE_CHARS
+    byte_start = offset + len(line[:start].encode("utf-8", errors="replace"))
+    return "{}{}{} [line {} is {:,} characters; this shows characters {:,} to {:,}; read more with mode=range offset={} length=N]".format(
+        "..." if start else "", line[start:end], "..." if end < len(line) else "", number, len(line), start + 1, min(end, len(line)),
+        byte_start)
+
+
+def guardian_evread_size(value):
+    return len(json.dumps(value, default=str).encode("utf-8", errors="replace"))
+
+
+def guardian_evread_next(evidence, mode, **args):
+    return " ".join(["evidence={}".format(evidence), "mode={}".format(mode)] + ["{}={}".format(k, v) for k, v in args.items()])
+
+
+def guardian_evread_info(evidence, name, text, payload, limit):
+    lines = text.split("\n")
+    answer = {
+        "evidence": evidence, "file": name, "bytes": len(text.encode("utf-8", errors="replace")), "lines": len(lines),
+        "json": payload is not None, "shape": guardian_evidence_shape(payload if payload is not None else text, text),
+        "how": "mode=search pattern=<text> finds a value; mode=range start_line=<n> line_count=<n> reads lines (offset=<byte> "
+               "length=<n> reads bytes); mode=tail line_count=<n> reads the end",
+    }
+    paths = guardian_evread_row_paths(payload)
+    if paths:
+        answer["row_lists"] = [{"path": path, "rows": len(rows)} for path, rows in paths]
+        answer["how"] += "; mode=rows path=<path> fields=<a,b> where=<field=value,field~text> filters rows"
+    return answer
+
+
+def guardian_evread_range(evidence, text, args, limit, tail=False):
+    if not tail and args.get("offset") not in (None, ""):
+        total = len(text.encode("utf-8", errors="replace"))
+        offset = guardian_evread_int(args, "offset", 0, 0, total)
+        length = guardian_evread_int(args, "length", limit - 600, 1, max(limit - 600, 1))
+        chunk = text.encode("utf-8", errors="replace")[offset:offset + length].decode("utf-8", errors="replace")
+        answer = {"evidence": evidence, "mode": "range", "bytes": "{:,} to {:,} of {:,}".format(offset, offset + len(chunk.encode("utf-8")), total),
+                  "text": chunk}
+        if offset + length < total:
+            answer["next"] = guardian_evread_next(evidence, "range", offset=offset + length, length=length)
+        return answer
+    lines = text.split("\n")
+    count = guardian_evread_int(args, "line_count", GUARDIAN_EVREAD_DEFAULT_LINES, 1, GUARDIAN_EVREAD_MAX_LINES)
+    if tail:
+        first = max(len(lines) - count + 1, 1)
+    else:
+        first = guardian_evread_int(args, "start_line", 1, 1, max(len(lines), 1))
+    offsets = guardian_evread_offsets(lines)
+    shown, used = [], 600
+    number = first
+    while number <= len(lines) and number < first + count:
+        line = guardian_evread_window(lines[number - 1], number, offsets[number - 1])
+        cost = len(line.encode("utf-8", errors="replace")) + 12
+        if shown and used + cost > limit:
+            break
+        shown.append("{}: {}".format(number, line))
+        used += cost
+        number += 1
+    answer = {"evidence": evidence, "mode": "tail" if tail else "range",
+              "lines": "{} to {} of {}".format(first, number - 1, len(lines)), "text": "\n".join(shown)}
+    if number <= len(lines):
+        answer["next"] = guardian_evread_next(evidence, "range", start_line=number, line_count=count)
+    return answer
+
+
+def guardian_evread_matcher(args):
+    pattern = str(args.get("pattern") or "")
+    if not pattern:
+        raise GuardianEvidenceReadError("`pattern` is required for mode=search.")
+    if len(pattern) > GUARDIAN_EVREAD_PATTERN_MAX_CHARS:
+        raise GuardianEvidenceReadError("`pattern` is longer than {} characters.".format(GUARDIAN_EVREAD_PATTERN_MAX_CHARS))
+    if not argToBoolean(args.get("regex") or "false"):
+        needle = pattern.lower()
+        return lambda line: line.lower().find(needle)
+    if re.search(GUARDIAN_EVREAD_NESTED_QUANTIFIER_STR, pattern):
+        raise GuardianEvidenceReadError("The regular expression nests a repeat inside a repeat (for example `(a+)+`), which can "
+                                        "take minutes on one line; write it without the nesting.")
+    try:
+        compiled = re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise GuardianEvidenceReadError("The regular expression does not compile: {}".format(exc))
+
+    def find(line):
+        found = compiled.search(line)
+        return found.start() if found else -1
+
+    return find
+
+
+def guardian_evread_search(evidence, text, args, limit):
+    find = guardian_evread_matcher(args)
+    context = guardian_evread_int(args, "context_lines", GUARDIAN_EVREAD_DEFAULT_CONTEXT, 0, GUARDIAN_EVREAD_MAX_CONTEXT)
+    wanted = guardian_evread_int(args, "max_matches", GUARDIAN_EVREAD_DEFAULT_MATCHES, 1, GUARDIAN_EVREAD_MAX_MATCHES)
+    start = guardian_evread_int(args, "start_match", 1, 1, 10 ** 9)
+    lines = text.split("\n")
+    offsets = guardian_evread_offsets(lines)
+    import time  # defensive local import, as in guardian_wait_complete
+
+    began = time.time()
+    hits, stopped = [], None
+    for index, line in enumerate(lines):
+        if time.time() - began > GUARDIAN_EVREAD_SCAN_SECONDS:
+            stopped = index + 1
+            break
+        position = find(line)
+        if position >= 0:
+            hits.append((index, position))
+    shown, used, last = [], 600, start - 1
+    for number, (index, position) in enumerate(hits[start - 1:start - 1 + wanted], start):
+        block = []
+        for near in range(max(index - context, 0), min(index + context + 1, len(lines))):
+            mark = ">" if near == index else " "
+            block.append("{}{}: {}".format(mark, near + 1, guardian_evread_window(
+                lines[near], near + 1, offsets[near], position if near == index else None)))
+        entry = {"match": number, "line": index + 1, "text": "\n".join(block)}
+        cost = guardian_evread_size(entry)
+        if shown and used + cost > limit:
+            break
+        shown.append(entry)
+        used += cost
+        last = number
+    answer = {"evidence": evidence, "mode": "search", "matches": "{} to {} of {}".format(start if shown else 0, last, len(hits)),
+              "found": shown}
+    if stopped:
+        answer["note"] = "The scan stopped at line {} of {} after {:.0f} seconds; a plain-text pattern is faster.".format(
+            stopped, len(lines), GUARDIAN_EVREAD_SCAN_SECONDS)
+    if last < len(hits):
+        extra = {"pattern": args.get("pattern")}
+        if argToBoolean(args.get("regex") or "false"):
+            extra["regex"] = "true"
+        answer["next"] = guardian_evread_next(evidence, "search", start_match=last + 1, max_matches=wanted, **extra)
+    return answer
+
+
+def guardian_evread_row_paths(payload):
+    """``[(path, rows)]``: every list of objects in a JSON payload (`$` is the top level, `a.b` a key path)."""
+    found = []
+
+    def walk(value, path, depth):
+        if depth > 5:
+            return
+        if isinstance(value, list):
+            if value and any(isinstance(item, dict) for item in value[:50]):
+                found.append((path or "$", value))
+            return
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                walk(inner, "{}.{}".format(path, key) if path else str(key), depth + 1)
+
+    if payload is not None:
+        walk(payload, "", 0)
+    return found
+
+
+def guardian_evread_field(row, field):
+    value = row
+    for part in field.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def guardian_evread_conditions(raw):
+    conditions = []
+    for part in [p.strip() for p in str(raw or "").split(",") if p.strip()]:
+        for operator in ("~", "="):
+            if operator in part:
+                field, value = part.split(operator, 1)
+                conditions.append((field.strip(), operator, value.strip().lower()))
+                break
+        else:
+            raise GuardianEvidenceReadError("`where` takes conditions joined by commas, `field=value` or `field~text`; got {!r}.".format(part))
+    return conditions
+
+
+def guardian_evread_holds(row, conditions):
+    for field, operator, value in conditions:
+        found = guardian_evread_field(row, field)
+        text = found if isinstance(found, str) else json.dumps(found, default=str) if found is not None else ""
+        text = text.lower()
+        if (operator == "=" and text != value) or (operator == "~" and value not in text):
+            return False
+    return True
+
+
+def guardian_evread_rows(evidence, payload, args, limit):
+    paths = guardian_evread_row_paths(payload)
+    if not paths:
+        raise GuardianEvidenceReadError("{} holds no list of objects; use mode=search or mode=range.".format(evidence))
+    path = str(args.get("path") or "").strip()
+    chosen = [rows for found, rows in paths if found == (path or "$")] if path else ([paths[0][1]] if len(paths) == 1 else [])
+    if not chosen:
+        raise GuardianEvidenceReadError("{} `path` names the list to read; the lists are: {}.".format(
+            "Unknown" if path else "Several lists:", ", ".join("{} ({} rows)".format(p, len(r)) for p, r in paths)))
+    rows = chosen[0]
+    conditions = guardian_evread_conditions(args.get("where"))
+    fields = [f.strip() for f in (argToList(args.get("fields")) or []) if str(f).strip()]
+    start = guardian_evread_int(args, "start_row", 1, 1, 10 ** 9)
+    count = guardian_evread_int(args, "row_count", GUARDIAN_EVREAD_DEFAULT_ROWS, 1, GUARDIAN_EVREAD_MAX_ROWS)
+    matching = [(number, row) for number, row in enumerate(rows, 1) if isinstance(row, dict) and guardian_evread_holds(row, conditions)]
+    shown, used, last = [], 600, start - 1
+    for position, (number, row) in enumerate(matching[start - 1:start - 1 + count], start):
+        kept = {"row": number}
+        kept.update({field: guardian_evread_field(row, field) for field in fields} if fields else row)
+        cost = guardian_evread_size(kept) + 2
+        if shown and used + cost > limit:
+            break
+        shown.append(kept)
+        used += cost
+        last = position
+    answer = {"evidence": evidence, "mode": "rows", "path": path or [p for p, r in paths if r is rows][0],
+              "rows": "{} to {} of {} matching ({} rows in all)".format(start if shown else 0, last, len(matching), len(rows)),
+              "found": shown}
+    if last < len(matching):
+        extra = {key: args.get(key) for key in ("path", "fields", "where") if args.get(key) not in (None, "")}
+        answer["next"] = guardian_evread_next(evidence, "rows", start_row=last + 1, row_count=count, **extra)
+    return answer
+
+
+def guardian_evread_fit(answer, limit):
+    """Make sure an answer is within ``limit`` bytes: the text, then the list of results, is cut until it fits."""
+    while guardian_evread_size(answer) > limit:
+        if isinstance(answer.get("found"), list) and len(answer["found"]) > 1:
+            answer["found"] = answer["found"][:-1]
+            answer["note"] = "The answer was cut to fit {:,} bytes; ask for fewer at a time.".format(limit)
+        elif isinstance(answer.get("text"), str) and answer["text"]:
+            answer["text"] = answer["text"][:max(len(answer["text"]) - max(guardian_evread_size(answer) - limit, 200), 0)]
+            answer["note"] = "The answer was cut to fit {:,} bytes; ask for a smaller part.".format(limit)
+        else:
+            break
+    return answer
+
+
+def guardian_evidence_answer(args, evidence, name, text):
+    """The answer of GuardianEvidenceRead for one stored text: the same code whether the text was read from its War Room file
+    (the tool) or is held in memory by the script that stored it in this run, so both give the same bytes. Raises
+    GuardianEvidenceReadError for a request it cannot answer."""
+    mode = str(args.get("mode") or "info").strip().lower()
+    if mode not in GUARDIAN_EVREAD_MODES:
+        raise GuardianEvidenceReadError("`mode` must be one of {}.".format(", ".join(GUARDIAN_EVREAD_MODES)))
+    ceiling = guardian_evread_limit(args)
+    limit = guardian_evread_int(args, "max_bytes", min(GUARDIAN_EVREAD_DEFAULT_MAX_BYTES, ceiling), GUARDIAN_EVREAD_MIN_MAX_BYTES,
+                                ceiling)
+    payload = guardian_evread_json(text) if mode in ("info", "rows") else None
+    if mode == "info":
+        answer = guardian_evread_info(evidence, name, text, payload, limit)
+    elif mode == "search":
+        answer = guardian_evread_search(evidence, text, args, limit)
+    elif mode == "rows":
+        if payload is None:
+            raise GuardianEvidenceReadError("{} is not JSON, so it has no rows; use mode=search or mode=range.".format(evidence))
+        answer = guardian_evread_rows(evidence, payload, args, limit)
+    else:
+        answer = guardian_evread_range(evidence, text, args, limit, tail=mode == "tail")
+    return guardian_evread_fit(answer, limit)
+
+
+# --- The live gates of an answer given without the bridge -------------------------------------------------------------------
+#: A GuardianEvidenceRead call that the reasoning loop or a sub-agent dispatch answers from memory (a result it stored in this
+#: run) does not pass GuardianToolBridge, so it applies the bridge's two gates that can stop the reader first, in the same
+#: order and with the same failure modes as the bridge in its default (manual) approval mode: the kill switch (on: halted; an
+#: unreadable kill switch does not stop it) and the denylist (the reader denied, or the denylist unreadable: denied).
+GUARDIAN_EVIDENCE_KILL_SWITCH_LIST = "guardian_kill_switch"
+GUARDIAN_EVIDENCE_DENYLIST_LIST = "guardian_tool_denylist"
+
+
+def _guardian_evidence_list_json(name):
+    """``(data, error)`` of one List read with `getList`: the parsed JSON, or ``None`` and the reason it could not be read."""
+    result = guardian_execute("getList", {"listName": name})
+    if not result["ok"]:
+        return None, result["error"]
+    contents = None
+    for entry in result["data"] or []:
+        if isinstance(entry, dict) and entry.get("Contents") is not None:
+            contents = entry["Contents"]
+    if isinstance(contents, str):
+        try:
+            contents = json.loads(contents)
+        except ValueError:
+            return None, "not valid JSON"
+    return contents, None
+
+
+def guardian_evidence_read_gate():
+    """``(status, error)`` for an answer given without the bridge: ``("ok", None)``, ``("halted", reason)`` or
+    ``("denied", reason)``."""
+    switch, error = _guardian_evidence_list_json(GUARDIAN_EVIDENCE_KILL_SWITCH_LIST)
+    if error is None and isinstance(switch, dict) and switch.get("enabled") is True:
+        return "halted", "kill switch active -- tool call blocked before dispatch"
+    denylist, error = _guardian_evidence_list_json(GUARDIAN_EVIDENCE_DENYLIST_LIST)
+    if error is not None or not isinstance(denylist, dict) or not isinstance(denylist.get("denied"), list):
+        return "denied", "{} could not be read ({}) -- denied (fail-closed)".format(
+            GUARDIAN_EVIDENCE_DENYLIST_LIST, error or "unexpected shape")
+    if GUARDIAN_EVIDENCE_READER in {str(entry).strip() for entry in denylist["denied"] if ":" not in str(entry)}:
+        return "denied", "'{}' is on the bare {}".format(GUARDIAN_EVIDENCE_READER, GUARDIAN_EVIDENCE_DENYLIST_LIST)
+    return "ok", None
+
+
+def guardian_evidence_flush_history(state):
+    """Write a session's history buffer (`history_buffer`: the messages its clearings removed, held under one history id) out as
+    that id's War Room file, and register the file. The buffer is kept when the post fails, so a later write can try again.
+    Returns the text written, or ``None``. Called by the reasoning loop at a threshold, at a wait and when it ends a session,
+    and by anything else that ends a session (GuardianStop, GuardianHousekeeping)."""
+    buffer = state.get("history_buffer") if isinstance(state, dict) else None
+    if not isinstance(buffer, dict):
+        return None
+    record = guardian_evidence_find(state.get("evidence_index"), buffer.get("id"))
+    messages = buffer.get("messages") or []
+    if record is None or not messages:
+        state.pop("history_buffer", None)
+        return None
+    text = guardian_evidence_text(list(messages))
+    file_id, error = guardian_evidence_post(record["file"], text)
+    if error is not None:
+        demisto.error("Guardian: failed to write the history {}: {}".format(record["file"], error))
+        state["history_failures"] = int(state.get("history_failures") or 0) + 1
+        return None
+    record.update(file_id=file_id, bytes=len(text.encode("utf-8", errors="replace")), lines=text.count("\n") + 1,
+                  shape=guardian_evidence_shape(list(messages), text))
+    record.pop("pending", None)
+    state.pop("history_buffer", None)
+    return text
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3212,7 +3760,10 @@ def guardian_subagent_resolve_tool_subset(specialist_entry):
         always excluded regardless of the registry entry's own contents.
     :rtype: ``tuple``
     """
-    raw = specialist_entry.get("allowed_tools") or ()
+    raw = tuple(specialist_entry.get("allowed_tools") or ())
+    # Every specialist can read what it (or this dispatch) stored whole: a cut result is never out of its reach.
+    if GUARDIAN_EVIDENCE_READER not in raw:
+        raw += (GUARDIAN_EVIDENCE_READER,)
     return tuple(name for name in raw if name and name != GUARDIAN_SUBAGENT_DISPATCH_TOOL_NAME)
 
 
@@ -3433,7 +3984,96 @@ def guardian_subagent_parse_tool_call(tool_call):
     return tool_call_id, function.get("name"), function.get("arguments")
 
 
-def guardian_subagent_dispatch_one_tool_call(tool_call, allowed_tools, run_id, tick_label):
+def guardian_subagent_new_store(evidence_from=None, reader_limit=None, reader=True):
+    """The record of what this dispatch stores: its own evidence index, the first id it may give (the main session passes
+    its next free `E` number, so the ids the specialist names are valid in the session too), the largest reader answer,
+    and whether the specialist is offered the reader."""
+    try:
+        first = int(evidence_from)
+    except (TypeError, ValueError):
+        first = 1
+    return {"index": [], "from": max(first, 1), "reader_limit": reader_limit, "reader": reader, "texts": {}}
+
+
+def guardian_subagent_store_payload(store, tool_result, payload, arguments):
+    """Post a payload the specialist cannot see whole as a tagged War Room file and register it in the dispatch's index
+    (marked as coming from the sub-agent). Returns the record, or ``None`` when nothing was stored."""
+    if not isinstance(store, dict) or payload is None:
+        return None
+    tool_name = tool_result.get("tool_name") or "tool"
+    name = "guardian-evidence-subagent-{}-{}.json".format(
+        re.sub(r"[^A-Za-z0-9.:_-]", "_", str(tool_name))[:80], re.sub(r"[^A-Za-z0-9.:_-]", "_", str(tool_result.get("tool_call_id") or "call"))[:80])
+    text = guardian_evidence_text(payload)
+    file_id, error = guardian_evidence_post(name, text)
+    if error is not None:
+        demisto.error("GuardianSubagentDispatch: failed to store the cut result {}: {}".format(name, error))
+        return None
+    number = max(store["from"], int(guardian_evidence_next_id(store["index"], "E")[1:]))
+    record = guardian_evidence_record(store["index"], "result", name, file_id, text, payload, None, tool=tool_name,
+                                      arguments=arguments, id="E{}".format(number), origin="subagent")
+    # The file reaches the War Room only after this dispatch returns: the specialist's reads are answered from here.
+    store.setdefault("texts", {})[record["id"]] = text
+    return record
+
+
+def guardian_subagent_read_in_run(tool_call_id, arguments, record, text, run_id, tick_label):
+    """Answer the specialist's GuardianEvidenceRead call for a result this dispatch stored, from its text, through the same
+    code as the tool and redacted as the bridge redacts the tool's answer; audited with GuardianAuditWrite as the bridge
+    audits a call."""
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    except ValueError:
+        args = {}
+    status, error = guardian_evidence_read_gate()
+    answer = None
+    if status == "ok":
+        try:
+            answer = guardian_redact(guardian_strip_issue_section_deep(guardian_evidence_answer(
+                args, str(args.get("evidence") or "").strip() or record["file"], record["file"], text)))
+        except GuardianEvidenceReadError as exc:
+            status, error = "error", "GuardianEvidenceRead: {}".format(exc)
+    audit = guardian_execute("GuardianAuditWrite", {
+        "action": GUARDIAN_EVIDENCE_READER, "target": str(args.get("evidence") or record.get("id")), "status": status,
+        "tick_id": tick_label, "run_id": run_id,
+        "detail": {"answered_from": "this dispatch's memory", "file": record.get("file"), "mode": args.get("mode") or "info"}})
+    if not audit["ok"]:
+        demisto.error("GuardianSubagentDispatch: audit write failed: {}".format(audit["error"]))
+    return {"tool_call_id": tool_call_id, "tool_name": GUARDIAN_EVIDENCE_READER, "status": status, "ok": status == "ok",
+            "result": answer, "error": error}
+
+
+def guardian_subagent_mark_stored(tool_result, record, note, reader=True):
+    """``tool_result`` with the evidence object and the note of a stored result (or of one that could not be stored); the note
+    names the reader only when the specialist is offered it."""
+    if record is None:
+        tool_result["truncation_note"] = "{} The full result could not be stored, so the part left out cannot be read.".format(note).strip()
+        return tool_result
+    tool_result["evidence"] = {"id": record["id"], "bytes": record["bytes"], "shape": record["shape"]}
+    tool_result["truncation_note"] = "{} {}".format(note, guardian_evidence_note(record, reader)).strip()
+    return tool_result
+
+
+def guardian_subagent_resolve_read(arguments, store):
+    """``(arguments, error)`` for the specialist's GuardianEvidenceRead call: resolved from this dispatch's own index."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        except ValueError:
+            arguments = {}
+    arguments = {k: v for k, v in (arguments if isinstance(arguments, dict) else {}).items() if k not in ("file", "file_id", "limit_bytes")}
+    index = (store or {}).get("index") or []
+    record = guardian_evidence_find(index, arguments.get("evidence"))
+    if record is None:
+        ids = guardian_evidence_ids(index)
+        return None, "There is no stored result {} in this sub-investigation. {}".format(
+            arguments.get("evidence") or "(no id given)", "The ids that exist: {}.".format(", ".join(ids)) if ids else "Nothing is stored yet.")
+    arguments.update(file=record["file"], file_id=record.get("file_id") or "")
+    if (store or {}).get("reader_limit"):
+        arguments["limit_bytes"] = store["reader_limit"]
+    return json.dumps(arguments), None
+
+
+def guardian_subagent_dispatch_one_tool_call(tool_call, allowed_tools, run_id, tick_label, store=None):
     """Dispatch one of the specialist's own tool_calls.
 
     This is the enforcement point for no-recursion and the filtered tool
@@ -3473,6 +4113,16 @@ def guardian_subagent_dispatch_one_tool_call(tool_call, allowed_tools, run_id, t
             "dispatch (no-recursion / scope enforcement).".format(tool_name),
         }
 
+    if tool_name == GUARDIAN_EVIDENCE_READER:
+        arguments, unknown = guardian_subagent_resolve_read(arguments, store)
+        if unknown:
+            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "status": "error", "ok": False, "result": None,
+                    "error": unknown}
+        record = guardian_evidence_find(store["index"], json.loads(arguments).get("evidence"))
+        text = (store.get("texts") or {}).get(record["id"]) if record else None
+        if text is not None:
+            return guardian_subagent_read_in_run(tool_call_id, arguments, record, text, run_id, tick_label)
+
     result = guardian_execute(
         "GuardianToolBridge",
         {
@@ -3504,6 +4154,13 @@ def guardian_subagent_dispatch_one_tool_call(tool_call, allowed_tools, run_id, t
             "result": None,
             "error": "NEEDS_CONTEXT: GuardianToolBridge succeeded but returned no usable 'tool_result'.",
         }
+    if tool_result.get("truncated") and contents.get("full_payload") is not None and store is not None:
+        note = tool_result.get("truncation_note") or ""
+        if tool_name == GUARDIAN_EVIDENCE_READER:
+            tool_result["truncation_note"] = "{} The answer was cut: ask for a smaller part.".format(note).strip()
+        else:
+            guardian_subagent_mark_stored(tool_result, guardian_subagent_store_payload(store, tool_result, contents["full_payload"], arguments),
+                                          note, store.get("reader", True))
     return tool_result
 
 
@@ -3524,6 +4181,23 @@ def guardian_subagent_limits():
     total = (budget * GUARDIAN_CHARS_PER_ESTIMATED_TOKEN * GUARDIAN_SUBAGENT_TOOL_BUDGET_SHARE_PERCENT // 100) \
         if budget else None
     return per_message, total
+
+
+def guardian_subagent_store_if_cut(store, tool_result, max_bytes, arguments):
+    """The result to build the tool message from: when its message would be cut at ``max_bytes`` and nothing is stored for
+    it yet, its result is stored first (a reader's own answer is not stored again)."""
+    if store is None or not isinstance(tool_result, dict) or tool_result.get("evidence") or tool_result.get("truncated") \
+            or tool_result.get("result") is None or tool_result.get("tool_name") == GUARDIAN_EVIDENCE_READER:
+        return tool_result
+    try:
+        size = len(json.dumps(tool_result, default=str).encode("utf-8", errors="replace"))
+    except Exception:
+        return tool_result
+    if size <= (_guardian_positive_int(max_bytes) or GUARDIAN_SUBAGENT_TOOL_MESSAGE_MAX_BYTES):
+        return tool_result
+    stored = dict(tool_result)
+    return guardian_subagent_mark_stored(stored, guardian_subagent_store_payload(store, stored, tool_result["result"], arguments),
+                                         tool_result.get("truncation_note") or "", store.get("reader", True))
 
 
 def guardian_subagent_tool_message(tool_result, max_bytes=None):
@@ -3550,7 +4224,7 @@ def guardian_subagent_tool_message(tool_result, max_bytes=None):
     return {"role": "tool", "tool_call_id": tool_result.get("tool_call_id"), "content": serialized}
 
 
-def guardian_subagent_run(specialist, task, max_iterations):
+def guardian_subagent_run(specialist, task, max_iterations, evidence_from=None):
     """Run one bounded specialist sub-investigation end to end, synchronously,
     within this single script execution. Never raises.
 
@@ -3568,7 +4242,9 @@ def guardian_subagent_run(specialist, task, max_iterations):
         `GUARDIAN_SUBAGENT_DEFAULT_MAX_ITERATIONS` before clamping.
     :return: A :func:`guardian_envelope`; ``data`` on success is
         ``{"specialist", "summary", "iterations_used", "max_iterations",
-        "bounded_exit", "tool_calls"}``. ``bounded_exit`` is ``True`` when the
+        "bounded_exit", "tool_calls", "stored"}``. ``stored`` holds the records of the results this
+        dispatch stored whole (ids from ``evidence_from`` on), which the main session adds to its own index.
+        ``bounded_exit`` is ``True`` when the
         iteration budget was exhausted before the specialist volunteered a
         final answer on its own (a forced closing turn produced the summary
         instead).
@@ -3608,6 +4284,9 @@ def guardian_subagent_run(specialist, task, max_iterations):
             False, error="failed to build filtered tool catalogue: {}".format(catalog_result["error"])
         )
     filtered_catalog = catalog_result["data"]
+    if not any(isinstance(tool, dict) and (tool.get("function") or {}).get("name") == GUARDIAN_EVIDENCE_READER for tool in filtered_catalog):
+        # the catalogue left the reader out (the denylist names it): the specialist may not call it, and is not told it can
+        allowed_tools = tuple(name for name in allowed_tools if name != GUARDIAN_EVIDENCE_READER)
 
     try:
         incident = demisto.incident() or {}
@@ -3633,6 +4312,9 @@ def guardian_subagent_run(specialist, task, max_iterations):
 
     per_message_bytes, total_tool_budget = guardian_subagent_limits()
     tool_bytes_left = total_tool_budget
+    offered = {((tool.get("function") or {}).get("name") if isinstance(tool, dict) else None) for tool in filtered_catalog}
+    store = guardian_subagent_new_store(evidence_from, max(per_message_bytes // 2, GUARDIAN_SUBAGENT_MIN_TOOL_MESSAGE_BYTES),
+                                        GUARDIAN_EVIDENCE_READER in offered)
 
     started = guardian_subagent_now()
     time_budget = guardian_subagent_time_budget()
@@ -3693,7 +4375,7 @@ def guardian_subagent_run(specialist, task, max_iterations):
                 tool_call_log.append({"tool_name": skipped_name, "status": "skipped", "ok": False})
                 messages.append({"role": "tool", "tool_call_id": skipped_id, "content": GUARDIAN_SUBAGENT_TIME_SKIPPED_NOTE})
                 continue
-            tool_result = guardian_subagent_dispatch_one_tool_call(tool_call, allowed_tools, run_id, tick_label)
+            tool_result = guardian_subagent_dispatch_one_tool_call(tool_call, allowed_tools, run_id, tick_label, store)
             tool_call_log.append(
                 {
                     "tool_name": tool_result.get("tool_name"),
@@ -3704,11 +4386,18 @@ def guardian_subagent_run(specialist, task, max_iterations):
             cap = per_message_bytes
             if tool_bytes_left is not None:
                 cap = min(cap, tool_bytes_left)
+            arguments_text = (tool_call.get("function") or {}).get("arguments") if isinstance(tool_call, dict) else None
             if cap < GUARDIAN_SUBAGENT_MIN_TOOL_MESSAGE_BYTES:
+                record = None
+                if not tool_result.get("evidence") and tool_result.get("result") is not None \
+                        and tool_result.get("tool_name") != GUARDIAN_EVIDENCE_READER:
+                    record = guardian_subagent_store_payload(store, tool_result, tool_result.get("result"), arguments_text)
+                stored_id = record["id"] if record else (tool_result.get("evidence") or {}).get("id")
                 message_out = {"role": "tool", "tool_call_id": tool_result.get("tool_call_id"),
-                               "content": GUARDIAN_SUBAGENT_TOOL_OMITTED_NOTE}
+                               "content": GUARDIAN_SUBAGENT_TOOL_OMITTED_NOTE + (
+                                   " The result is stored whole as {}.".format(stored_id) if stored_id else "")}
             else:
-                message_out = guardian_subagent_tool_message(tool_result, cap)
+                message_out = guardian_subagent_tool_message(guardian_subagent_store_if_cut(store, tool_result, cap, arguments_text), cap)
             if tool_bytes_left is not None:
                 tool_bytes_left = max(tool_bytes_left - len(message_out["content"]), 0)
             messages.append(message_out)
@@ -3779,6 +4468,7 @@ def guardian_subagent_run(specialist, task, max_iterations):
             "bounded_reason": bounded_reason,
             "seconds": seconds,
             "tool_calls": tool_call_log,
+            "stored": store["index"],
             # Subagent LLM-turn cost, billed to guardian_cost_ledger and echoed
             # here for visibility (the parent incident's guardiancostusd field
             # stays the main loop's to write; see
@@ -3796,6 +4486,7 @@ def main():
             specialist=args.get("specialist"),
             task=args.get("task"),
             max_iterations=args.get("max_iterations"),
+            evidence_from=args.get("evidence_from"),
         )
     except Exception as ex:  # guardian_subagent_run is not expected to raise, but
         # this is the automation's only entry point and must never surface an

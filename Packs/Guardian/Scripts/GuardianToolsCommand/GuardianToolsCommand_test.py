@@ -330,3 +330,9 @@ def test_render_adds_no_clause_for_commands_in_neither_number_when_there_are_non
                        "brands": [{"brand": "b", "commands": 4, "read": 4, "write": 0, "unknown": 0, "read_examples": []}]}}
     text = tools.guardian_tools_render(data)
     assert "never gets them" not in text and "**4** are not offered to the agent and are in the table below." in text
+
+
+def test_render_shows_the_built_in_reader():
+    text = tools.guardian_tools_render({"list_name": "guardian_tool_allowlist", "commands": ["ip", "GuardianEvidenceRead"], "count": 2,
+                                        "curation_note": None, "built_in": ["GuardianEvidenceRead"]})
+    assert "Built in (always offered and allowed" in text and "`GuardianEvidenceRead`" in text

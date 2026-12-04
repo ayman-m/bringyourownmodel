@@ -1565,7 +1565,12 @@ def test_the_prompt_cache_line_warns_when_a_caching_provider_shows_no_hit_over_t
     tenant.lists["guardian_cost_ledger"] = _ledger({"2026-11-21": {"gpt-5-mini": (20, 400000, 0)}})
     line = by_name(run()[0])["Prompt cache"]
     assert line["status"] == "WARN" and line["problem"] == "prompt_cache_none"
-    assert "something changes the start of the request on every turn" in line["detail"]
+    assert "the provider reported a cache count" in line["detail"] and "nothing came from the prompt cache" in line["detail"]
+    # both possible causes are named: a model or deployment that does not cache, and a request start that changes every turn
+    assert "may not cache prompts" in line["detail"] and "the start of the request changes on every turn" in line["detail"]
+    cause, fix = hc.GUARDIAN_HC_PROBLEMS["prompt_cache_none"]
+    assert "does not cache" in cause and "changes on every turn" in cause
+    assert "prefix caching" in fix
 
 
 @pytest.mark.parametrize("ledger, brand", [
@@ -1602,3 +1607,8 @@ def test_the_prompt_cache_line_reads_only_the_latest_days_with_calls(tenant):
     tenant.lists["guardian_cost_ledger"] = _ledger(days)
     line = by_name(run()[0])["Prompt cache"]
     assert line["status"] == "PASS" and "7,000 of 7,000 input tokens (100.0%)" in line["detail"] and "21 model call(s)" in line["detail"]
+
+
+def test_the_allowlist_check_shows_the_built_in_reader(tenant):
+    row = by_name(run({})[0])["Allowlist against denylist"]
+    assert row["status"] == "PASS" and "GuardianEvidenceRead is built in (always allowed and offered" in row["detail"]

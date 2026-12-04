@@ -90,3 +90,13 @@ def test_main_load_error_is_a_real_failure_not_a_review_finding(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         policy.main()
     assert not str(exc_info.value).startswith('"')
+
+
+def test_the_built_in_reader_is_always_allowed_and_never_reported_missing(monkeypatch):
+    _install(monkeypatch, {
+        "guardian_tool_allowlist_runtime": {"commands": ["ip"]},
+        "guardian_tool_available": {"commands": [{"name": "ip"}]},
+    })
+    report = policy.guardian_soc_agent_validate_policy()
+    assert report["valid"] is True and report["allowed"] == ["ip", "GuardianEvidenceRead"]
+    assert report["built_in"] == ["GuardianEvidenceRead"] and report["unavailable"] == []

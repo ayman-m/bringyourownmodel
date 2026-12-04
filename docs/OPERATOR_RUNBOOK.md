@@ -12,6 +12,14 @@ autonomous intake, approving actions, toggling autonomy, and the emergency kill-
 > *kill-switch → denylist → allowlist (default-deny) → policy tier → human approval (or pre-approved
 > autonomous execution) → run → audit.* Read-only investigation happens freely; anything that changes
 > state is gated to a human unless you explicitly enable autonomy for that incident.
+>
+> One tool is always there: **GuardianEvidenceRead**, the reader of stored results. A tool result too large to show the model
+> whole, and every part of the conversation that is cleared to make room, is stored whole in the War Room (`E1`, `H1`, ...),
+> and the model reads any part of it with this tool. The catalogue offers it outside the tool budget and the bridge allows it
+> even when the allowlist in force does not name it. That is safe because it opens nothing new: it reads only the files this
+> incident's Guardian sessions stored, which are the redacted results of calls the allowlist already let through. The kill
+> switch, the denylist (deny it there and it is gone, and the model is told that a stored result cannot be read) and the
+> audit apply to it as to any call.
 
 ---
 

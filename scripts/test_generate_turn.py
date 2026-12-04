@@ -102,6 +102,9 @@ TICK_PY = '"""GuardianReasoningTick -- the tick."""\n' + textwrap.dedent('''
     def guardian_scrub_secrets(text):
         return text
 
+    def guardian_tick_flush_history(loop_state):
+        return False
+
     def main():
         return_results("tick")
 ''')

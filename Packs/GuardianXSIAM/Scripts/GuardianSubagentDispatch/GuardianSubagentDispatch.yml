@@ -27,6 +27,12 @@ args:
   isArray: false
   default: false
   secret: false
+- name: evidence_from
+  description: Set by the reasoning loop (the first free stored-result number of the session); never offered to the model.
+  required: false
+  isArray: false
+  default: false
+  secret: false
 comment: >-
   Delegate a focused, self-contained sub-task (e.g. "assess whether this email is phishing") to a named
   specialist; returns ONE summary, saving your own tool-calling turns on narrow, delegable work. NOT for

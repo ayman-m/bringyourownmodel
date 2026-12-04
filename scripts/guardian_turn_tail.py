@@ -205,6 +205,9 @@ def guardian_turn_write(key, value):
             value["stall_reason"] = committed["stall_reason"]
     value.update(guardian_turn_stamp(value))
     saved, size = guardian_turn_commit(value)
+    if not saved and not seen["superseded"] and value.get("history_buffer") and guardian_tick_flush_history(value):
+        # a state the List could not take with its history buffer is saved without it: the buffer is now its history file
+        saved, size = guardian_turn_commit(value)
     if seen["superseded"]:
         return {"status": False, "via": "superseded"}
     seen["stored"] = saved
@@ -383,6 +386,7 @@ def guardian_turn_finish(step, note=None):
         elif not step.get("continue"):
             state = guardian_turn_dead_end_state(current, step, note)
             step["status"] = "error"
+            guardian_tick_flush_history(state)
             if isinstance(current, dict) and GUARDIAN_TURN_USE_STORE:
                 step["list_saved"], step["list_bytes"] = guardian_turn_commit(state)
                 seen["persisted"] = True
@@ -853,6 +857,7 @@ def guardian_turn_end_in_error(text, reason, turns_run, started, run_id):
     import time as _time
     seen = _GUARDIAN_TURN_SEEN
     state = guardian_turn_trip_state(text)
+    guardian_tick_flush_history(state)
     seen["staged"] = state
     seen["stored"], seen["store_bytes"] = guardian_turn_commit(state, heartbeat=guardian_turn_now_iso())  # a pass like any other: it moves the heartbeat
     seen["persisted"] = True

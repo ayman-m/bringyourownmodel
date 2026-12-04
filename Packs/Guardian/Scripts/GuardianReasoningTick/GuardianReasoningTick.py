@@ -323,6 +323,7 @@ skipped, never blocking the persist.
 import hashlib
 import json
 import re
+import time
 import uuid
 
 import demistomock as demisto  # noqa: F401
@@ -3531,6 +3532,553 @@ def guardian_wait_complete(incident_id, kind=None, approval_id=None, attempts=4,
         return {"tried": False, "reason": "the wake-up failed: {}".format(str(exc)[:120])}
 
 
+# --- Stored results: a tool result or a cleared part of the transcript, kept whole for the model to read -----------------
+#: A tool result larger than the inline limit, and every part of the transcript a clearing removes, is posted whole as a
+#: War Room file with this tag and registered in the session's `evidence_index` under an id (`E1`, `E2`, ... for results,
+#: `H1`, ... for cleared history). The model reads any part of it with GuardianEvidenceRead, which reads only such files.
+GUARDIAN_EVIDENCE_TAG = "guardian-evidence"
+GUARDIAN_EVIDENCE_READER = "GuardianEvidenceRead"
+GUARDIAN_EVIDENCE_FILE_PATTERN_STR = r"^guardian-evidence-[A-Za-z0-9.:_-]+\.json$"
+GUARDIAN_EVIDENCE_SHAPE_MAX_CHARS = 400
+GUARDIAN_EVIDENCE_ARGS_MAX_CHARS = 160
+
+
+def guardian_evidence_file_ok(name):
+    """Whether ``name`` is the name of a file Guardian stores (and so one GuardianEvidenceRead may read)."""
+    return isinstance(name, str) and bool(re.match(GUARDIAN_EVIDENCE_FILE_PATTERN_STR, name))
+
+
+def guardian_evidence_text(payload):
+    """The text a stored payload is kept as: a string as it is, anything else as indented JSON (one value per line, so the
+    lines of the file can be searched and read in ranges)."""
+    if isinstance(payload, str):
+        return payload
+    try:
+        return json.dumps(payload, indent=2, default=str)
+    except Exception:
+        return str(payload)
+
+
+def guardian_evidence_shape(payload, text=None):
+    """A short description of a stored payload: for JSON, the paths that hold a list of objects with their number of rows and
+    the field names of the first rows (``$`` is the top level, ``a.b`` a key path); for text, its lines. Pure."""
+    text = guardian_evidence_text(payload) if text is None else text
+    lines = text.count("\n") + 1
+    if isinstance(payload, str):
+        return "text, {} line(s)".format(lines)
+    found = []
+
+    def walk(value, path, depth):
+        if len(found) >= 6 or depth > 4:
+            return
+        if isinstance(value, list):
+            rows = [item for item in value[:50] if isinstance(item, dict)]
+            if rows:
+                fields = []
+                for row in rows[:3]:
+                    fields.extend(str(key) for key in row if str(key) not in fields)
+                found.append("{}: {} rows ({})".format(path or "$", len(value), ", ".join(fields[:12])))
+            return
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                walk(inner, "{}.{}".format(path, key) if path else str(key), depth + 1)
+
+    walk(payload, "", 0)
+    kind = "JSON list" if isinstance(payload, list) else "JSON object" if isinstance(payload, dict) else "JSON value"
+    if not found and isinstance(payload, dict):
+        found.append("keys: " + ", ".join(str(key) for key in list(payload)[:15]))
+    shape = "{}, {} line(s){}".format(kind, lines, "; " + "; ".join(found) if found else "")
+    return shape[:GUARDIAN_EVIDENCE_SHAPE_MAX_CHARS]
+
+
+def guardian_evidence_args(arguments):
+    """A tool call's arguments in short, secrets scrubbed, for the record of a stored result."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        except ValueError:
+            pass
+    try:
+        text = arguments if isinstance(arguments, str) else json.dumps(arguments, sort_keys=True, default=str)
+    except Exception:
+        text = str(arguments)
+    return guardian_scrub_secrets(text or "")[:GUARDIAN_EVIDENCE_ARGS_MAX_CHARS]
+
+
+def guardian_evidence_next_id(index, prefix="E"):
+    """The next free id of ``prefix`` (``E`` or ``H``) in an evidence index."""
+    numbers = [0]
+    for record in index if isinstance(index, list) else []:
+        record_id = str(record.get("id") or "") if isinstance(record, dict) else ""
+        if record_id.startswith(prefix) and record_id[len(prefix):].isdigit():
+            numbers.append(int(record_id[len(prefix):]))
+    return "{}{}".format(prefix, max(numbers) + 1)
+
+
+def guardian_evidence_post(name, text):
+    """Post ``text`` as the War Room file ``name``, tagged GUARDIAN_EVIDENCE_TAG. Returns ``(file_id, error)``: the file id
+    the server gave it (``""`` when it gave none) and ``None``, or ``(None, error text)`` when it could not be posted. Never
+    raises."""
+    try:
+        entry = fileResult(name, text)
+        if not isinstance(entry, dict):
+            return None, "the file entry could not be made"
+        entry["Tags"] = [GUARDIAN_EVIDENCE_TAG]
+        # A stored result repeats indicators; an entry that holds them is otherwise auto-extracted (the server may not keep
+        # this flag on a file entry; it is harmless).
+        entry["IgnoreAutoExtract"] = True
+        demisto.results(entry)
+        return str(entry.get("FileID") or ""), None
+    except Exception as exc:
+        return None, str(exc)[:200]
+
+
+def guardian_evidence_record(index, kind, name, file_id, text, payload, tick, tool=None, arguments=None, **extra):
+    """Add the record of a stored file to ``index`` (a list, changed in place) and return it: ``{id, file, file_id, kind, tool,
+    args, bytes, lines, shape, tick}`` plus ``extra`` (for example `covers` of a history file, or `origin`)."""
+    record = {
+        "id": guardian_evidence_next_id(index, "H" if kind == "history" else "E"),
+        "file": name,
+        "file_id": file_id or "",
+        "kind": kind,
+        "tool": tool or "",
+        "args": guardian_evidence_args(arguments) if arguments is not None else "",
+        "bytes": len(text.encode("utf-8", errors="replace")),
+        "lines": text.count("\n") + 1,
+        "shape": guardian_evidence_shape(payload, text),
+        "tick": tick,
+    }
+    record.update({key: value for key, value in extra.items() if value is not None})
+    index.append(record)
+    return record
+
+
+def guardian_evidence_find(index, evidence_id):
+    """The record of ``evidence_id`` (``E3``, ``h2``) in an evidence index, or ``None``."""
+    wanted = str(evidence_id or "").strip().upper()
+    for record in index if isinstance(index, list) else []:
+        if isinstance(record, dict) and str(record.get("id") or "").upper() == wanted:
+            return record
+    return None
+
+
+def guardian_evidence_ids(index):
+    """The ids of an evidence index, in the order they were stored."""
+    return [str(record.get("id")) for record in index if isinstance(record, dict) and record.get("id")] \
+        if isinstance(index, list) else []
+
+
+def guardian_evidence_note(record, reader=True):
+    """What the model is told about a stored result: its id, its size, and how to read it."""
+    if not reader:
+        return ("The whole result ({:,} bytes) is stored in the War Room as {} (file {}); it cannot be read from inside this "
+                "session, because the reader of stored results is not offered.".format(record["bytes"], record["id"], record["file"]))
+    return ("The whole result ({:,} bytes) is stored as {}. Read any part of it with {} evidence={} (mode=search to find a "
+            "value, mode=rows to filter rows, mode=range or mode=tail to read lines) instead of running the tool again.".format(
+                record["bytes"], record["id"], GUARDIAN_EVIDENCE_READER, record["id"]))
+
+
+# --- Reading a stored result: GuardianEvidenceRead's answer on a text ------------------------------------------------
+# The tool reads the text from its War Room file; a script that stored the text in this run answers from memory with the
+# same code, so a specialist can read inside its dispatch what it stored there.
+GUARDIAN_EVREAD_MODES = ("info", "search", "range", "tail", "rows")
+GUARDIAN_EVREAD_DEFAULT_MAX_BYTES = 16000
+GUARDIAN_EVREAD_MIN_MAX_BYTES = 1000
+#: The largest answer when the caller passes no limit and the run's own numbers cannot be read.
+GUARDIAN_EVREAD_FALLBACK_LIMIT_BYTES = 64000
+GUARDIAN_EVREAD_DEFAULT_LINES = 200
+GUARDIAN_EVREAD_MAX_LINES = 5000
+GUARDIAN_EVREAD_DEFAULT_CONTEXT = 2
+GUARDIAN_EVREAD_MAX_CONTEXT = 10
+GUARDIAN_EVREAD_DEFAULT_MATCHES = 20
+GUARDIAN_EVREAD_MAX_MATCHES = 200
+GUARDIAN_EVREAD_DEFAULT_ROWS = 50
+GUARDIAN_EVREAD_MAX_ROWS = 1000
+#: A line longer than this is shown as a window of this many characters (around the match, for a search), with the byte
+#: offset to read the rest with `mode=range offset=... length=...`.
+GUARDIAN_EVREAD_LINE_CHARS = 2000
+GUARDIAN_EVREAD_PATTERN_MAX_CHARS = 300
+#: A regular-expression search stops scanning after this many seconds and says so.
+GUARDIAN_EVREAD_SCAN_SECONDS = 5.0
+#: A nested quantifier such as `(a+)+` can make one line take minutes to match: such a pattern is refused.
+GUARDIAN_EVREAD_NESTED_QUANTIFIER_STR = r"\([^()]*[+*][^()]*\)\s*[+*{]"
+
+
+class GuardianEvidenceReadError(Exception):
+    """A request this script answers with an error the caller can act on."""
+
+
+def guardian_evread_int(args, name, default, low, high):
+    raw = args.get(name)
+    if raw in (None, ""):
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise GuardianEvidenceReadError("`{}` must be a whole number, got {!r}.".format(name, raw))
+    return max(low, min(value, high))
+
+
+def guardian_evread_limit(args):
+    """The largest answer allowed: the `limit_bytes` the reasoning script passes (half of what one result may take in the
+    turn), else half of the run's inline limit, else GUARDIAN_EVREAD_FALLBACK_LIMIT_BYTES."""
+    limit = guardian_evread_int(args, "limit_bytes", 0, 0, 10 ** 9)
+    if not limit:
+        try:
+            params, _source = guardian_run_model_params()
+            limit = (_guardian_positive_int(((params or {}).get("limits") or {}).get("evidence_truncate_bytes")) or 0) // 2
+        except Exception:
+            limit = 0
+    return max(limit or GUARDIAN_EVREAD_FALLBACK_LIMIT_BYTES, GUARDIAN_EVREAD_MIN_MAX_BYTES)
+
+
+def guardian_evread_json(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def guardian_evread_offsets(lines):
+    """The byte offset at which each line starts."""
+    offsets, position = [], 0
+    for line in lines:
+        offsets.append(position)
+        position += len(line.encode("utf-8", errors="replace")) + 1
+    return offsets
+
+
+def guardian_evread_window(line, number, offset, center=None):
+    """A line as shown: whole when short, else a window of GUARDIAN_EVREAD_LINE_CHARS characters (around ``center``, a character
+    position) with where the rest is."""
+    if len(line) <= GUARDIAN_EVREAD_LINE_CHARS:
+        return line
+    start = 0 if center is None else max(0, min(center - GUARDIAN_EVREAD_LINE_CHARS // 2, len(line) - GUARDIAN_EVREAD_LINE_CHARS))
+    end = start + GUARDIAN_EVREAD_LINE_CHARS
+    byte_start = offset + len(line[:start].encode("utf-8", errors="replace"))
+    return "{}{}{} [line {} is {:,} characters; this shows characters {:,} to {:,}; read more with mode=range offset={} length=N]".format(
+        "..." if start else "", line[start:end], "..." if end < len(line) else "", number, len(line), start + 1, min(end, len(line)),
+        byte_start)
+
+
+def guardian_evread_size(value):
+    return len(json.dumps(value, default=str).encode("utf-8", errors="replace"))
+
+
+def guardian_evread_next(evidence, mode, **args):
+    return " ".join(["evidence={}".format(evidence), "mode={}".format(mode)] + ["{}={}".format(k, v) for k, v in args.items()])
+
+
+def guardian_evread_info(evidence, name, text, payload, limit):
+    lines = text.split("\n")
+    answer = {
+        "evidence": evidence, "file": name, "bytes": len(text.encode("utf-8", errors="replace")), "lines": len(lines),
+        "json": payload is not None, "shape": guardian_evidence_shape(payload if payload is not None else text, text),
+        "how": "mode=search pattern=<text> finds a value; mode=range start_line=<n> line_count=<n> reads lines (offset=<byte> "
+               "length=<n> reads bytes); mode=tail line_count=<n> reads the end",
+    }
+    paths = guardian_evread_row_paths(payload)
+    if paths:
+        answer["row_lists"] = [{"path": path, "rows": len(rows)} for path, rows in paths]
+        answer["how"] += "; mode=rows path=<path> fields=<a,b> where=<field=value,field~text> filters rows"
+    return answer
+
+
+def guardian_evread_range(evidence, text, args, limit, tail=False):
+    if not tail and args.get("offset") not in (None, ""):
+        total = len(text.encode("utf-8", errors="replace"))
+        offset = guardian_evread_int(args, "offset", 0, 0, total)
+        length = guardian_evread_int(args, "length", limit - 600, 1, max(limit - 600, 1))
+        chunk = text.encode("utf-8", errors="replace")[offset:offset + length].decode("utf-8", errors="replace")
+        answer = {"evidence": evidence, "mode": "range", "bytes": "{:,} to {:,} of {:,}".format(offset, offset + len(chunk.encode("utf-8")), total),
+                  "text": chunk}
+        if offset + length < total:
+            answer["next"] = guardian_evread_next(evidence, "range", offset=offset + length, length=length)
+        return answer
+    lines = text.split("\n")
+    count = guardian_evread_int(args, "line_count", GUARDIAN_EVREAD_DEFAULT_LINES, 1, GUARDIAN_EVREAD_MAX_LINES)
+    if tail:
+        first = max(len(lines) - count + 1, 1)
+    else:
+        first = guardian_evread_int(args, "start_line", 1, 1, max(len(lines), 1))
+    offsets = guardian_evread_offsets(lines)
+    shown, used = [], 600
+    number = first
+    while number <= len(lines) and number < first + count:
+        line = guardian_evread_window(lines[number - 1], number, offsets[number - 1])
+        cost = len(line.encode("utf-8", errors="replace")) + 12
+        if shown and used + cost > limit:
+            break
+        shown.append("{}: {}".format(number, line))
+        used += cost
+        number += 1
+    answer = {"evidence": evidence, "mode": "tail" if tail else "range",
+              "lines": "{} to {} of {}".format(first, number - 1, len(lines)), "text": "\n".join(shown)}
+    if number <= len(lines):
+        answer["next"] = guardian_evread_next(evidence, "range", start_line=number, line_count=count)
+    return answer
+
+
+def guardian_evread_matcher(args):
+    pattern = str(args.get("pattern") or "")
+    if not pattern:
+        raise GuardianEvidenceReadError("`pattern` is required for mode=search.")
+    if len(pattern) > GUARDIAN_EVREAD_PATTERN_MAX_CHARS:
+        raise GuardianEvidenceReadError("`pattern` is longer than {} characters.".format(GUARDIAN_EVREAD_PATTERN_MAX_CHARS))
+    if not argToBoolean(args.get("regex") or "false"):
+        needle = pattern.lower()
+        return lambda line: line.lower().find(needle)
+    if re.search(GUARDIAN_EVREAD_NESTED_QUANTIFIER_STR, pattern):
+        raise GuardianEvidenceReadError("The regular expression nests a repeat inside a repeat (for example `(a+)+`), which can "
+                                        "take minutes on one line; write it without the nesting.")
+    try:
+        compiled = re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise GuardianEvidenceReadError("The regular expression does not compile: {}".format(exc))
+
+    def find(line):
+        found = compiled.search(line)
+        return found.start() if found else -1
+
+    return find
+
+
+def guardian_evread_search(evidence, text, args, limit):
+    find = guardian_evread_matcher(args)
+    context = guardian_evread_int(args, "context_lines", GUARDIAN_EVREAD_DEFAULT_CONTEXT, 0, GUARDIAN_EVREAD_MAX_CONTEXT)
+    wanted = guardian_evread_int(args, "max_matches", GUARDIAN_EVREAD_DEFAULT_MATCHES, 1, GUARDIAN_EVREAD_MAX_MATCHES)
+    start = guardian_evread_int(args, "start_match", 1, 1, 10 ** 9)
+    lines = text.split("\n")
+    offsets = guardian_evread_offsets(lines)
+    import time  # defensive local import, as in guardian_wait_complete
+
+    began = time.time()
+    hits, stopped = [], None
+    for index, line in enumerate(lines):
+        if time.time() - began > GUARDIAN_EVREAD_SCAN_SECONDS:
+            stopped = index + 1
+            break
+        position = find(line)
+        if position >= 0:
+            hits.append((index, position))
+    shown, used, last = [], 600, start - 1
+    for number, (index, position) in enumerate(hits[start - 1:start - 1 + wanted], start):
+        block = []
+        for near in range(max(index - context, 0), min(index + context + 1, len(lines))):
+            mark = ">" if near == index else " "
+            block.append("{}{}: {}".format(mark, near + 1, guardian_evread_window(
+                lines[near], near + 1, offsets[near], position if near == index else None)))
+        entry = {"match": number, "line": index + 1, "text": "\n".join(block)}
+        cost = guardian_evread_size(entry)
+        if shown and used + cost > limit:
+            break
+        shown.append(entry)
+        used += cost
+        last = number
+    answer = {"evidence": evidence, "mode": "search", "matches": "{} to {} of {}".format(start if shown else 0, last, len(hits)),
+              "found": shown}
+    if stopped:
+        answer["note"] = "The scan stopped at line {} of {} after {:.0f} seconds; a plain-text pattern is faster.".format(
+            stopped, len(lines), GUARDIAN_EVREAD_SCAN_SECONDS)
+    if last < len(hits):
+        extra = {"pattern": args.get("pattern")}
+        if argToBoolean(args.get("regex") or "false"):
+            extra["regex"] = "true"
+        answer["next"] = guardian_evread_next(evidence, "search", start_match=last + 1, max_matches=wanted, **extra)
+    return answer
+
+
+def guardian_evread_row_paths(payload):
+    """``[(path, rows)]``: every list of objects in a JSON payload (`$` is the top level, `a.b` a key path)."""
+    found = []
+
+    def walk(value, path, depth):
+        if depth > 5:
+            return
+        if isinstance(value, list):
+            if value and any(isinstance(item, dict) for item in value[:50]):
+                found.append((path or "$", value))
+            return
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                walk(inner, "{}.{}".format(path, key) if path else str(key), depth + 1)
+
+    if payload is not None:
+        walk(payload, "", 0)
+    return found
+
+
+def guardian_evread_field(row, field):
+    value = row
+    for part in field.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def guardian_evread_conditions(raw):
+    conditions = []
+    for part in [p.strip() for p in str(raw or "").split(",") if p.strip()]:
+        for operator in ("~", "="):
+            if operator in part:
+                field, value = part.split(operator, 1)
+                conditions.append((field.strip(), operator, value.strip().lower()))
+                break
+        else:
+            raise GuardianEvidenceReadError("`where` takes conditions joined by commas, `field=value` or `field~text`; got {!r}.".format(part))
+    return conditions
+
+
+def guardian_evread_holds(row, conditions):
+    for field, operator, value in conditions:
+        found = guardian_evread_field(row, field)
+        text = found if isinstance(found, str) else json.dumps(found, default=str) if found is not None else ""
+        text = text.lower()
+        if (operator == "=" and text != value) or (operator == "~" and value not in text):
+            return False
+    return True
+
+
+def guardian_evread_rows(evidence, payload, args, limit):
+    paths = guardian_evread_row_paths(payload)
+    if not paths:
+        raise GuardianEvidenceReadError("{} holds no list of objects; use mode=search or mode=range.".format(evidence))
+    path = str(args.get("path") or "").strip()
+    chosen = [rows for found, rows in paths if found == (path or "$")] if path else ([paths[0][1]] if len(paths) == 1 else [])
+    if not chosen:
+        raise GuardianEvidenceReadError("{} `path` names the list to read; the lists are: {}.".format(
+            "Unknown" if path else "Several lists:", ", ".join("{} ({} rows)".format(p, len(r)) for p, r in paths)))
+    rows = chosen[0]
+    conditions = guardian_evread_conditions(args.get("where"))
+    fields = [f.strip() for f in (argToList(args.get("fields")) or []) if str(f).strip()]
+    start = guardian_evread_int(args, "start_row", 1, 1, 10 ** 9)
+    count = guardian_evread_int(args, "row_count", GUARDIAN_EVREAD_DEFAULT_ROWS, 1, GUARDIAN_EVREAD_MAX_ROWS)
+    matching = [(number, row) for number, row in enumerate(rows, 1) if isinstance(row, dict) and guardian_evread_holds(row, conditions)]
+    shown, used, last = [], 600, start - 1
+    for position, (number, row) in enumerate(matching[start - 1:start - 1 + count], start):
+        kept = {"row": number}
+        kept.update({field: guardian_evread_field(row, field) for field in fields} if fields else row)
+        cost = guardian_evread_size(kept) + 2
+        if shown and used + cost > limit:
+            break
+        shown.append(kept)
+        used += cost
+        last = position
+    answer = {"evidence": evidence, "mode": "rows", "path": path or [p for p, r in paths if r is rows][0],
+              "rows": "{} to {} of {} matching ({} rows in all)".format(start if shown else 0, last, len(matching), len(rows)),
+              "found": shown}
+    if last < len(matching):
+        extra = {key: args.get(key) for key in ("path", "fields", "where") if args.get(key) not in (None, "")}
+        answer["next"] = guardian_evread_next(evidence, "rows", start_row=last + 1, row_count=count, **extra)
+    return answer
+
+
+def guardian_evread_fit(answer, limit):
+    """Make sure an answer is within ``limit`` bytes: the text, then the list of results, is cut until it fits."""
+    while guardian_evread_size(answer) > limit:
+        if isinstance(answer.get("found"), list) and len(answer["found"]) > 1:
+            answer["found"] = answer["found"][:-1]
+            answer["note"] = "The answer was cut to fit {:,} bytes; ask for fewer at a time.".format(limit)
+        elif isinstance(answer.get("text"), str) and answer["text"]:
+            answer["text"] = answer["text"][:max(len(answer["text"]) - max(guardian_evread_size(answer) - limit, 200), 0)]
+            answer["note"] = "The answer was cut to fit {:,} bytes; ask for a smaller part.".format(limit)
+        else:
+            break
+    return answer
+
+
+def guardian_evidence_answer(args, evidence, name, text):
+    """The answer of GuardianEvidenceRead for one stored text: the same code whether the text was read from its War Room file
+    (the tool) or is held in memory by the script that stored it in this run, so both give the same bytes. Raises
+    GuardianEvidenceReadError for a request it cannot answer."""
+    mode = str(args.get("mode") or "info").strip().lower()
+    if mode not in GUARDIAN_EVREAD_MODES:
+        raise GuardianEvidenceReadError("`mode` must be one of {}.".format(", ".join(GUARDIAN_EVREAD_MODES)))
+    ceiling = guardian_evread_limit(args)
+    limit = guardian_evread_int(args, "max_bytes", min(GUARDIAN_EVREAD_DEFAULT_MAX_BYTES, ceiling), GUARDIAN_EVREAD_MIN_MAX_BYTES,
+                                ceiling)
+    payload = guardian_evread_json(text) if mode in ("info", "rows") else None
+    if mode == "info":
+        answer = guardian_evread_info(evidence, name, text, payload, limit)
+    elif mode == "search":
+        answer = guardian_evread_search(evidence, text, args, limit)
+    elif mode == "rows":
+        if payload is None:
+            raise GuardianEvidenceReadError("{} is not JSON, so it has no rows; use mode=search or mode=range.".format(evidence))
+        answer = guardian_evread_rows(evidence, payload, args, limit)
+    else:
+        answer = guardian_evread_range(evidence, text, args, limit, tail=mode == "tail")
+    return guardian_evread_fit(answer, limit)
+
+
+# --- The live gates of an answer given without the bridge -------------------------------------------------------------------
+#: A GuardianEvidenceRead call that the reasoning loop or a sub-agent dispatch answers from memory (a result it stored in this
+#: run) does not pass GuardianToolBridge, so it applies the bridge's two gates that can stop the reader first, in the same
+#: order and with the same failure modes as the bridge in its default (manual) approval mode: the kill switch (on: halted; an
+#: unreadable kill switch does not stop it) and the denylist (the reader denied, or the denylist unreadable: denied).
+GUARDIAN_EVIDENCE_KILL_SWITCH_LIST = "guardian_kill_switch"
+GUARDIAN_EVIDENCE_DENYLIST_LIST = "guardian_tool_denylist"
+
+
+def _guardian_evidence_list_json(name):
+    """``(data, error)`` of one List read with `getList`: the parsed JSON, or ``None`` and the reason it could not be read."""
+    result = guardian_execute("getList", {"listName": name})
+    if not result["ok"]:
+        return None, result["error"]
+    contents = None
+    for entry in result["data"] or []:
+        if isinstance(entry, dict) and entry.get("Contents") is not None:
+            contents = entry["Contents"]
+    if isinstance(contents, str):
+        try:
+            contents = json.loads(contents)
+        except ValueError:
+            return None, "not valid JSON"
+    return contents, None
+
+
+def guardian_evidence_read_gate():
+    """``(status, error)`` for an answer given without the bridge: ``("ok", None)``, ``("halted", reason)`` or
+    ``("denied", reason)``."""
+    switch, error = _guardian_evidence_list_json(GUARDIAN_EVIDENCE_KILL_SWITCH_LIST)
+    if error is None and isinstance(switch, dict) and switch.get("enabled") is True:
+        return "halted", "kill switch active -- tool call blocked before dispatch"
+    denylist, error = _guardian_evidence_list_json(GUARDIAN_EVIDENCE_DENYLIST_LIST)
+    if error is not None or not isinstance(denylist, dict) or not isinstance(denylist.get("denied"), list):
+        return "denied", "{} could not be read ({}) -- denied (fail-closed)".format(
+            GUARDIAN_EVIDENCE_DENYLIST_LIST, error or "unexpected shape")
+    if GUARDIAN_EVIDENCE_READER in {str(entry).strip() for entry in denylist["denied"] if ":" not in str(entry)}:
+        return "denied", "'{}' is on the bare {}".format(GUARDIAN_EVIDENCE_READER, GUARDIAN_EVIDENCE_DENYLIST_LIST)
+    return "ok", None
+
+
+def guardian_evidence_flush_history(state):
+    """Write a session's history buffer (`history_buffer`: the messages its clearings removed, held under one history id) out as
+    that id's War Room file, and register the file. The buffer is kept when the post fails, so a later write can try again.
+    Returns the text written, or ``None``. Called by the reasoning loop at a threshold, at a wait and when it ends a session,
+    and by anything else that ends a session (GuardianStop, GuardianHousekeeping)."""
+    buffer = state.get("history_buffer") if isinstance(state, dict) else None
+    if not isinstance(buffer, dict):
+        return None
+    record = guardian_evidence_find(state.get("evidence_index"), buffer.get("id"))
+    messages = buffer.get("messages") or []
+    if record is None or not messages:
+        state.pop("history_buffer", None)
+        return None
+    text = guardian_evidence_text(list(messages))
+    file_id, error = guardian_evidence_post(record["file"], text)
+    if error is not None:
+        demisto.error("Guardian: failed to write the history {}: {}".format(record["file"], error))
+        state["history_failures"] = int(state.get("history_failures") or 0) + 1
+        return None
+    record.update(file_id=file_id, bytes=len(text.encode("utf-8", errors="replace")), lines=text.count("\n") + 1,
+                  shape=guardian_evidence_shape(list(messages), text))
+    record.pop("pending", None)
+    state.pop("history_buffer", None)
+    return text
+
+
 # </GUARDIAN_COMMON>
 # </GUARDIAN_COMMON_INJECT>
 
@@ -3583,6 +4131,24 @@ def guardian_tick_content_filter_variant(messages, attempt):
                 m["content"] = m["content"][:GUARDIAN_CONTENT_FILTER_TOOL_RESULT_CHARS] + GUARDIAN_CONTENT_FILTER_CUT_MARK
     variant.append({"role": "user", "content": GUARDIAN_CONTENT_FILTER_NOTE})
     return variant
+
+
+#: How far one clearing brings the transcript down, in percent of the input budget (`guardian_settings.clear_to_percent`).
+#: 100 is the behaviour the loop has always had: a clearing removes only what is needed for the request to fit, so a session
+#: held at its budget clears a little on every turn. A lower mark clears more at once, so the next clearing is many turns
+#: away and the turns between two clearings are a byte prefix of each other (the provider's cache covers them). The default
+#: stays 100 until an evaluation shows equal or better answers at a lower mark.
+GUARDIAN_DEFAULT_CLEAR_TO_PERCENT = 100
+GUARDIAN_MIN_CLEAR_TO_PERCENT = 40
+
+
+def guardian_tick_clear_to_percent(value):
+    """`guardian_settings.clear_to_percent` held between GUARDIAN_MIN_CLEAR_TO_PERCENT and 100; anything else gets the default."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return GUARDIAN_DEFAULT_CLEAR_TO_PERCENT
+    return max(GUARDIAN_MIN_CLEAR_TO_PERCENT, min(number, 100))
 
 
 def guardian_tick_content_filter_retries(value):
@@ -4285,6 +4851,8 @@ def guardian_tick_load_settings():
             data.get("parallel_tool_calls"), GUARDIAN_DEFAULT_PARALLEL_TOOL_CALLS
         ),
         "content_filter_retries": guardian_tick_content_filter_retries(data.get("content_filter_retries")),
+        "clear_to_percent": guardian_tick_clear_to_percent(data.get("clear_to_percent")),
+        "history_file_min_bytes": guardian_tick_history_min_bytes(data.get("history_file_min_bytes")),
         # False on a tenant that cannot store custom issue fields: the loop then writes none (cost, tick count,
         # verdict, gate action). See guardian_tick_field_write. A missing or non-boolean value means true.
         "incident_fields_enabled": _guardian_tick_optional_bool(data.get("incident_fields_enabled"), True),
@@ -6237,9 +6805,11 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
         the same (partial) shape if the model's tool_call was malformed (no
         function name) or the bridge call itself couldn't be completed.
         When `truncated` is `True`, the full payload has already been
-        attached as a War Room file (see
+        stored and registered (see
         :func:`guardian_tick_attach_truncated_evidence`) before this
-        returns.
+        returns. A GuardianEvidenceRead call is resolved to its stored file
+        first (:func:`guardian_tick_resolve_evidence_read`); an id the session
+        did not store is answered here, with no call.
     :rtype: ``dict``
     """
     tool_call_id, tool_name, arguments = guardian_tick_parse_tool_call(tool_call)
@@ -6253,6 +6823,18 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
             "result": None,
             "error": "NEEDS_CONTEXT: model returned a tool_call with no function name; not dispatched.",
         }
+
+    if tool_name == GUARDIAN_TICK_SUBAGENT_TOOL:
+        arguments = guardian_tick_subagent_arguments(arguments, loop_state)
+    if tool_name == GUARDIAN_EVIDENCE_READER:
+        arguments, unknown = guardian_tick_resolve_evidence_read(arguments, loop_state, limits)
+        if unknown:
+            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "status": "error", "ok": False, "result": None,
+                    "error": unknown, "note": unknown}
+        record = guardian_evidence_find(loop_state.get("evidence_index"), json.loads(arguments).get("evidence"))
+        text = guardian_tick_stored_text(loop_state, record) if guardian_tick_offers_reader(loop_state) else None
+        if text is not None:
+            return guardian_tick_read_in_run(tool_call_id, arguments, record, text, tick, run_id, loop_state)
 
     violation = guardian_tick_scope_violation(tool_name, arguments, scope_incident)
     if violation:
@@ -6288,6 +6870,9 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
             "error": "GuardianToolBridge call failed: {}".format(result["error"]),
         }
 
+    # A stored-result file a script posted under the bridge (the sub-agent) reaches this script, not the War Room: this
+    # script runs at the top, so posting it here puts it where GuardianEvidenceRead finds it.
+    guardian_tick_post_passed_on_files(result["data"])
     # Pulled straight from the executeCommand response, NOT re-read via
     # Guardian.ToolResult in Context -- see the "Component callers" comment
     # block on same-execution Context staleness.
@@ -6311,7 +6896,9 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
     # below; embedding the full, by-definition-oversized payload there would
     # defeat the whole point of truncating it).
     if tool_result.get("truncated"):
-        guardian_tick_attach_truncated_evidence(tool_result, contents.get("full_payload"), tool_call_id)
+        guardian_tick_attach_truncated_evidence(tool_result, contents.get("full_payload"), tool_call_id, loop_state, tick, arguments)
+    if tool_name == GUARDIAN_TICK_SUBAGENT_TOOL and tool_result.get("status") == "ok":
+        guardian_tick_merge_subagent_records(loop_state, tool_result.get("result"))
     # An ok-but-empty result (no data) otherwise triggers an empty-result retry loop -- tell the
     # model explicitly there is nothing to retrieve, so it stops re-issuing the same call.
     if tool_result.get("status") == "ok" and not tool_result.get("note") and guardian_tick_result_is_empty(
@@ -6321,55 +6908,157 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
     return tool_result
 
 
-def guardian_tick_attach_truncated_evidence(tool_result, full_payload, tool_call_id):
-    """Attach the full, untruncated (but already REDACTED by
-    GuardianToolBridge) tool-result payload as a War Room file -- the model
-    only ever sees `tool_result`'s own truncated `result` field (kept within
-    the per-call evidence budget); the full payload lives ONLY in this file,
-    for a human analyst to pull if they need the rest.
+def guardian_tick_attach_truncated_evidence(tool_result, full_payload, tool_call_id, loop_state=None, tick=None, arguments=None):
+    """Store a result that was cut for the model: the full, untruncated (but already REDACTED by GuardianToolBridge)
+    payload is posted as a War Room file tagged `guardian-evidence` and registered in the session's `evidence_index` as
+    the next `E<n>`; `tool_result` gets an `evidence` object (`{id, bytes, shape}`) and a note that says how to read the
+    rest with GuardianEvidenceRead (or, when the session does not offer that tool, where the file is).
 
-    Never raises, never blocks the tick -- a failed attach (missing
-    `full_payload`, or the `fileResult`/`demisto.results` call itself
-    erroring) degrades to a `demisto.error` log line; `tool_result` still
-    carries its own `truncated`/`truncation_note` either way, so the model
-    is never left uninformed that evidence was cut just because the
-    attach step failed.
+    A reader's own answer that was cut is never stored again: the note asks for a smaller part instead. A failed post
+    is logged and the note says the part left out cannot be read. Never raises.
 
-    :param tool_result: The `Guardian.ToolResult`-shaped dict -- mutated in
-        place to append the attached filename to `truncation_note` on
-        success, so a model reading it can point an analyst at the file.
-    :type tool_result: ``dict``
-    :param full_payload: The complete, redacted payload to attach, or
-        ``None`` (a no-op -- should never happen when `tool_result[
-        "truncated"]` is `True`, per GuardianToolBridge's own contract, but
-        this cross-script boundary is never trusted blindly).
-    :param tool_call_id: This tool call's id, folded into the filename so
-        multiple truncated calls in one run don't collide.
-    :type tool_call_id: ``str`` or ``None``
-    :rtype: ``None``
+    :param tool_result: The `Guardian.ToolResult`-shaped dict, changed in place.
+    :param full_payload: The complete, redacted payload, or ``None`` (a no-op).
+    :param tool_call_id: This call's id, folded into the file name so the calls of a run do not collide.
+    :param loop_state: The session state that holds `evidence_index` (and the tool list); ``None`` keeps no index.
+    :param tick: The turn the result belongs to.
+    :param arguments: The call's arguments, kept in short in the record.
+    :return: The record, or ``None`` when nothing was stored.
     """
     if full_payload is None:
-        return
+        return None
+    note = tool_result.get("truncation_note") or ""
+    if tool_result.get("tool_name") == GUARDIAN_EVIDENCE_READER:
+        tool_result["truncation_note"] = "{} The answer was cut: ask for a smaller part (max_bytes, line_count or row_count).".format(
+            note).strip()
+        return None
+    name = "guardian-evidence-{}-{}.json".format(
+        guardian_tick_file_part(tool_result.get("tool_name") or "tool"), guardian_tick_file_part(tool_call_id or "call"))
+    text = guardian_evidence_text(full_payload)
+    file_id, error = guardian_evidence_post(name, text)
+    if error is not None:
+        demisto.error("GuardianReasoningTick: failed to store the cut result {}: {}".format(name, error))
+        tool_result["truncation_note"] = "{} The full result could not be stored, so the part left out cannot be read.".format(note).strip()
+        return None
+    index = loop_state.setdefault("evidence_index", []) if isinstance(loop_state, dict) else []
+    record = guardian_evidence_record(index, "result", name, file_id, text, full_payload, tick,
+                                      tool=tool_result.get("tool_name"), arguments=arguments)
+    guardian_tick_remember_text(loop_state, record, text)
+    tool_result["evidence"] = {"id": record["id"], "bytes": record["bytes"], "shape": record["shape"]}
+    tool_result["truncation_note"] = "{} {}".format(note, guardian_evidence_note(record, guardian_tick_offers_reader(loop_state))).strip()
+    return record
+
+
+def guardian_tick_file_part(value):
+    """``value`` with every character a stored file's name may not hold replaced by ``_``."""
+    return re.sub(r"[^A-Za-z0-9.:_-]", "_", str(value))[:80] or "x"
+
+
+def guardian_tick_offers_reader(loop_state):
+    """Whether the session's tool list holds GuardianEvidenceRead (an operator's runtime allowlist may leave it out)."""
+    catalog = guardian_tick_session_catalog(loop_state) or []
+    return any(isinstance(tool, dict) and (tool.get("function") or {}).get("name") == GUARDIAN_EVIDENCE_READER for tool in catalog)
+
+
+def guardian_tick_store_if_cut(tool_result, truncate_bytes, loop_state, tick, arguments):
+    """The result to build the tool message from. When its message alone would be cut at ``truncate_bytes`` (a result the
+    bridge kept whole, whose envelope is what passes the limit) and nothing is stored for it yet, its result is stored first,
+    so that the part the cut leaves out can still be read. Otherwise ``tool_result`` itself."""
+    # A result the bridge cut was handled when it came back (stored, or noted as not stored): its `result` is the cut copy.
+    if not truncate_bytes or not isinstance(tool_result, dict) or tool_result.get("evidence") or tool_result.get("truncated") \
+            or tool_result.get("result") is None:
+        return tool_result
     try:
-        serialized = json.dumps(full_payload, indent=2, default=str)
+        size = len(json.dumps(guardian_tick_strip_own_audit_entries(tool_result), default=str).encode("utf-8", errors="replace"))
     except Exception:
-        serialized = str(full_payload)
-    filename = "guardian-evidence-{}-{}.json".format(
-        tool_result.get("tool_name") or "tool", tool_call_id or "call"
-    )
-    try:
-        entry = fileResult(filename, serialized)
-        if isinstance(entry, dict):
-            # A tool result repeats indicators, and a War Room entry that holds them is otherwise auto-extracted and drops the
-            # run's earlier context writes.
-            entry["IgnoreAutoExtract"] = True
-        demisto.results(entry)
-    except Exception as exc:
-        demisto.error("GuardianReasoningTick: failed to attach truncated evidence file: {}".format(exc))
+        return tool_result
+    if size <= truncate_bytes:
+        return tool_result
+    stored = dict(tool_result)
+    guardian_tick_attach_truncated_evidence(stored, tool_result.get("result"), tool_result.get("tool_call_id"), loop_state, tick,
+                                            arguments)
+    return stored
+
+
+def guardian_tick_resolve_evidence_read(arguments, loop_state, limits):
+    """``(arguments, error)`` for a GuardianEvidenceRead call: the call's arguments with the stored file's name and id and the
+    largest answer that fits this call (half of what one result may take in the turn), or the answer to give the model
+    instead of a call (an id this session did not store). The model cannot name a file itself."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        except ValueError:
+            arguments = {}
+    arguments = dict(arguments) if isinstance(arguments, dict) else {}
+    for internal in ("file", "file_id", "limit_bytes"):
+        arguments.pop(internal, None)
+    index = loop_state.get("evidence_index") if isinstance(loop_state, dict) else None
+    record = guardian_evidence_find(index, arguments.get("evidence"))
+    if record is None:
+        ids = guardian_evidence_ids(index)
+        return None, "There is no stored result {} in this session. {}".format(
+            arguments.get("evidence") or "(no id given)",
+            "The ids that exist: {}.".format(", ".join(ids)) if ids else "Nothing is stored yet.")
+    arguments["file"] = record.get("file")
+    arguments["file_id"] = record.get("file_id") or ""
+    cap = _guardian_positive_int((limits or {}).get("evidence_truncate_bytes"))
+    if cap:
+        arguments["limit_bytes"] = max(cap // 2, GUARDIAN_TICK_MIN_READER_ANSWER_BYTES)
+    return json.dumps(arguments), None
+
+
+#: The sub-agent: it stores what its specialist cannot see whole, numbering from the session's next free id, and returns the
+#: records, which join the session's index so the main model can read them too.
+GUARDIAN_TICK_SUBAGENT_TOOL = "GuardianSubagentDispatch"
+
+
+def guardian_tick_subagent_arguments(arguments, loop_state):
+    """A sub-agent dispatch's arguments with `evidence_from`, the session's next free `E` number (the model cannot set it)."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        except ValueError:
+            return arguments
+    if not isinstance(arguments, dict):
+        return arguments
+    index = loop_state.get("evidence_index") if isinstance(loop_state, dict) else None
+    arguments = dict(arguments, evidence_from=int(guardian_evidence_next_id(index, "E")[1:]))
+    return json.dumps(arguments)
+
+
+def guardian_tick_merge_subagent_records(loop_state, result):
+    """Add the records a sub-agent dispatch returns (`stored`) to the session's index, marked as coming from the sub-agent. A
+    record whose id the session already holds, or whose file is not a stored file, is left out."""
+    if isinstance(result, list):
+        # the sub-agent's answer can come back as a list when other entries carried contents next to it
+        result = next((item for item in reversed(result) if isinstance(item, dict) and "stored" in item), None)
+    records = result.get("stored") if isinstance(result, dict) else None
+    if not isinstance(loop_state, dict) or not isinstance(records, list):
         return
-    tool_result["truncation_note"] = "{} Full payload attached to the War Room as `{}`.".format(
-        tool_result.get("truncation_note") or "", filename
-    ).strip()
+    index = loop_state.setdefault("evidence_index", [])
+    known = {str(record.get("id")).upper() for record in index if isinstance(record, dict)}
+    for record in records:
+        if not isinstance(record, dict) or not guardian_evidence_file_ok(record.get("file")):
+            continue
+        record_id = str(record.get("id") or "").upper()
+        if not record_id.startswith("E") or record_id in known:
+            continue
+        index.append(dict(record, id=record_id, origin="subagent"))
+        known.add(record_id)
+
+
+def guardian_tick_post_passed_on_files(entries):
+    """Post the stored-result file entries the bridge passed on (see GuardianToolBridge), so they reach the War Room."""
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict) and entry.get("File") and guardian_evidence_file_ok(entry.get("File")):
+            try:
+                demisto.results(dict(entry, Tags=[GUARDIAN_EVIDENCE_TAG]))
+            except Exception as exc:
+                demisto.error("GuardianReasoningTick: could not post the stored file {}: {}".format(entry.get("File"), exc))
+
+
+#: The smallest answer a GuardianEvidenceRead call is allowed, however many calls share the turn.
+GUARDIAN_TICK_MIN_READER_ANSWER_BYTES = 1024
 
 
 #: GuardianAuditWrite's War Room notes -- one per tool call this run made -- all start with this
@@ -6539,6 +7228,29 @@ def guardian_tick_call_fingerprint(tool_name, arguments):
     return "{}|{}".format(tool_name, guardian_tick_canonical_json(parsed_args))
 
 
+def guardian_tick_session_catalog(loop_state):
+    """The tool list this session began with (`tool_catalog_json` in its state), or ``None`` for a session that has none
+    yet (its first turn, or a session an older version began)."""
+    text = loop_state.get("tool_catalog_json") if isinstance(loop_state, dict) else None
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        catalog = json.loads(text)
+    except ValueError:
+        return None
+    return catalog if isinstance(catalog, list) else None
+
+
+def guardian_tick_keep_session_catalog(loop_state, catalog):
+    """Keep ``catalog`` as the session's tool list, as JSON text: text comes back from the stored state byte for byte, so
+    every turn sends the same tool definitions in the same order, whatever the server does to the keys of a stored
+    object. Returns the list as it will be sent from now on."""
+    if not isinstance(catalog, list):
+        return catalog
+    loop_state["tool_catalog_json"] = json.dumps(catalog)
+    return json.loads(loop_state["tool_catalog_json"])
+
+
 def guardian_tick_select_catalog_tier(catalog, loop_state, tier_profile=None):
     """Slice the already-built, already-priority-ordered/budget-truncated
     tool catalogue down to GUARDIAN_TICK_TIER0_COMMANDS until this run has
@@ -6629,7 +7341,27 @@ def guardian_tick_cacheable_result(tool_result):
     return kept
 
 
-def guardian_tick_build_repeat_note(prior_result, tool_call_id):
+def guardian_tick_repeat_location(loop_state, messages, prior_result):
+    """Where the original result of a repeated call is: stored whole under its evidence id, still in the conversation, or
+    cleared into a history id (the reply is built from a shortened copy, so the model is told where the whole one is)."""
+    evidence = prior_result.get("evidence") if isinstance(prior_result, dict) else None
+    if isinstance(evidence, dict) and evidence.get("id"):
+        return "The whole original result is stored as {}.".format(evidence["id"])
+    call_id = prior_result.get("tool_call_id") if isinstance(prior_result, dict) else None
+    index = loop_state.get("evidence_index") if isinstance(loop_state, dict) else None
+    full = "-{}-full.json".format(guardian_tick_file_part(call_id)) if call_id else None
+    for record in index if full and isinstance(index, list) else []:
+        if isinstance(record, dict) and str(record.get("file") or "").endswith(full):
+            return "The original result was cut to fit the input budget; it is stored whole as {}.".format(record["id"])
+    if call_id and any(isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id") == call_id for m in messages or []):
+        return "The original result is still in the conversation above (tool call {}).".format(call_id)
+    for record in index if isinstance(index, list) else []:
+        if isinstance(record, dict) and record.get("kind") == "history" and call_id in (record.get("calls") or []):
+            return "The original result was cleared from the conversation; it is stored as {}.".format(record["id"])
+    return ""
+
+
+def guardian_tick_build_repeat_note(prior_result, tool_call_id, location=""):
     """Build the `role:"tool"` reply (repeated-call guard) reused
     when an identical, already-SUCCEEDED `(tool_name, arguments)` call is
     seen again on a LATER tick -- instead of re-dispatching through
@@ -6650,7 +7382,7 @@ def guardian_tick_build_repeat_note(prior_result, tool_call_id):
     """
     reused = dict(prior_result)
     reused["tool_call_id"] = tool_call_id
-    reused["note"] = GUARDIAN_REPEAT_CALL_NOTE
+    reused["note"] = "{} {}".format(GUARDIAN_REPEAT_CALL_NOTE, location).strip()
     return reused
 
 
@@ -6876,9 +7608,10 @@ def guardian_tick_identical_fail_step(
 #: compaction paths splice in when they drop messages -- so a token-budget
 #: cut leaves headroom for the breadcrumb it is about to add, not just the
 #: kept messages. Deliberately generous/round: the breadcrumb is one short
-#: sentence, and over-reserving here only ever drops one extra oldest message
-#: at the margin, never keeps the request over budget.
-GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE = 60
+#: sentence (with the history id and the newest readable ids, see
+#: guardian_tick_history_note), and over-reserving here only ever drops one
+#: extra oldest message at the margin, never keeps the request over budget.
+GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE = 100
 
 
 #: The tools the conclusion gate requires a scoped run to have used (the case note and the memory store). The gate only
@@ -6895,8 +7628,13 @@ def _guardian_tick_result_reserve_tokens(result_bytes):
     return int(result_bytes) // GUARDIAN_CHARS_PER_ESTIMATED_TOKEN * GUARDIAN_TICK_ESCAPE_ALLOWANCE_PERCENT // 100 + 5
 
 
+#: The tools the fit-to-budget step never leaves out: the ones the conclusion gate requires, and the reader of stored results
+#: (without it a result stored whole would be out of the model's reach).
+GUARDIAN_TICK_FIT_PROTECTED_TOOLS = GUARDIAN_GATE_REQUIRED_TOOLS + (GUARDIAN_EVIDENCE_READER,)
+
+
 def guardian_tick_fit_catalog(catalog, head_messages, max_input_tokens, ceiling_bytes=None,
-                              protected_tools=GUARDIAN_GATE_REQUIRED_TOOLS):
+                              protected_tools=GUARDIAN_TICK_FIT_PROTECTED_TOOLS):
     """``(catalog, dropped_count)``: the tool list cut so the pinned head (the system prompt with any skill, the incident
     pin, the task), the tool list, the margin and room for one tool result all fit ``max_input_tokens``. The order:
 
@@ -7071,7 +7809,204 @@ def _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, cata
     return overflow
 
 
-def guardian_tick_compact_messages(messages, batch_cap, loop_state, max_input_tokens=None, catalog=None):
+def guardian_tick_newest_turn_start(rest):
+    """The index in ``rest`` of the newest assistant message: a clearing to the low mark never removes it or what follows."""
+    for index in range(len(rest) - 1, -1, -1):
+        if isinstance(rest[index], dict) and rest[index].get("role") == "assistant":
+            return index
+    return len(rest)
+
+
+def guardian_tick_clearing_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens=0, clear_to_percent=None):
+    """How many of the oldest messages of ``rest`` a clearing removes: what the request needs to fit ``max_input_tokens``
+    (:func:`_guardian_tick_token_overflow`, the behaviour at 100), or, with ``clear_to_percent`` under 100, enough to bring it
+    down to that share of the budget, never into the newest assistant turn and its results."""
+    needed = _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens)
+    percent = guardian_tick_clear_to_percent(clear_to_percent) if clear_to_percent is not None else GUARDIAN_DEFAULT_CLEAR_TO_PERCENT
+    if not max_input_tokens or percent >= 100:
+        return needed
+    low = _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens * percent // 100, catalog_tokens)
+    return max(needed, min(low, guardian_tick_newest_turn_start(rest)))
+
+
+def guardian_tick_cleared_turns(loop_state, removed):
+    """``covers`` of a history record: which of the model's turns (counted by its messages) it holds."""
+    turns = sum(1 for message in removed if isinstance(message, dict) and message.get("role") == "assistant")
+    first = int(loop_state.get("cleared_turns") or 0) + 1
+    loop_state["cleared_turns"] = first - 1 + turns
+    if not turns:
+        return "{} message(s)".format(len(removed))
+    return "model turns {} to {}".format(first, first + turns - 1) if turns > 1 else "model turn {}".format(first)
+
+
+#: Cleared messages are kept in a history buffer in the session state and written out as one history file once the buffer
+#: holds this many bytes (`guardian_settings.history_file_min_bytes`), when the session ends and when it parks on a wait, so a
+#: session that clears a little on every turn does not post one War Room entry per turn.
+GUARDIAN_DEFAULT_HISTORY_FILE_MIN_BYTES = 65536
+#: The threshold of the session this run serves (set from the settings at the start of the run).
+_GUARDIAN_TICK_HISTORY = {"min_bytes": GUARDIAN_DEFAULT_HISTORY_FILE_MIN_BYTES}
+
+
+def guardian_tick_history_min_bytes(value):
+    """`guardian_settings.history_file_min_bytes` as a positive int, else the default."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return GUARDIAN_DEFAULT_HISTORY_FILE_MIN_BYTES
+    return number if number > 0 else GUARDIAN_DEFAULT_HISTORY_FILE_MIN_BYTES
+
+
+def guardian_tick_store_history(loop_state, removed):
+    """Keep the messages a clearing removes, IN FULL as they stood, in the session's history buffer under its history id
+    (`H<n>`, registered when the buffer opens), and write the buffer out as one file once it holds `history_file_min_bytes`.
+    One history id may hold several clearings. Returns the record of the id that holds these messages, or ``None`` when there
+    was nothing to keep."""
+    if not removed or not isinstance(loop_state, dict):
+        return None
+    index = loop_state.setdefault("evidence_index", [])
+    first_turn = int(loop_state.get("cleared_turns") or 0) + 1
+    guardian_tick_cleared_turns(loop_state, removed)
+    buffer = loop_state.get("history_buffer")
+    record = guardian_evidence_find(index, buffer.get("id")) if isinstance(buffer, dict) else None
+    if record is None:
+        history_id = guardian_evidence_next_id(index, "H")
+        name = "guardian-evidence-history-{}-{}.json".format(guardian_tick_file_part(loop_state.get("run_id") or "run"), history_id[1:])
+        record = guardian_evidence_record(index, "history", name, "", "", [], loop_state.get("tick"), pending=True)
+        buffer = {"id": record["id"], "messages": [], "first_turn": first_turn}
+    buffer["messages"] = list(buffer.get("messages") or []) + list(removed)
+    loop_state["history_buffer"] = buffer
+    record["calls"] = list(record.get("calls") or []) + [
+        m["tool_call_id"] for m in removed if isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id")]
+    last_turn = int(loop_state.get("cleared_turns") or 0)
+    first = int(buffer.get("first_turn") or first_turn)
+    record["covers"] = ("model turns {} to {}".format(first, last_turn) if last_turn > first else "model turn {}".format(last_turn)) \
+        if last_turn >= first else "{} message(s)".format(len(buffer["messages"]))
+    text = guardian_evidence_text(buffer["messages"])
+    record.update(bytes=len(text.encode("utf-8", errors="replace")), lines=text.count("\n") + 1)
+    if record["bytes"] >= _GUARDIAN_TICK_HISTORY["min_bytes"]:
+        guardian_tick_flush_history(loop_state)
+    return record
+
+
+def guardian_tick_flush_history(loop_state):
+    """Write the history buffer out as its file (see guardian_evidence_flush_history) and keep its text for this run's reads.
+    Returns whether a file was written."""
+    buffer = loop_state.get("history_buffer") if isinstance(loop_state, dict) else None
+    history_id = buffer.get("id") if isinstance(buffer, dict) else None
+    text = guardian_evidence_flush_history(loop_state)
+    if text is None:
+        return False
+    guardian_tick_remember_text(loop_state, guardian_evidence_find(loop_state.get("evidence_index"), history_id), text)
+    return True
+
+
+#: The full text of every result this run stored, by file: a GuardianEvidenceRead call for one of them is answered from here
+#: (through the same code as the tool) instead of the War Room, where the file may not have arrived yet. Kept for one session.
+_GUARDIAN_TICK_STORED_TEXTS = {"session": None, "texts": {}}
+
+
+def guardian_tick_remember_text(loop_state, record, text):
+    session = loop_state.get("session_id") if isinstance(loop_state, dict) else None
+    if _GUARDIAN_TICK_STORED_TEXTS["session"] != session:
+        _GUARDIAN_TICK_STORED_TEXTS.update(session=session, texts={})
+    _GUARDIAN_TICK_STORED_TEXTS["texts"][(record.get("file"), record.get("file_id") or "")] = text
+
+
+def guardian_tick_stored_text(loop_state, record):
+    """The text of a stored record when this run holds it: a result stored in this run, or history still in the buffer."""
+    if not isinstance(record, dict):
+        return None
+    buffer = loop_state.get("history_buffer") if isinstance(loop_state, dict) else None
+    if record.get("pending") and isinstance(buffer, dict) and buffer.get("id") == record.get("id"):
+        return guardian_evidence_text(list(buffer.get("messages") or []))
+    session = loop_state.get("session_id") if isinstance(loop_state, dict) else None
+    if _GUARDIAN_TICK_STORED_TEXTS["session"] != session:
+        return None
+    return _GUARDIAN_TICK_STORED_TEXTS["texts"].get((record.get("file"), record.get("file_id") or ""))
+
+
+def guardian_tick_read_in_run(tool_call_id, arguments, record, text, tick, run_id, loop_state):
+    """Answer a GuardianEvidenceRead call from the text this run holds, through the same code as the tool and shaped as the
+    bridge shapes the tool's answer (redacted). The call is audited with GuardianAuditWrite, as the bridge audits a call."""
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    except ValueError:
+        args = {}
+    started = time.monotonic()
+    status, error = guardian_evidence_read_gate()
+    answer = None
+    if status == "ok":
+        try:
+            answer = guardian_redact(guardian_strip_issue_section_deep(guardian_evidence_answer(
+                args, str(args.get("evidence") or "").strip() or record["file"], record["file"], text)))
+        except GuardianEvidenceReadError as exc:
+            status, error = "error", "GuardianEvidenceRead: {}".format(exc)
+    audit = guardian_execute("GuardianAuditWrite", {
+        "action": GUARDIAN_EVIDENCE_READER, "target": str(args.get("evidence") or record.get("id")), "status": status,
+        "duration_ms": int((time.monotonic() - started) * 1000), "tick_id": str(tick), "run_id": run_id,
+        "detail": {"answered_from": "this run's memory", "file": record.get("file"), "mode": args.get("mode") or "info"}})
+    guardian_tick_count_audit_write(loop_state, guardian_tick_last_contents(audit["data"]) if audit.get("ok") else None)
+    return {"tool_call_id": tool_call_id, "tool_name": GUARDIAN_EVIDENCE_READER, "status": status, "ok": status == "ok",
+            "result": answer, "error": error, "truncated": False, "truncation_note": None}
+
+
+#: The breadcrumb lists at most this many of the readable ids (the newest), and how many more there are.
+GUARDIAN_TICK_HISTORY_NOTE_MAX_IDS = 8
+
+
+def guardian_tick_history_note(loop_state, record, count):
+    """What replaces cleared messages, in one or two lines: how many, the history id that holds them, and the newest ids that
+    can still be read. Written once, when the clearing happens."""
+    if record is None:
+        return "{} earlier message(s) were cleared to make room; they could not be stored.".format(count)
+    if not guardian_tick_offers_reader(loop_state):
+        return ("{} earlier message(s) ({}) were cleared to make room and stored as {}, which cannot be read in this session (the "
+                "reader of stored results is not offered).".format(count, record["covers"], record["id"]))
+    ids = guardian_evidence_ids(loop_state.get("evidence_index"))
+    shown = ids[-GUARDIAN_TICK_HISTORY_NOTE_MAX_IDS:]
+    more = " and {} earlier".format(len(ids) - len(shown)) if len(ids) > len(shown) else ""
+    return "{} earlier message(s) ({}) were cleared to make room; read them with GuardianEvidenceRead evidence={}. Readable: {}{}.".format(
+        count, record["covers"], record["id"], ", ".join(shown), more)
+
+
+#: Added to a tool message that was cut to fit the input budget, after its whole text was stored.
+GUARDIAN_TICK_SHRUNK_NOTE = " [This tool message was cut to fit the input budget; it is stored whole as {id}{how}.]"
+
+
+def guardian_tick_store_shrunk(loop_state, before, after):
+    """``after`` with every tool message that the fit-to-budget step shortened (it differs from the same position of
+    ``before``) stored whole first and its cut text pointing at the stored id. Without a session state it is ``after``."""
+    if not isinstance(loop_state, dict) or len(before) != len(after):
+        return after
+    fixed = list(after)
+    for position, (original, shortened) in enumerate(zip(before, after)):
+        if not isinstance(original, dict) or not isinstance(shortened, dict) or original.get("role") != "tool" \
+                or shortened.get("content") == original.get("content"):
+            continue
+        content = original.get("content")
+        payload = content
+        if isinstance(content, str):
+            try:
+                payload = json.loads(content)
+            except ValueError:
+                payload = content
+        name = "guardian-evidence-{}-{}-full.json".format(guardian_tick_file_part(original.get("name") or "tool"),
+                                                           guardian_tick_file_part(original.get("tool_call_id") or "call"))
+        text = guardian_evidence_text(payload)
+        file_id, error = guardian_evidence_post(name, text)
+        if error is not None:
+            demisto.error("GuardianReasoningTick: failed to store the tool message {} before cutting it: {}".format(name, error))
+            continue
+        record = guardian_evidence_record(loop_state.setdefault("evidence_index", []), "result", name, file_id, text, payload,
+                                          loop_state.get("tick"), tool=original.get("name"))
+        guardian_tick_remember_text(loop_state, record, text)
+        how = "; read it with GuardianEvidenceRead evidence={}".format(record["id"]) if guardian_tick_offers_reader(loop_state) else ""
+        fixed[position] = dict(shortened, content="{}{}".format(shortened.get("content"), GUARDIAN_TICK_SHRUNK_NOTE.format(
+            id=record["id"], how=how)))
+    return fixed
+
+
+def guardian_tick_compact_messages(messages, batch_cap, loop_state, max_input_tokens=None, catalog=None, clear_to_percent=None):
     """Simple cap + drop-oldest rolling window: keep the system message
     (index 0) plus the most recent messages within `batch_cap`, replacing
     anything dropped with a single breadcrumb note (updated in place across
@@ -7152,8 +8087,9 @@ def guardian_tick_compact_messages(messages, batch_cap, loop_state, max_input_to
         rest = rest[1:]
 
     prefix = head + ([prior_checkpoint] if prior_checkpoint is not None else [])
-    # The newest turn's results are cut to fit rather than dropped (see guardian_tick_fit_newest_results).
-    rest = guardian_tick_fit_newest_results(prefix, rest, max_input_tokens, catalog_tokens)
+    # The newest turn's results are cut to fit rather than dropped (see guardian_tick_fit_newest_results); what a cut
+    # leaves out is stored first.
+    rest = guardian_tick_store_shrunk(loop_state, rest, guardian_tick_fit_newest_results(prefix, rest, max_input_tokens, catalog_tokens))
 
     # `keep_budget` is sized off the ACTUAL prefix length (1 -- just the system
     # message -- or 2, when a real checkpoint carries over) plus one reserved
@@ -7168,9 +8104,7 @@ def guardian_tick_compact_messages(messages, batch_cap, loop_state, max_input_to
     # ceiling is in play (under batch_cap by count), `count_overflow` is 0 and
     # `_guardian_tick_token_overflow` grows it as needed.
     count_overflow = max(len(rest) - keep_budget, 0)
-    overflow = _guardian_tick_token_overflow(
-        prefix, rest, count_overflow, max_input_tokens, catalog_tokens
-    )
+    overflow = guardian_tick_clearing_overflow(prefix, rest, count_overflow, max_input_tokens, catalog_tokens, clear_to_percent)
     if overflow <= 0:
         return prefix + rest
 
@@ -7191,13 +8125,11 @@ def guardian_tick_compact_messages(messages, batch_cap, loop_state, max_input_to
     kept = rest[overflow:]
 
     loop_state["dropped_count"] = loop_state.get("dropped_count", 0) + len(dropped)
+    record = guardian_tick_store_history(loop_state, dropped)
     breadcrumb = {
         "role": "user",
-        "content": "{}{} earlier transcript turn(s) were dropped from this loop's working context to stay "
-        "within the message budget (total dropped so far this run: {}). The full history remains in "
-        "incident Context / the War Room; it just is not replayed to you verbatim.".format(
-            GUARDIAN_BREADCRUMB_PREFIX, len(dropped), loop_state["dropped_count"]
-        ),
+        "content": "{}{} (Cleared so far this run: {} message(s).)".format(
+            GUARDIAN_BREADCRUMB_PREFIX, guardian_tick_history_note(loop_state, record, len(dropped)), loop_state["dropped_count"]),
     }
     return prefix + [breadcrumb] + kept
 
@@ -7209,7 +8141,7 @@ def guardian_tick_compact_for_persist(messages, settings, loop_state, catalog=No
     alone, so every such site must pass the budget -- a count-only call would no longer bound anything, and the
     next tick (a forced summary has no pre-flight of its own) would start from a transcript over the budget."""
     return guardian_tick_compact_messages(
-        messages, settings.get("batch_cap"), loop_state, settings.get("max_input_tokens"), catalog)
+        messages, settings.get("batch_cap"), loop_state, settings.get("max_input_tokens"), catalog, settings.get("clear_to_percent"))
 
 
 # --- Real, summarization-based compaction (GuardianCompact) ------------------
@@ -7221,7 +8153,7 @@ def guardian_tick_compact_for_persist(messages, settings, loop_state, catalog=No
 # keep calling `guardian_tick_compact_messages` directly instead).
 
 
-def guardian_tick_compact_plan(messages, batch_cap, max_input_tokens=None, catalog=None):
+def guardian_tick_compact_plan(messages, batch_cap, max_input_tokens=None, catalog=None, clear_to_percent=None):
     """Pure (no I/O, no mutation) preview of whether/how `messages` would be
     compacted -- mirrors `guardian_tick_compact_messages`'s own
     boundary-aware cut and checkpoint-safety, but returns the PARTITION
@@ -7272,13 +8204,12 @@ def guardian_tick_compact_plan(messages, batch_cap, max_input_tokens=None, catal
         rest = rest[1:]
 
     prefix = head + ([prior_checkpoint] if prior_checkpoint is not None else [])
+    unfit = rest
     rest = guardian_tick_fit_newest_results(prefix, rest, max_input_tokens, catalog_tokens)
     keep_budget = max(batch_cap - len(prefix) - 1, 0) if batch_cap is not None else len(rest)
 
     count_overflow = max(len(rest) - keep_budget, 0)
-    overflow = _guardian_tick_token_overflow(
-        prefix, rest, count_overflow, max_input_tokens, catalog_tokens
-    )
+    overflow = guardian_tick_clearing_overflow(prefix, rest, count_overflow, max_input_tokens, catalog_tokens, clear_to_percent)
     if overflow <= 0:
         return {
             "needed": False,
@@ -7292,7 +8223,7 @@ def guardian_tick_compact_plan(messages, batch_cap, max_input_tokens=None, catal
     while overflow < len(rest) and isinstance(rest[overflow], dict) and rest[overflow].get("role") == "tool":
         overflow += 1
 
-    dropped = rest[:overflow]
+    dropped = unfit[:overflow]
     kept = rest[overflow:]
     return {
         "needed": True,
@@ -7301,6 +8232,9 @@ def guardian_tick_compact_plan(messages, batch_cap, max_input_tokens=None, catal
         "prior_checkpoint": prior_checkpoint,
         "dropped": dropped,
         "kept": kept,
+        # The kept messages as they were before the fit-to-budget step shortened the newest results: the caller stores what
+        # a cut leaves out once the compaction really happens.
+        "kept_before_fit": unfit[overflow:],
     }
 
 
@@ -7478,7 +8412,7 @@ def guardian_tick_attempt_compaction(messages, settings, loop_state, run_id, tri
         plan = guardian_tick_forced_compact_plan(messages, keep_recent)
     else:
         plan = guardian_tick_compact_plan(
-            messages, settings.get("batch_cap"), settings.get("max_input_tokens"), catalog
+            messages, settings.get("batch_cap"), settings.get("max_input_tokens"), catalog, settings.get("clear_to_percent")
         )
     if not plan["needed"]:
         return None, ""
@@ -7523,6 +8457,13 @@ def guardian_tick_attempt_compaction(messages, settings, loop_state, run_id, tri
                 {"kind": "message", "usage": usage, "model": data.get("model")}, run_id, loop_state, trigger
             )
 
+        if plan.get("kept_before_fit") is not None:
+            # the newest results the fit-to-budget step shortened: stored whole once the compaction has really happened
+            kept_messages = guardian_tick_store_shrunk(loop_state, plan["kept_before_fit"], kept_messages)
+        removed = ([plan["prior_checkpoint"]] if plan.get("prior_checkpoint") is not None else []) + list(plan["dropped"])
+        record = guardian_tick_store_history(loop_state, removed)
+        checkpoint = dict(checkpoint, content="{}\n\n{}".format(
+            checkpoint.get("content") or "", guardian_tick_history_note(loop_state, record, len(removed))))
         new_messages = list(plan.get("head") or [plan["system_message"]]) + [checkpoint] + kept_messages
         guardian_tick_prune_executed_calls(loop_state, new_messages)
 
@@ -8065,7 +9006,7 @@ def guardian_tick_parse_verdict_block(text):
 #: open.
 GUARDIAN_NON_EVIDENCE_TOOLS = frozenset((
     "getIncidents", "getEntries", "SearchIncidentsV2", "GuardianMemory", "GuardianCaseNote",
-    "GuardianKBSearch", "GuardianSkillRead", "GuardianAskAnalyst",
+    "GuardianKBSearch", "GuardianSkillRead", "GuardianAskAnalyst", "GuardianEvidenceRead",
     # Cortex platform readers: the issue itself, its case, similar issues and the platform's own remediation text.
     "core-get-issues", "core-get-cases", "core-get-case-extra-data", "core-get-issue-recommendations",
 ))
@@ -8942,6 +9883,7 @@ def guardian_reasoning_tick_run(args):
                          and passes >= loop_state["pass_limit"] - 1)
     triage_run = guardian_tick_is_triage(loop_state)
     guardian_tick_arm_route(loop_state)
+    _GUARDIAN_TICK_HISTORY["min_bytes"] = settings.get("history_file_min_bytes") or GUARDIAN_DEFAULT_HISTORY_FILE_MIN_BYTES
     if GUARDIAN_TICK_USE_CHAIN_TOKEN:
         loop_state["chain_token"] = run_token
         loop_state["driver"] = "scheduled"
@@ -8981,6 +9923,10 @@ def guardian_reasoning_tick_run(args):
         # write `Guardian.Loop` --
         # see guardian_tick_persist_with_merge's docstring. A write that did not happen ends the run
         # as superseded (see `_finish`); one that did is followed by the run status, when it changed.
+        # The history buffer is written out when the session ends or parks on a wait.
+        if isinstance(state, dict) and state.get("history_buffer") and (
+                state.get("status") in GUARDIAN_TICK_FINAL_STATUSES or state.get("pending") or state.get("awaiting_analyst")):
+            guardian_tick_flush_history(state)
         if not guardian_tick_persist_with_merge(state, tick_top_pending_count, incident_id_for_merge, start_token):
             persist_result["written"] = False
             return
@@ -9352,28 +10298,34 @@ def guardian_reasoning_tick_run(args):
         )
 
     # --- Step 6: ensure the tool catalogue is available ----------------------
-    if initial_catalog is not None:
-        # Tick 0 already built it in Step 2 above -- reuse that result
-        # straight from the executeCommand response rather than re-reading
-        # `Guardian.ToolCatalog` via `demisto.context()` (which would still be
-        # the pre-invocation snapshot here, not what GuardianToolCatalogBuilder
-        # just wrote moments ago within this SAME execution -- see the
-        # "Component callers" comment block) or re-invoking the builder a
-        # second time.
-        catalog = initial_catalog
-    else:
-        catalog = guardian_ctx_read("ToolCatalog")
-        if not isinstance(catalog, list):
-            catalog_result = guardian_tick_call_tool_catalog_builder(settings.get("model_params"))
-            if not catalog_result["ok"]:
-                loop_state["status"] = "error"
-                _persist(loop_state)
-                return _finish(
-                    "tick {}: tool catalogue unavailable ({}) -- stopping.".format(tick, catalog_result["error"]),
-                    reschedule=False,
-                    loop_state=loop_state,
-                )
-            catalog = catalog_result["data"]
+    # A session sends the tool list it began with (kept in its state as text, so it is the same bytes on every turn): nothing
+    # outside the session (`!guardian-tools`, a sub-agent dispatch) changes it. The bridge still decides at call time what
+    # may run, from the allowlist in force.
+    catalog = guardian_tick_session_catalog(loop_state)
+    if catalog is None:
+        if initial_catalog is not None:
+            # Tick 0 already built it in Step 2 above -- reuse that result
+            # straight from the executeCommand response rather than re-reading
+            # `Guardian.ToolCatalog` via `demisto.context()` (which would still be
+            # the pre-invocation snapshot here, not what GuardianToolCatalogBuilder
+            # just wrote moments ago within this SAME execution -- see the
+            # "Component callers" comment block) or re-invoking the builder a
+            # second time.
+            catalog = initial_catalog
+        else:
+            catalog = guardian_ctx_read("ToolCatalog")
+            if not isinstance(catalog, list):
+                catalog_result = guardian_tick_call_tool_catalog_builder(settings.get("model_params"))
+                if not catalog_result["ok"]:
+                    loop_state["status"] = "error"
+                    _persist(loop_state)
+                    return _finish(
+                        "tick {}: tool catalogue unavailable ({}) -- stopping.".format(tick, catalog_result["error"]),
+                        reschedule=False,
+                        loop_state=loop_state,
+                    )
+                catalog = catalog_result["data"]
+        catalog = guardian_tick_keep_session_catalog(loop_state, catalog)
 
     # Prompt-side tiering (see guardian_tick_select_catalog_tier's docstring):
     # offer only the narrow evidence-gathering tool set until this run has
@@ -9637,14 +10589,17 @@ def guardian_reasoning_tick_run(args):
                     # (avoids the redundant call + its cost); reuse that
                     # prior result, restamped with THIS call's own id, plus a
                     # note telling the model to stop repeating the call.
-                    tool_result = guardian_tick_build_repeat_note(prior["last_result"], tool_call_id)
+                    tool_result = guardian_tick_build_repeat_note(prior["last_result"], tool_call_id, guardian_tick_repeat_location(
+                        loop_state, messages, prior["last_result"]))
                     executed_calls[call_fp] = {
                         "count": prior.get("count", 1) + 1,
                         "first_tick": prior.get("first_tick", tick),
                         "last_result": prior["last_result"],
                     }
                     repeat_calls += 1
-                elif tool_dispatch_counts.get(tool_name, 0) >= max_same_tool:
+                elif tool_dispatch_counts.get(tool_name, 0) >= max_same_tool and tool_name != GUARDIAN_EVIDENCE_READER:
+                    # The reader pages through one stored result with different arguments each time: the per-tool cap would
+                    # stop it after a few pages, so only the identical-call guard above applies to it.
                     # Per-tool-NAME cap: the model already dispatched this tool the max times this
                     # run (even with VARYING args, which slip the exact-fingerprint guard above --
                     # e.g. `domain` returning null every call). Do NOT dispatch again; hand back a
@@ -9746,6 +10701,8 @@ def guardian_reasoning_tick_run(args):
             if tool_result.get("status") != "ok":
                 had_failure = True
             tool_names.append(tool_name or "?")
+            tool_result = guardian_tick_store_if_cut(
+                tool_result, result_cap, loop_state, tick, (tool_call.get("function") or {}).get("arguments"))
             messages.append(guardian_tick_tool_message(tool_result, result_cap))
 
         if deferred_calls:

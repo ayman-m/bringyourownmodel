@@ -760,7 +760,9 @@ def test_a_small_measured_window_caps_the_tier_budget(monkeypatch):
     data = tcb.guardian_build_tool_catalog()["data"]
     assert data["max_tool_def_tokens"] == 4800
     assert data["max_tool_def_tokens_source"] == "tier, capped to 60% of max_input_tokens"
-    assert data["token_estimate"] <= 4800
+    # the built-in reader is offered outside the budget; everything else fits it
+    budgeted = [tool for tool in data["catalog"] if tool["function"]["name"] not in data["built_in"]]
+    assert tcb.guardian_estimate_tokens(json.dumps(budgeted)) <= 4800
 
 
 def test_an_operator_override_in_the_profile_list_sets_the_budget_without_a_cap(monkeypatch):
@@ -1016,3 +1018,61 @@ def test_on_box_numbers_add_up_with_the_denylisted_and_operator_only_commands_as
     assert summary["total_commands"] == 7
     assert summary["allowlisted_present"] == 1 and summary["not_allowlisted"] == 3
     assert summary["total_commands"] - summary["allowlisted_present"] - summary["not_allowlisted"] == len(remainder)
+
+
+def test_the_arguments_only_the_reasoning_loop_fills_in_are_never_offered_to_the_model():
+    command = {"name": "GuardianEvidenceRead", "description": "reads", "arguments": [
+        {"name": "evidence", "required": True, "description": "id"}, {"name": "file", "description": "set by the loop"},
+        {"name": "file_id"}, {"name": "limit_bytes"}, {"name": "mode"}]}
+    schema = tcb.guardian_command_to_tool_schema(command)
+    assert list(schema["function"]["parameters"]["properties"]) == ["evidence", "mode"]
+    dispatch = {"name": "GuardianSubagentDispatch", "arguments": [{"name": "specialist"}, {"name": "evidence_from"}]}
+    assert list(tcb.guardian_command_to_tool_schema(dispatch)["function"]["parameters"]["properties"]) == ["specialist"]
+
+
+# --- the reader of stored results is always offered, outside the tool budget ------------------------------------------------
+
+
+READER_COMMAND = _command("GuardianEvidenceRead", description="Reads part of a stored result.", arguments=[
+    {"name": "evidence", "required": True, "description": "id"}, {"name": "file", "description": "set by the loop"}])
+
+
+def _padded_tools(count):
+    return [_command("tool{:02d}".format(n), description="d" * 200, arguments=[{"name": "a", "description": "x" * 100}])
+            for n in range(count)]
+
+
+def test_the_reader_is_offered_last_outside_the_tool_budget_and_displaces_nothing(monkeypatch):
+    tools = _padded_tools(30)
+    names = [t["name"] for t in tools]
+    budget = {"max_tool_def_tokens": 1500}
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"B": tools}))
+    _install_default_lists(monkeypatch, allowlist={"commands": names}, settings=budget)
+    without = [fn["function"]["name"] for fn in tcb.guardian_build_tool_catalog()["data"]["catalog"]]
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"B": tools + [READER_COMMAND]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": names + ["GuardianEvidenceRead"]}, settings=budget)
+    data = tcb.guardian_build_tool_catalog()["data"]
+    with_reader = [fn["function"]["name"] for fn in data["catalog"]]
+
+    assert with_reader == without + ["GuardianEvidenceRead"] and data["built_in"] == ["GuardianEvidenceRead"]
+    assert "GuardianEvidenceRead" not in data["dropped_by_budget"]
+    assert list(data["catalog"][-1]["function"]["parameters"]["properties"]) == ["evidence"]
+
+
+def test_the_reader_is_offered_when_the_allowlist_in_force_does_not_name_it(monkeypatch):
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"B": [IP_COMMAND, READER_COMMAND]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": ["ip"]})
+    names = [fn["function"]["name"] for fn in tcb.guardian_build_tool_catalog()["data"]["catalog"]]
+    assert names == ["ip", "GuardianEvidenceRead"]
+
+
+def test_the_reader_is_not_offered_when_denied_or_not_installed(monkeypatch):
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"B": [IP_COMMAND, READER_COMMAND]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": ["ip"]},
+                           denylist={"protected_lists": [], "denied": ["GuardianEvidenceRead"]})
+    data = tcb.guardian_build_tool_catalog()["data"]
+    assert [fn["function"]["name"] for fn in data["catalog"]] == ["ip"] and data["built_in"] == []
+    assert "GuardianEvidenceRead" in data["excluded_by_denylist"]
+    monkeypatch.setattr(tcb.demisto, "getAllSupportedCommands", _all_supported_stub({"B": [IP_COMMAND]}))
+    _install_default_lists(monkeypatch, allowlist={"commands": ["ip"]})
+    assert [fn["function"]["name"] for fn in tcb.guardian_build_tool_catalog()["data"]["catalog"]] == ["ip"]

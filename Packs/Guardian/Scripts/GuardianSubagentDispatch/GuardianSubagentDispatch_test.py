@@ -5,6 +5,20 @@ import pytest
 import GuardianSubagentDispatch as gsd
 
 
+
+@pytest.fixture(autouse=True)
+def stored_files(monkeypatch):
+    """The files the dispatcher posts are kept in memory: the stock fileResult writes them to the current directory."""
+    posted = []
+
+    def file_result(name, data):
+        posted.append({"name": name, "data": data})
+        return {"Type": 3, "File": name, "FileID": "fid-{}".format(len(posted))}
+
+    monkeypatch.setattr(gsd, "fileResult", file_result)
+    return posted
+
+
 # --- fixtures / test harness --------------------------------------------------
 
 #: Mirrors the phishing-analyst's real allowed_tools -- plus a couple of
@@ -342,7 +356,7 @@ def test_resolve_tool_subset_strips_self_even_if_registry_named_it(monkeypatch):
     fake_entry = {"allowed_tools": ("url", "GuardianSubagentDispatch", "domain")}
     resolved = gsd.guardian_subagent_resolve_tool_subset(fake_entry)
     assert "GuardianSubagentDispatch" not in resolved
-    assert resolved == ("url", "domain")
+    assert resolved == ("url", "domain", "GuardianEvidenceRead")
 
 
 # --- real dispatch through GuardianToolBridge (in-scope calls) ------------------
@@ -748,3 +762,121 @@ def test_the_yml_declares_the_two_new_outputs():
     import yaml
     outputs = [o["contextPath"] for o in yaml.safe_load(pathlib.Path(gsd.__file__).with_suffix(".yml").read_text())["outputs"]]
     assert "Guardian.SubagentResult.bounded_reason" in outputs and "Guardian.SubagentResult.seconds" in outputs
+
+
+# --- what the specialist cannot see whole is stored, and it can read it -----------------------------------------------
+
+
+READER_CATALOG = FULL_CATALOG + [{"type": "function", "function": {"name": "GuardianEvidenceRead", "description": "reads", "parameters": {}}}]
+
+
+def test_every_specialist_is_offered_the_reader():
+    for entry in gsd.GUARDIAN_SUBAGENT_REGISTRY.values():
+        assert "GuardianEvidenceRead" in gsd.guardian_subagent_resolve_tool_subset(entry)
+
+
+def test_a_result_the_bridge_cut_is_stored_from_the_sessions_next_id(monkeypatch, stored_files):
+    monkeypatch.setattr(gsd.demisto, "results", lambda entry: stored_files[-1].update(entry=entry))
+    payload = {"rows": [{"url": "http://example.org/{}".format(n)} for n in range(50)]}
+
+    def bridge(command, args):
+        return {"ok": True, "error": None, "data": [{"Contents": {"tool_result": {
+            "tool_call_id": args["tool_call_id"], "tool_name": "url", "status": "ok", "ok": True, "result": "head...tail",
+            "error": None, "truncated": True, "truncation_note": "cut."}, "full_payload": payload}}]}
+
+    monkeypatch.setattr(gsd, "guardian_execute", bridge)
+    store = gsd.guardian_subagent_new_store(evidence_from=4, reader_limit=4000)
+    call = {"id": "c1", "type": "function", "function": {"name": "url", "arguments": json.dumps({"url": "http://example.org"})}}
+
+    result = gsd.guardian_subagent_dispatch_one_tool_call(call, ("url",), "42", "subagent:x", store)
+
+    assert stored_files[0]["name"] == "guardian-evidence-subagent-url-c1.json" and stored_files[0]["entry"]["Tags"] == ["guardian-evidence"]
+    record = store["index"][0]
+    assert record["id"] == "E4" and record["origin"] == "subagent" and json.loads(stored_files[0]["data"]) == payload
+    assert result["evidence"]["id"] == "E4" and "GuardianEvidenceRead evidence=E4" in result["truncation_note"]
+
+
+def test_the_specialist_reads_from_the_dispatchs_own_index_and_an_unknown_id_makes_no_call(monkeypatch):
+    calls = []
+    monkeypatch.setattr(gsd, "guardian_execute", lambda command, args: calls.append(json.loads(args["tool_args"])) or {
+        "ok": True, "error": None, "data": [{"Contents": {"tool_result": {"tool_call_id": "c", "tool_name": "GuardianEvidenceRead",
+                                                                          "status": "ok", "ok": True, "result": {}, "error": None}}}]})
+    store = gsd.guardian_subagent_new_store(evidence_from=2, reader_limit=4000)
+    store["index"].append({"id": "E2", "file": "guardian-evidence-subagent-url-c1.json", "file_id": "fid-1"})
+    read = {"id": "c", "type": "function", "function": {"name": "GuardianEvidenceRead", "arguments": json.dumps({"evidence": "E2", "file": "x.json"})}}
+    gsd.guardian_subagent_dispatch_one_tool_call(read, ("GuardianEvidenceRead",), "42", "subagent:x", store)
+    assert calls[0] == {"evidence": "E2", "file": "guardian-evidence-subagent-url-c1.json", "file_id": "fid-1", "limit_bytes": 4000}
+    unknown = dict(read, function={"name": "GuardianEvidenceRead", "arguments": json.dumps({"evidence": "E9"})})
+    answer = gsd.guardian_subagent_dispatch_one_tool_call(unknown, ("GuardianEvidenceRead",), "42", "subagent:x", store)
+    assert answer["status"] == "error" and "E2" in answer["error"] and len(calls) == 1
+
+
+def test_a_run_returns_what_it_stored_and_an_omitted_result_is_stored_too(monkeypatch, stored_files):
+    budget = 28258
+    monkeypatch.setattr(gsd, "guardian_run_model_params", lambda: (_run_numbers(budget, "small"), "snapshot"))
+    huge = lambda name, args: {"tool_call_id": "c", "tool_name": name, "status": "ok", "ok": True,  # noqa: E731
+                               "result": "r" * 400000, "error": None}
+    calls = [{"id": "c{}".format(i), "type": "function", "function": {"name": "url", "arguments": json.dumps({"url": "http://x/{}".format(i)})}}
+             for i in range(6)]
+    turns = [{"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": calls}}]}] * 2
+    sink = _install(monkeypatch, llm_turns=turns + [_assistant_final("summary")], bridge_handler=huge, catalog=READER_CATALOG)
+
+    result = gsd.guardian_subagent_run("phishing-analyst", "check the url", 2, evidence_from=7)
+
+    stored = result["data"]["stored"]
+    assert stored and stored[0]["id"] == "E7" and all(r["origin"] == "subagent" for r in stored)
+    assert len({r["id"] for r in stored}) == len(stored) == len(stored_files)
+    sent = _decode(sink["llm_calls"][1]["messages"])
+    omitted = [m["content"] for m in sent if m.get("role") == "tool" and m["content"].startswith(gsd.GUARDIAN_SUBAGENT_TOOL_OMITTED_NOTE)]
+    assert omitted and all("stored whole as E" in text for text in omitted)
+
+
+def test_a_specialist_reads_its_own_stored_result_inside_one_dispatch(monkeypatch, stored_files):
+    payload = {"rows": [{"url": "http://example.org/{}".format(n), "verdict": "bad" if n == 7 else "good"} for n in range(40)]}
+    audits = []
+
+    def execute(command, args):
+        if command == "GuardianAuditWrite":
+            audits.append(args)
+            return {"ok": True, "error": None, "data": [{"Contents": "ok"}]}
+        if command == "getList":
+            lists = {"guardian_kill_switch": {"enabled": False}, "guardian_tool_denylist": {"denied": [], "protected_lists": []}}
+            return {"ok": True, "error": None, "data": [{"Contents": json.dumps(lists[args["listName"]])}]}
+        if args["tool_name"] == "GuardianEvidenceRead":
+            raise AssertionError("the specialist's own stored result is read from memory, not through the tool")
+        return {"ok": True, "error": None, "data": [{"Contents": {"tool_result": {
+            "tool_call_id": args["tool_call_id"], "tool_name": "url", "status": "ok", "ok": True, "result": "head...tail",
+            "error": None, "truncated": True, "truncation_note": "cut."}, "full_payload": payload}}]}
+
+    monkeypatch.setattr(gsd, "guardian_execute", execute)
+    store = gsd.guardian_subagent_new_store(evidence_from=3, reader_limit=4000)
+    tools = ("url", "GuardianEvidenceRead")
+    gsd.guardian_subagent_dispatch_one_tool_call(
+        {"id": "c1", "type": "function", "function": {"name": "url", "arguments": "{}"}}, tools, "42", "subagent:x", store)
+    read = {"id": "c2", "type": "function", "function": {"name": "GuardianEvidenceRead",
+                                                         "arguments": json.dumps({"evidence": "E3", "mode": "rows", "where": "verdict=bad"})}}
+
+    answer = gsd.guardian_subagent_dispatch_one_tool_call(read, tools, "42", "subagent:x", store)
+
+    assert answer["status"] == "ok" and answer["result"]["found"] == [{"row": 8, "url": "http://example.org/7", "verdict": "bad"}]
+    assert audits[-1]["action"] == "GuardianEvidenceRead" and audits[-1]["detail"]["answered_from"] == "this dispatch's memory"
+
+
+def test_a_reader_the_denylist_removed_is_neither_offered_nor_answered_inside_a_dispatch(monkeypatch, stored_files):
+    budget = 28258
+    monkeypatch.setattr(gsd, "guardian_run_model_params", lambda: (_run_numbers(budget, "small"), "snapshot"))
+    huge = lambda name, args: {"tool_call_id": "c", "tool_name": name, "status": "ok", "ok": True,  # noqa: E731
+                               "result": "r" * 400000, "error": None}
+    call = {"id": "c0", "type": "function", "function": {"name": "url", "arguments": json.dumps({"url": "http://example.org"})}}
+    read = {"id": "c1", "type": "function", "function": {"name": "GuardianEvidenceRead", "arguments": json.dumps({"evidence": "E1"})}}
+    turns = [{"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [call]}}]},
+             {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [read]}}]}]
+    sink = _install(monkeypatch, llm_turns=turns + [_assistant_final("summary")], bridge_handler=huge, catalog=FULL_CATALOG)
+
+    gsd.guardian_subagent_run("phishing-analyst", "check the url", 3)
+
+    sent = _decode(sink["llm_calls"][-1]["messages"])
+    tool_texts = [m["content"] for m in sent if m.get("role") == "tool"]
+    assert "cannot be read from inside this session" in tool_texts[0]
+    assert "outside this subagent's filtered tool subset" in tool_texts[1]
+    assert not [c for c in sink["bridge_calls"] if c["tool_name"] == "GuardianEvidenceRead"]

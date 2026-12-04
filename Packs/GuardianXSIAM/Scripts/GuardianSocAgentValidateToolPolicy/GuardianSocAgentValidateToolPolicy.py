@@ -14,6 +14,9 @@ from CommonServerPython import *  # noqa: F401
 RUNTIME_ALLOWLIST = "guardian_tool_allowlist_runtime"
 BASELINE_ALLOWLIST = "guardian_tool_allowlist"
 AVAILABLE_TOOLS = "guardian_tool_available"
+#: Tools every Guardian session has whatever the allowlist says (see GuardianSocAgentApplyToolPolicy): reported as built in,
+#: never as missing from the list.
+BUILT_IN_TOOLS = ("GuardianEvidenceRead",)
 
 
 def _error_text(entries):
@@ -87,11 +90,12 @@ def guardian_soc_agent_validate_policy():
     if not isinstance(rows, list):
         return {"valid": False, "source": source, "allowed": selected, "error": "availability snapshot must contain a commands array"}
     available = {row.get("name").strip() for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"].strip()}
-    unavailable = [name for name in selected if name not in available]
+    unavailable = [name for name in selected if name not in available and name not in BUILT_IN_TOOLS]
     return {
         "valid": not duplicates and not invalid and not unavailable,
         "source": source,
-        "allowed": selected,
+        "allowed": selected + [name for name in BUILT_IN_TOOLS if name not in selected],
+        "built_in": list(BUILT_IN_TOOLS),
         "available_count": len(available),
         "unavailable": unavailable,
         "duplicates": duplicates,

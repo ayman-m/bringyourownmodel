@@ -4345,3 +4345,63 @@ def test_task_complete_is_not_denied_and_parks_for_approval_when_an_operator_all
     assert tool_result["status"] == "pending_approval"
     assert executed == []
     assert len(audit["calls"]) == 1 and audit["calls"][0]["status"] != "denied"
+
+
+# --- a stored-result file a Guardian script posts is passed on, never read as the result ----------------------------------
+
+
+def test_a_stored_result_file_of_a_script_run_through_the_bridge_is_passed_on_and_left_out_of_the_result(monkeypatch):
+    stored = {"Type": 3, "Contents": "", "File": "guardian-evidence-subagent-url-c1.json", "FileID": "f1", "Tags": ["guardian-evidence"]}
+    other = {"Type": 3, "Contents": "", "File": "screenshot.png", "FileID": "f2"}
+    summary = {"Type": 1, "Contents": {"summary": "done", "stored": [{"id": "E3"}]}}
+    _install_gates(monkeypatch, allowlist={"commands": ["GuardianSubagentDispatch"]}, policy={},
+                   command_handlers={"GuardianSubagentDispatch": lambda args: [stored, other, summary]})
+    passed_on = []
+    monkeypatch.setattr(gtb.demisto, "results", passed_on.append)
+
+    result = gtb.guardian_tool_bridge_run("GuardianSubagentDispatch", {"specialist": "phishing-analyst", "task": "t"})
+
+    assert passed_on == [stored]
+    assert result["data"]["tool_result"]["result"] == ["", {"summary": "done", "stored": [{"id": "E3"}]}]
+
+
+# --- the reader of stored results is always allowed, and it is the only name that is ---------------------------------------
+
+
+_READER_ANSWER = {"evidence": "E1", "mode": "info"}
+
+
+def test_the_reader_is_allowed_without_an_allowlist_or_policy_entry(monkeypatch):
+    audit = _install_gates(monkeypatch, allowlist={"commands": ["ip"]}, runtime_allowlist={"commands": ["ip"]}, policy={},
+                           command_handlers={"GuardianEvidenceRead": _ok_handler(_READER_ANSWER)})
+    result = gtb.guardian_tool_bridge_run("GuardianEvidenceRead", {"evidence": "E1"})
+    tool_result = result["data"]["tool_result"]
+    assert tool_result["status"] == "ok" and tool_result["result"] == _READER_ANSWER
+    assert audit["calls"][-1]["action"] == "GuardianEvidenceRead" and audit["calls"][-1]["status"] == "ok"
+
+
+def test_the_reader_is_denied_when_the_denylist_names_it(monkeypatch):
+    _install_gates(monkeypatch, allowlist={"commands": ["ip"]}, policy={},
+                   denylist={"denied": ["GuardianEvidenceRead"], "protected_lists": []},
+                   command_handlers={"GuardianEvidenceRead": _ok_handler(_READER_ANSWER)})
+    tool_result = gtb.guardian_tool_bridge_run("GuardianEvidenceRead", {"evidence": "E1"})["data"]["tool_result"]
+    assert tool_result["status"] == "denied" and tool_result["result"] is None
+
+
+def test_the_reader_is_halted_by_the_kill_switch(monkeypatch):
+    _install_gates(monkeypatch, kill_switch={"enabled": True}, command_handlers={"GuardianEvidenceRead": _ok_handler(_READER_ANSWER)})
+    assert gtb.guardian_tool_bridge_run("GuardianEvidenceRead", {"evidence": "E1"})["data"]["tool_result"]["status"] == "halted"
+
+
+def test_the_reader_is_denied_when_the_allowlist_cannot_be_read(monkeypatch):
+    _install_gates(monkeypatch, list_errors={"guardian_tool_allowlist": "Internal Server Error (500)"}, policy={},
+                   command_handlers={"GuardianEvidenceRead": _ok_handler(_READER_ANSWER)})
+    assert gtb.guardian_tool_bridge_run("GuardianEvidenceRead", {"evidence": "E1"})["data"]["tool_result"]["status"] == "denied"
+
+
+def test_no_other_name_has_the_readers_standing(monkeypatch):
+    assert gtb.GUARDIAN_BRIDGE_ALWAYS_ALLOWED == frozenset({"GuardianEvidenceRead"})
+    for name in ("GuardianSkillRead", "GuardianMemory", "getEntries", "GuardianEvidenceRead2", "guardianevidenceread"):
+        _install_gates(monkeypatch, allowlist={"commands": ["ip"]}, runtime_allowlist={"commands": ["ip"]}, policy={},
+                       command_handlers={name: _ok_handler({"x": 1})})
+        assert gtb.guardian_tool_bridge_run(name, {})["data"]["tool_result"]["status"] == "denied", name

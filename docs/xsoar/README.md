@@ -221,7 +221,7 @@ The automations and integrations run in Docker images. A server that cannot reac
 
 | Image | Used by |
 |---|---|
-| `demisto/python3:3.11.10.116949` | all 91 automations, and the integrations Guardian Cohere, Guardian OpenAI-Compatible and Guardian GLM |
+| `demisto/python3:3.11.10.116949` | all 92 automations, and the integrations Guardian Cohere, Guardian OpenAI-Compatible and Guardian GLM |
 | `demisto/crypto:1.0.0.13447173` | the integration Guardian Foundry |
 | `demisto/googleapi-python3:1.0.0.10507473` | the integration Guardian Vertex |
 

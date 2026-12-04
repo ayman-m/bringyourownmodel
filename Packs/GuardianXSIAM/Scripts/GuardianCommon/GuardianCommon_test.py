@@ -2575,3 +2575,56 @@ def test_the_view_of_a_session_is_its_context_copy(monkeypatch):
 def test_the_view_of_an_incident_with_no_session(monkeypatch, loop):
     monkeypatch.setattr(gc, "guardian_ctx_read", lambda key, default=None: loop if key == "Loop" else default)
     assert gc.guardian_session_view("77") == {"found": False, "readable": True, "status": None, "owned": False, "record": None, "state": None, "heartbeat": None}
+
+
+# --- stored results (the evidence helpers) -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name, ok", [
+    ("guardian-evidence-ip-call_1.json", True),
+    ("guardian-evidence-history-77-2.json", True),
+    ("guardian-evidence-getEntries-call:9.json", True),
+    ("guardian-evidence-x.txt", False),
+    ("guardian-evidence-../etc.json", False),
+    ("guardian-evidence-a b.json", False),
+    ("report.json", False),
+    (None, False),
+])
+def test_only_the_names_of_stored_files_are_accepted(name, ok):
+    assert gc.guardian_evidence_file_ok(name) is ok
+
+
+def test_the_shape_names_the_lists_of_objects_and_their_fields():
+    payload = {"total": 2, "data": [{"host": "h1", "user": "u1"}, {"host": "h2", "action": "logon"}], "meta": {"rows": [{"a": 1}]}}
+    shape = gc.guardian_evidence_shape(payload)
+    assert shape.startswith("JSON object, ")
+    assert "data: 2 rows (host, user, action)" in shape and "meta.rows: 1 rows (a)" in shape
+    assert gc.guardian_evidence_shape([{"x": 1}] * 3).endswith("$: 3 rows (x)")
+    assert gc.guardian_evidence_shape("one\ntwo") == "text, 2 line(s)"
+    assert len(gc.guardian_evidence_shape({"k{}".format(i): [{"f" * 50: 1}] for i in range(40)})) <= gc.GUARDIAN_EVIDENCE_SHAPE_MAX_CHARS
+
+
+def test_records_get_the_next_id_of_their_kind():
+    index = []
+    first = gc.guardian_evidence_record(index, "result", "guardian-evidence-ip-c1.json", "f1", "{}", {}, 3, tool="ip",
+                                        arguments='{"ip": "192.0.2.7", "api_key": "s3cr3tvalue"}')
+    gc.guardian_evidence_record(index, "history", "guardian-evidence-history-7-1.json", "", "[]", [], 4, covers="turns 1-3")
+    third = gc.guardian_evidence_record(index, "result", "guardian-evidence-ip-c2.json", "", "x", "x", 5)
+    assert [r["id"] for r in index] == ["E1", "H1", "E2"] and third["id"] == "E2"
+    assert first["tool"] == "ip" and "192.0.2.7" in first["args"] and index[1]["covers"] == "turns 1-3"
+    assert gc.guardian_evidence_find(index, "h1") is index[1] and gc.guardian_evidence_find(index, "E9") is None
+    assert gc.guardian_evidence_ids(index) == ["E1", "H1", "E2"]
+
+
+def test_a_post_tags_the_file_and_returns_its_id(monkeypatch):
+    posted = []
+    monkeypatch.setattr(gc, "fileResult", lambda name, data: {"Type": 3, "File": name, "FileID": "fid-1"})
+    monkeypatch.setattr(gc.demisto, "results", posted.append)
+    assert gc.guardian_evidence_post("guardian-evidence-ip-c1.json", "{}") == ("fid-1", None)
+    assert posted[0]["Tags"] == ["guardian-evidence"] and posted[0]["IgnoreAutoExtract"] is True
+
+    def broken(entry):
+        raise RuntimeError("no War Room")
+    monkeypatch.setattr(gc.demisto, "results", broken)
+    file_id, error = gc.guardian_evidence_post("guardian-evidence-ip-c1.json", "{}")
+    assert file_id is None and "no War Room" in error

@@ -32,7 +32,8 @@ def test_applies_only_a_valid_available_policy(monkeypatch):
     writes, audits = _install(monkeypatch, '{"commands": ["ip", "domain"]}', ["ip", "domain"])
     ok, result = apply.guardian_soc_agent_apply_tool_policy("approved after review")
     assert ok is True
-    assert writes == [{"commands": ["ip", "domain"]}]
+    assert writes == [{"commands": ["ip", "domain", "GuardianEvidenceRead"]}]  # the built-in reader is always written
+    assert result["built_in"] == ["GuardianEvidenceRead"]
     assert audits[0]["detail"]["reason"] == "approved after review"
     assert result["audited"] is True
 
@@ -100,3 +101,9 @@ def test_main_success_with_failed_audit_still_reports_success_plus_a_warning(mon
     monkeypatch.setattr(apply.demisto, "args", lambda: {"reason": "approved after review"})
     apply.main()
     assert apply.RESULTS[0].readable_output.startswith("Applied 1 command(s). Warning: audit log write failed")
+
+
+def test_the_reader_is_written_once_when_the_policy_already_names_it(monkeypatch):
+    writes, _audits = _install(monkeypatch, '{"commands": ["GuardianEvidenceRead", "ip"]}', ["ip", "GuardianEvidenceRead"])
+    ok, _result = apply.guardian_soc_agent_apply_tool_policy("reviewed")
+    assert ok is True and writes == [{"commands": ["GuardianEvidenceRead", "ip"]}]

@@ -530,3 +530,15 @@ def test_a_stalled_run_limit_under_twelve_minutes_is_raised_to_twelve(monkeypatc
     for stored, used in ((3, 12), (11, 12), (12, 12), (15, 15), (40, 40)):
         FakeServer(monkeypatch, lists=settings_list(stalled_run_minutes=stored))
         assert stop.guardian_stop_settings()["stalled_run_minutes"] == used, stored
+
+
+def test_a_session_stopped_here_writes_its_history_buffer_out(monkeypatch):
+    posted = []
+    monkeypatch.setattr(stop, "fileResult", lambda name, data: posted.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-h"})
+    monkeypatch.setattr(stop.demisto, "results", lambda entry: None)
+    monkeypatch.setattr(stop.demisto, "context", lambda: {})
+    state = dict({"status": "running", "tick": 4, "run_id": "77"}, **{"evidence_index": [{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history", "pending": True}],
+                "history_buffer": {"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]}})
+    final = stop.guardian_stop_final_state({"state": state}, "77", {"id": "s1", "kind": "stop", "text": "", "by": "", "args": {}}, "stopped")
+    assert final["status"] == "stopped" and "history_buffer" not in final and final["evidence_index"][0]["file_id"] == "fid-h"
+    assert json.loads(posted[0][1]) == [{"role": "tool", "content": "cleared"}]

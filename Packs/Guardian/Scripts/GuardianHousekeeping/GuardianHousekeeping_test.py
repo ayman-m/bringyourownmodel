@@ -1653,3 +1653,15 @@ def test_a_stalled_run_limit_under_twelve_minutes_is_raised_to_twelve(monkeypatc
     data = {} if stored is None else {"stalled_run_minutes": stored}
     _install(monkeypatch, {"getList": _get_list_router({"guardian_settings": json.dumps(data)})})
     assert hk.guardian_hk_load_settings()["stalled_run_minutes"] == used
+
+
+def test_a_stalled_session_closed_here_writes_its_history_buffer_out(monkeypatch):
+    posted, written = [], []
+    monkeypatch.setattr(hk, "fileResult", lambda name, data: posted.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-h"})
+    monkeypatch.setattr(hk.demisto, "results", lambda entry: None)
+    monkeypatch.setattr(hk, "guardian_loopstate_write_fenced", lambda incident_id, value, token: written.append(value) or True)
+    state = dict({"status": "running", "tick": 4, "run_id": "77"}, **{"evidence_index": [{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history", "pending": True}],
+                "history_buffer": {"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]}})
+    assert hk.guardian_hk_close_loop_state("77", {"token": "t"}, state, "stalled") is True
+    final = hk.guardian_loopstate_unpack(written[0])
+    assert final["status"] == "stopped" and "history_buffer" not in final and len(posted) == 1
