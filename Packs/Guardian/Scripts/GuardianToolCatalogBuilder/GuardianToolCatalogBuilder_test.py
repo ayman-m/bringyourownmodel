@@ -1020,6 +1020,22 @@ def test_on_box_numbers_add_up_with_the_denylisted_and_operator_only_commands_as
     assert summary["total_commands"] - summary["allowlisted_present"] - summary["not_allowlisted"] == len(remainder)
 
 
+def test_the_on_box_table_never_counts_a_built_in_tool_as_left_out_when_an_older_allowlist_does_not_name_it():
+    supported = {"Guardian": [_command("GuardianEvidenceRead"), _command("GuardianSkillRead")], "Brand": [_command("ad-get-user")]}
+    summary = tcb.guardian_summarize_on_box(supported, ["ad-get-user"], set(), set())
+    left_out = {name for row in summary["brands"] for name in row["read_examples"]}
+    assert summary["allowlisted_present"] == 2 and summary["not_allowlisted"] == 1 and "GuardianEvidenceRead" not in left_out
+    assert [row["brand"] for row in summary["brands"]] == ["Guardian"] and summary["brands"][0]["commands"] == 1
+
+
+def test_the_on_box_table_counts_a_denylisted_built_in_tool_as_neither_allowed_nor_left_out():
+    supported = {"Guardian": [_command("GuardianEvidenceRead"), _command("GuardianSkillRead")], "Brand": [_command("ad-get-user")]}
+    summary = tcb.guardian_summarize_on_box(supported, ["ad-get-user"], {"GuardianEvidenceRead"}, set())
+    left_out = {name for row in summary["brands"] for name in row["read_examples"]}
+    assert summary["total_commands"] == 3 and summary["allowlisted_present"] == 1 and summary["not_allowlisted"] == 1
+    assert "GuardianEvidenceRead" not in left_out  # the remainder: never offered
+
+
 def test_the_arguments_only_the_reasoning_loop_fills_in_are_never_offered_to_the_model():
     command = {"name": "GuardianEvidenceRead", "description": "reads", "arguments": [
         {"name": "evidence", "required": True, "description": "id"}, {"name": "file", "description": "set by the loop"},

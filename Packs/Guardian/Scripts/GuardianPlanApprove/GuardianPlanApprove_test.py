@@ -255,7 +255,8 @@ def test_spl_rule_matches_the_bridge():
 
     assert plan.GUARDIAN_SPL_QUERY_COMMANDS == bridge.GUARDIAN_SPL_QUERY_COMMANDS
     assert plan.GUARDIAN_SPL_WRITE_COMMANDS == bridge.GUARDIAN_SPL_WRITE_COMMANDS
-    assert plan._GUARDIAN_SPL_COMMAND_RE.pattern == bridge._GUARDIAN_SPL_COMMAND_RE.pattern
+    # the bridge's rule now lives in the shared block, as a pattern string (the block holds no compiled pattern)
+    assert plan._GUARDIAN_SPL_COMMAND_RE.pattern == bridge._GUARDIAN_SPL_COMMAND_PATTERN_STR
     assert plan.GUARDIAN_RISK_TIER_DESTRUCTIVE_COMMANDS == bridge.GUARDIAN_RISK_TIER_DESTRUCTIVE_COMMANDS
 
 

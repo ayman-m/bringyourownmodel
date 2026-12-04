@@ -1253,6 +1253,29 @@ def test_publish_marks_a_session_that_is_still_running_as_error_and_says_how_it_
     assert stub["status"] == "error" and "state" not in stub
 
 
+_HELD = {"evidence_index": [{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history", "pending": True}],
+         "history_buffer": {"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]}}
+
+
+@pytest.mark.parametrize("driver", ["loop", "scheduled"])
+def test_publish_writes_out_the_history_buffer_of_a_session_it_marks_error(ns, monkeypatch, driver):
+    files = []
+    ns["fileResult"] = lambda name, data: files.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-h"}
+    held = json.loads(json.dumps(_HELD))
+    if driver == "loop":
+        server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, **held)))
+    else:
+        server = FakeServer(monkeypatch, context_loop=state_of(4, **held))
+        monkeypatch.setattr(demisto_mock, "context", lambda: {"Guardian": {"Loop": state_of(4, **json.loads(json.dumps(_HELD))),
+                                                                           "Session": {"ok": True, "driver": "scheduled"}}})
+    run_action(ns, monkeypatch, "publish")
+    loop = server.final_loop_write()
+    assert loop["status"] == "error" and "history_buffer" not in loop
+    assert loop["evidence_index"][0]["file_id"] == "fid-h" and not loop["evidence_index"][0].get("pending")
+    assert [name for name, _data in files] == ["guardian-evidence-history-77-1.json"]
+    assert json.loads(files[0][1]) == [{"role": "tool", "content": "cleared"}]
+
+
 def test_publish_says_nothing_about_a_session_that_ended_done_and_names_one_that_was_stopped(ns, monkeypatch):
     server = FakeServer(monkeypatch, context_loop=state_of(6), list_text=owned(ns, state_of(7, status="done")))
     run_action(ns, monkeypatch, "publish")
@@ -2285,6 +2308,79 @@ def test_a_pass_stores_a_cut_result_and_a_later_pass_reads_it_with_the_tool_list
     assert json.loads(tool_message["content"])["evidence"]["id"] == "E1"
 
 
+class DispatchingPassServer(PassServer):
+    """PassServer whose bridge answers a sub-agent dispatch the way the bridge passes one on (the specialist's stored file entry,
+    then the dispatch's answer naming it in `stored`), runs the real GuardianEvidenceRead for a read, and whose War Room holds
+    the file entries the passes posted."""
+
+    def __init__(self, monkeypatch, completions, catalog, tmp_path):
+        super().__init__(monkeypatch, completions, catalog)
+        self.tmp_path = tmp_path
+        self.reads = []
+        spec = importlib.util.spec_from_file_location("reader_for_turn_test", HERE.parent / "GuardianEvidenceRead" / "GuardianEvidenceRead.py")
+        self.reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.reader)
+        monkeypatch.setattr(demisto_mock, "getFilePath", lambda entry_id: {"name": "x", "path": str(tmp_path / entry_id)})
+
+    def war_room(self):
+        files = [e for e in self.posted if isinstance(e, dict) and e.get("Type") == 3]
+        return [dict(e, ID="{}@77".format(n)) for n, e in enumerate(files, 1)]
+
+    def execute(self, command, args):
+        if command == "getEntries":
+            wanted = set((args.get("filter") or {}).get("tags") or [])
+            return [e for e in self.war_room() if not wanted or wanted & set(e.get("Tags") or [])]
+        if command == "GuardianToolBridge" and args.get("tool_name") == "GuardianSubagentDispatch":
+            number = json.loads(args["tool_args"])["evidence_from"]
+            name = "guardian-evidence-subagent-url-s1.json"
+            (self.tmp_path / "1@77").write_text(json.dumps({"rows": [{"url": "http://example.org/7", "note": "SPECIALIST-DATA"}]}))
+            record = {"id": "E{}".format(number), "file": name, "file_id": "f-sub", "kind": "result", "tool": "url", "bytes": 80,
+                      "lines": 1, "shape": "rows", "origin": "subagent"}
+            result = {"tool_call_id": args.get("tool_call_id"), "tool_name": "GuardianSubagentDispatch", "status": "ok", "ok": True,
+                      "result": {"summary": "one bad url, stored as E{}".format(number), "stored": [record]}, "error": None}
+            return [{"Type": 3, "File": name, "FileID": "f-sub", "Contents": ""},
+                    {"Type": 1, "Contents": {"tool_result": result, "audit": {}}}]
+        if command == "GuardianToolBridge" and args.get("tool_name") == "GuardianEvidenceRead":
+            read_args = json.loads(args["tool_args"])
+            self.reads.append(read_args)
+            try:
+                answer, status, error = self.reader.guardian_evidence_read(read_args), "ok", None
+            except self.reader.GuardianEvidenceReadError as exc:
+                answer, status, error = None, "error", str(exc)
+            result = {"tool_call_id": args.get("tool_call_id"), "tool_name": "GuardianEvidenceRead", "status": status,
+                      "ok": status == "ok", "result": answer, "error": error}
+            return [{"Type": 1, "Contents": {"tool_result": result, "audit": {}}}]
+        return super().execute(command, args)
+
+
+def test_a_result_a_specialist_stored_is_read_by_the_next_turn_through_the_bridge(ns, monkeypatch, tmp_path):
+    catalog = [{"type": "function", "function": {"name": name, "description": name, "parameters": {"type": "object", "properties": {}}}}
+               for name in ("GuardianSubagentDispatch", "GuardianEvidenceRead")]
+    replies = [
+        model_reply(tool_call={"id": "call_1", "type": "function", "function": {
+            "name": "GuardianSubagentDispatch", "arguments": "{\"specialist\": \"phishing-analyst\", \"task\": \"check the url\"}"}}),
+        model_reply(tool_call={"id": "call_2", "type": "function", "function": {
+            "name": "GuardianEvidenceRead", "arguments": "{\"evidence\": \"E1\", \"mode\": \"search\", \"pattern\": \"SPECIALIST\"}"}}),
+        model_reply(content="Verdict: malicious"),
+    ]
+    server = DispatchingPassServer(monkeypatch, replies, catalog, tmp_path)
+    monkeypatch.setattr(demisto_mock, "args", lambda: {"prompt": "Investigate the url"})
+
+    ns["main"]()
+    state = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert [(r["id"], r["file_id"], r.get("origin")) for r in state["evidence_index"]] == [("E1", "f-sub", "subagent")]
+    assert [e["File"] for e in server.war_room()] == ["guardian-evidence-subagent-url-s1.json"]  # passed on, tagged
+
+    ns["_GUARDIAN_TICK_STORED_TEXTS"].update(session=None, texts={})  # the next pass is a new process: nothing in memory
+    ns["main"]()
+
+    assert server.reads == [dict(evidence="E1", mode="search", pattern="SPECIALIST", file="guardian-evidence-subagent-url-s1.json",
+                                 file_id="f-sub", limit_bytes=server.reads[0]["limit_bytes"])]
+    state = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    tool_message = [m for m in state["messages"] if m.get("role") == "tool" and m.get("tool_call_id") == "call_2"][-1]
+    assert "SPECIALIST-DATA" in tool_message["content"] and '"status": "ok"' in tool_message["content"]
+
+
 def test_a_state_the_list_cannot_take_with_its_history_buffer_is_saved_after_the_buffer_is_written_out(ns, monkeypatch):
     server = FakeServer(monkeypatch)
     files = []
@@ -2306,6 +2402,22 @@ def test_a_state_the_list_cannot_take_with_its_history_buffer_is_saved_after_the
 
     saved = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
     assert "history_buffer" not in saved and saved["evidence_index"][0]["file_id"] == "fid-h" and len(files) == 1
+    assert json.loads(files[0][1]) == [{"role": "tool", "content": "cleared"}]
+
+
+def test_a_loop_driven_session_the_kill_switch_halts_writes_out_the_history_buffer_its_list_state_holds(ns, monkeypatch):
+    files = []
+    ns["fileResult"] = lambda name, data: files.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-h"}
+    held = state_of(5, evidence_index=[{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history",
+                                        "pending": True}],
+                    history_buffer={"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]})
+    server = FakeServer(monkeypatch, context_loop=state_of(3), list_text=packed(ns, held))  # the context copy has no buffer
+    run_turn(ns, server, monkeypatch, None, narration="Guardian Agent Loop halted by kill switch",
+             during=lambda: ns["guardian_tick_mark_status_only"]("stopped"))
+    saved = ns["guardian_loopstate_unpack"](server.lists["guardian_loopstate_77"])
+    assert saved["status"] == "stopped" and "history_buffer" not in saved
+    assert saved["evidence_index"][0]["file_id"] == "fid-h" and not saved["evidence_index"][0].get("pending")
+    assert [name for name, _data in files] == ["guardian-evidence-history-77-1.json"]
     assert json.loads(files[0][1]) == [{"role": "tool", "content": "cleared"}]
 
 

@@ -3697,6 +3697,108 @@ def test_repeated_successful_call_not_redispatched_across_ticks(monkeypatch):
     assert "note" not in first_payload
 
 
+def test_a_repeat_of_a_call_whose_result_was_stored_before_the_cut_is_told_its_id(monkeypatch, stored_files):
+    tc1 = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    tc2 = _tool_call("call_2", "ip", {"ip": "8.8.8.8"})
+    llm_handler = _llm_handler_sequence([_completion(tool_calls=[tc1]), _completion(tool_calls=[tc2])])
+
+    def bridge_handler(args):  # a result the bridge keeps whole, too large for the tool message
+        result = {"tool_call_id": args.get("tool_call_id"), "tool_name": args.get("tool_name"), "status": "ok", "ok": True,
+                  "result": {"rows": ["r{:05d}".format(n) for n in range(2500)]}, "error": None}
+        return [{"Type": 1, "Contents": {"tool_result": result, "audit": {}}}]
+
+    ctx = _install(monkeypatch, command_handlers={
+        "GuardianPromptBuilder": _prompt_builder_handler(),
+        "GuardianToolCatalogBuilder": _catalog_builder_handler([{"type": "function", "function": {"name": "ip"}}]),
+        "guardian-llm-chat": llm_handler, "GuardianToolBridge": bridge_handler})
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    loop = ctx["Guardian"]["Loop"]
+    fp = tick.guardian_tick_call_fingerprint("ip", json.dumps({"ip": "8.8.8.8"}))
+    assert [r["id"] for r in loop["evidence_index"]] == ["E1"]
+    assert loop["executed_calls"][fp]["last_result"]["evidence"]["id"] == "E1"
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+    loop = ctx["Guardian"]["Loop"]
+    repeat = [m for m in loop["messages"] if m.get("role") == "tool" and m.get("tool_call_id") == "call_2"][0]["content"]
+    assert "The whole original result is stored as E1." in repeat and "still in the conversation above" not in repeat
+    assert [r["id"] for r in loop["evidence_index"]] == ["E1"] and len(stored_files) == 1  # the repeat is not stored a second time
+
+
+def test_a_result_a_specialist_stored_is_read_by_the_next_tick_through_the_bridge(monkeypatch, tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "reader_for_dispatch_test", Path(__file__).resolve().parents[1] / "GuardianEvidenceRead" / "GuardianEvidenceRead.py")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    dispatch = _tool_call("call_1", "GuardianSubagentDispatch", {"specialist": "phishing-analyst", "task": "check the url"})
+    read = _tool_call("call_2", "GuardianEvidenceRead", {"evidence": "E1", "mode": "search", "pattern": "SPECIALIST"})
+    posted, reads = [], []
+    name = "guardian-evidence-subagent-url-s1.json"
+    (tmp_path / "1@999").write_text(json.dumps({"rows": [{"url": "http://example.org/7", "note": "SPECIALIST-DATA"}]}))
+
+    def bridge(args):
+        if args["tool_name"] == "GuardianSubagentDispatch":
+            record = {"id": "E{}".format(json.loads(args["tool_args"])["evidence_from"]), "file": name, "file_id": "f-sub",
+                      "kind": "result", "tool": "url", "bytes": 80, "lines": 1, "shape": "rows", "origin": "subagent"}
+            result = {"tool_call_id": "call_1", "tool_name": "GuardianSubagentDispatch", "status": "ok", "ok": True,
+                      "result": {"summary": "one bad url", "stored": [record]}, "error": None}
+            return [{"Type": 3, "File": name, "FileID": "f-sub", "Contents": ""}, {"Type": 1, "Contents": {"tool_result": result, "audit": {}}}]
+        read_args = json.loads(args["tool_args"])
+        reads.append(read_args)
+        result = {"tool_call_id": "call_2", "tool_name": "GuardianEvidenceRead", "status": "ok", "ok": True,
+                  "result": reader.guardian_evidence_read(read_args), "error": None}
+        return [{"Type": 1, "Contents": {"tool_result": result, "audit": {}}}]
+
+    def entries(args):
+        wanted = set(args["filter"].get("tags") or [])
+        return [dict(e, ID="{}@999".format(n)) for n, e in enumerate(posted, 1) if e.get("Type") == 3 and wanted & set(e.get("Tags") or [])]
+
+    catalog = [{"type": "function", "function": {"name": n}} for n in ("GuardianSubagentDispatch", "GuardianEvidenceRead")]
+    ctx = _install(monkeypatch, command_handlers={
+        "GuardianPromptBuilder": _prompt_builder_handler(), "GuardianToolCatalogBuilder": _catalog_builder_handler(catalog),
+        "guardian-llm-chat": _llm_handler_sequence([_completion(tool_calls=[dispatch]), _completion(tool_calls=[read])]),
+        "GuardianToolBridge": bridge, "getEntries": entries})
+    served = tick.demisto.executeCommand
+    monkeypatch.setattr(tick.demisto, "executeCommand", lambda command, args: [{"Type": 4, "Contents": "Item not found (8)"}]
+                        if command == "getList" and str(args.get("listName")).startswith("guardian_loopstate_") else served(command, args))
+    monkeypatch.setattr(tick.demisto, "results", posted.append)
+    monkeypatch.setattr(tick.demisto, "getFilePath", lambda entry_id: {"name": "x", "path": str(tmp_path / entry_id)}, raising=False)
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate the url"})
+    assert [(r["id"], r["file_id"]) for r in ctx["Guardian"]["Loop"]["evidence_index"]] == [("E1", "f-sub")]
+    tick._GUARDIAN_TICK_STORED_TEXTS.update(session=None, texts={})  # the next tick is a new process: nothing in memory
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate the url"})
+
+    assert len(reads) == 1 and reads[0]["file"] == name and reads[0]["file_id"] == "f-sub"
+    reply = [m for m in ctx["Guardian"]["Loop"]["messages"] if m.get("role") == "tool" and m.get("tool_call_id") == "call_2"][-1]
+    assert "SPECIALIST-DATA" in reply["content"]
+
+
+def test_an_identical_call_in_the_same_turn_reuses_the_stored_result_and_is_not_stored_again(monkeypatch, stored_files):
+    tc1 = _tool_call("call_1", "ip", {"ip": "8.8.8.8"})
+    tc2 = _tool_call("call_2", "ip", {"ip": "8.8.8.8"})  # the same call again, in the same turn
+    dispatched = []
+
+    def bridge_handler(args):  # a result the bridge keeps whole, too large for the tool message
+        dispatched.append(args)
+        result = {"tool_call_id": args.get("tool_call_id"), "tool_name": args.get("tool_name"), "status": "ok", "ok": True,
+                  "result": {"rows": ["r{:05d}".format(n) for n in range(2500)]}, "error": None}
+        return [{"Type": 1, "Contents": {"tool_result": result, "audit": {}}}]
+
+    ctx = _install(monkeypatch, settings=dict(DEFAULT_SETTINGS, max_tool_calls_per_turn=5), command_handlers={
+        "GuardianPromptBuilder": _prompt_builder_handler(),
+        "GuardianToolCatalogBuilder": _catalog_builder_handler([{"type": "function", "function": {"name": "ip"}}]),
+        "guardian-llm-chat": _llm_handler_sequence([_completion(tool_calls=[tc1, tc2])]), "GuardianToolBridge": bridge_handler})
+
+    tick.guardian_reasoning_tick_run({"prompt": "Investigate 8.8.8.8"})
+
+    loop = ctx["Guardian"]["Loop"]
+    assert len(dispatched) == 1 and len(stored_files) == 1 and [r["id"] for r in loop["evidence_index"]] == ["E1"]
+    replies = {m["tool_call_id"]: m["content"] for m in loop["messages"] if m.get("role") == "tool"}
+    assert set(replies) == {"call_1", "call_2"} and all('"id": "E1"' in text for text in replies.values())
+
+
 def test_repeated_call_threshold_forces_conclusion_and_exit(monkeypatch):
     tc = _tool_call("call_x", "ip", {"ip": "8.8.8.8"})
     llm_handler = _llm_handler_sequence(
@@ -10701,6 +10803,30 @@ def test_the_buffer_is_written_out_when_the_session_ends(monkeypatch, stored_fil
     assert "cleared" not in json.dumps(llm.calls[0]["messages"])
 
 
+@pytest.mark.parametrize("halt", ["kill switch", "JobGuard"])
+def test_a_halted_session_writes_its_history_out_and_its_placeholder_id_reads_it(monkeypatch, stored_files, halt):
+    if halt == "kill switch":
+        ctx = _install(monkeypatch, kill_switch={"enabled": True})
+    else:
+        ctx = _install(monkeypatch, command_handlers={
+            "GuardianJobGuard": lambda args: [{"Type": 1, "Contents": {"proceed": False, "reason": "job_disabled"}}]})
+        monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": "999", "CustomFields": {"guardiantriggersource": "job:intake-sweep"}})
+    buffer = {"id": "H1", "messages": [{"role": "tool", "tool_call_id": "c1", "content": "the cleared answer is 42"}], "first_turn": 1}
+    index = [{"id": "H1", "file": "guardian-evidence-history-999-1.json", "file_id": "", "kind": "history", "pending": True}]
+    ctx["Guardian"] = {"Loop": {"status": "running", "tick": 3, "run_id": "999", "session_id": "s-halt", "messages": [],
+                                "history_buffer": buffer, "evidence_index": index}}
+    outcome = tick.guardian_reasoning_tick_run({"prompt": "go on"})
+    loop = ctx["Guardian"]["Loop"]
+    assert "halted by" in outcome["narration"] and loop["status"] == "stopped" and "history_buffer" not in loop
+    assert [f["name"] for f in stored_files] == ["guardian-evidence-history-999-1.json"]
+    record = tick.guardian_evidence_find(loop["evidence_index"], "H1")
+    assert record["file_id"] == "fid-1" and not record.get("pending")
+    # the placeholder id now names the file that was posted, and a read of it finds what the buffer held
+    answer = tick.guardian_evidence_answer({"evidence": "H1", "mode": "search", "pattern": "answer is 42"}, "H1", record["file"],
+                                           stored_files[0]["data"])
+    assert answer["found"]
+
+
 def test_the_buffer_is_written_out_when_the_session_parks_on_a_wait(monkeypatch, stored_files):
     ctx, _llm = _held_session_ctx(monkeypatch, pending={"approval_id": "a-1", "since_epoch": NOW, "deadline_epoch": NOW + 3600})
     tick.guardian_reasoning_tick_run({"prompt": "go on"})
@@ -10708,7 +10834,10 @@ def test_the_buffer_is_written_out_when_the_session_parks_on_a_wait(monkeypatch,
     assert loop["pending"] and "history_buffer" not in loop and len(stored_files) == 1
 
 
-_OPEN_GATES = {"guardian_tool_denylist": {"denied": [], "protected_lists": []}}
+#: The Lists the bridge's gates read, set so that the reader is allowed outright (an empty policy: the reader is allowed by its
+#: standing, with no allowlist entry).
+_OPEN_GATES = {"guardian_tool_denylist": {"denied": [], "protected_lists": []}, "guardian_tool_allowlist": {"commands": ["ip"]},
+               "guardian_tool_allowlist_runtime": {"commands": ["ip"]}, "guardian_policy": {}}
 
 
 def test_a_second_turn_reads_a_result_the_first_stored_from_this_runs_memory(monkeypatch):
@@ -10750,8 +10879,12 @@ def test_a_read_from_memory_and_from_the_tool_give_the_same_bytes(tmp_path, monk
     reader = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reader)
     monkeypatch.setattr(reader.demisto, "executeCommand", lambda command, args: [
-        {"ID": "1@999", "File": "guardian-evidence-ip-c1.json", "FileID": "f1", "Tags": ["guardian-evidence"]}])
+        {"ID": "1@999", "File": "guardian-evidence-ip-c1.json", "FileID": "f1", "Tags": ["guardian-evidence"]}]
+        if command == "getEntries" else [{"Type": 4, "Contents": "Item not found (8)"}])
     monkeypatch.setattr(reader.demisto, "getFilePath", lambda entry_id: {"path": str(entry_path)})
+    monkeypatch.setattr(reader.demisto, "incident", lambda: {"id": "999"})
+    index = [{"id": "E1", "file": "guardian-evidence-ip-c1.json", "file_id": "f1", "kind": "result"}]
+    monkeypatch.setattr(reader.demisto, "context", lambda: {"Guardian": {"Loop": {"status": "running", "evidence_index": index}}})
     for args in ({"mode": "info"}, {"mode": "rows", "where": "n~9", "row_count": "5"}, {"mode": "search", "pattern": "h42"}, {"mode": "tail"}):
         args = dict(args, evidence="E1", file="guardian-evidence-ip-c1.json", file_id="f1", limit_bytes="8000")
         from_tool = reader.guardian_evidence_read(args)
@@ -10795,30 +10928,160 @@ def test_the_tick_never_trims_the_reader_from_the_tool_list():
     assert dropped and kept[-1]["function"]["name"] == "GuardianEvidenceRead"
 
 
-def test_the_breadcrumb_lists_only_the_newest_readable_ids_and_fits_its_reserve():
+def test_the_breadcrumb_lists_only_the_newest_readable_ids_and_the_clearing_measures_it():
     state = _session_state()
     state["evidence_index"] = [{"id": "E{}".format(n), "file": "f", "kind": "result"} for n in range(1, 30)]
     record = {"id": "H1", "covers": "model turns 1 to 12", "file": "guardian-evidence-history-999-1.json"}
     state["evidence_index"].append(record)
     note = tick.guardian_tick_history_note(state, record, 24)
     assert "Readable: E23, E24, E25, E26, E27, E28, E29, H1 and 22 earlier." in note
-    crumb = {"role": "user", "content": "{}{} (Cleared so far this run: 999 message(s).)".format(tick.GUARDIAN_BREADCRUMB_PREFIX, note)}
-    assert tick.guardian_estimate_tokens(crumb) <= tick.GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE
+    state["dropped_count"] = 999
+    crumb = tick.guardian_tick_breadcrumb(state, record, 24)
+    assert crumb["content"] == "{}{} (Cleared so far this run: 999 message(s).)".format(tick.GUARDIAN_BREADCRUMB_PREFIX, note)
 
 
-@pytest.mark.parametrize("lists, status", [
-    ({"guardian_kill_switch": {"enabled": True}, "guardian_tool_denylist": {"denied": [], "protected_lists": []}}, "halted"),
-    ({"guardian_tool_denylist": {"denied": ["GuardianEvidenceRead"], "protected_lists": []}}, "denied"),
-    ({}, "denied"),  # the denylist cannot be read: fail-closed, as in the bridge
-    ({"guardian_kill_switch": "not json", "guardian_tool_denylist": {"denied": [], "protected_lists": []}}, "ok"),  # fail-open
+def _main_selection(messages, budget, breadcrumb_tokens):
+    """The messages a token-budget clearing keeps, as the code on main selects them (a copy of its
+    _guardian_tick_token_overflow and of the selection in guardian_tick_compact_messages, no count ceiling), with
+    ``breadcrumb_tokens`` in place of its fixed 60-token reserve."""
+    head, rest = tick.guardian_split_protected_head(messages)
+    if tick.guardian_tick_estimate_input_tokens(messages, None) <= budget:
+        return rest
+    prefix = head
+    rest = tick.guardian_tick_fit_newest_results(prefix, rest, budget, 0)
+    prefix_tokens = sum(tick.guardian_estimate_tokens(msg) for msg in prefix) + breadcrumb_tokens
+    overflow = 0
+    while overflow < len(rest):
+        if prefix_tokens + sum(tick.guardian_estimate_tokens(msg) for msg in rest[overflow:]) <= budget:
+            break
+        overflow += 1
+    if overflow <= 0:
+        return rest
+    while overflow < len(rest) and isinstance(rest[overflow], dict) and rest[overflow].get("role") == "tool":
+        overflow += 1
+    return rest[overflow:]
+
+
+def test_at_100_the_clearing_keeps_what_main_keeps_except_for_the_room_its_measured_breadcrumb_needs(stored_files):
+    messages = list(_HEAD)
+    for n in range(1, 13):
+        messages += _turn(n, size=300 + 170 * (n % 5))
+    full = sum(tick.guardian_estimate_tokens(m) for m in messages)
+    differs = 0
+    for budget in range(full - 1500, full + 40, 3):
+        state = _session_state()
+        result = tick.guardian_tick_compact_messages(list(messages), None, state, budget, None, 100)
+        main_kept = _main_selection(messages, budget, 60)
+        if result == messages:  # nothing cleared
+            assert main_kept == messages[len(_HEAD):]
+            continue
+        breadcrumb = result[len(_HEAD)]
+        assert breadcrumb["content"].startswith(tick.GUARDIAN_BREADCRUMB_PREFIX)
+        kept = result[len(_HEAD) + 1:]
+        written = tick.guardian_estimate_tokens(breadcrumb)
+        # the same selection as main, with the room of the breadcrumb really written (never less than main's 60)
+        assert kept == _main_selection(messages, budget, max(60, written))
+        assert sum(tick.guardian_estimate_tokens(m) for m in result) <= budget
+        # main keeps the same, or more only by what the larger breadcrumb takes
+        assert kept == main_kept[len(main_kept) - len(kept):]
+        differs += kept != main_kept
+    assert differs  # the sweep reaches the margin where the larger breadcrumb drops one more message
+
+
+@pytest.mark.parametrize("change", [
+    {"guardian_kill_switch": {"enabled": True}},
+    {"guardian_tool_denylist": {"denied": ["GuardianEvidenceRead"], "protected_lists": []}},
+    {"guardian_policy": {"GuardianEvidenceRead": "deny"}},
+    {"guardian_policy": {"GuardianEvidenceRead": "require_approval"}},
+    {"guardian_tool_allowlist_runtime": "not json"},  # unreadable allowlist
+    {"guardian_policy": "not json"},  # unreadable policy
 ])
-def test_a_read_from_this_runs_memory_passes_the_bridges_live_gates(monkeypatch, lists, status):
+def test_a_read_the_bridge_would_not_run_outright_goes_to_the_bridge_and_is_never_answered_from_memory(monkeypatch, change):
+    seen = []
+
+    def bridge(args):
+        seen.append(args)
+        return [{"Type": 1, "Contents": {"tool_result": {"tool_call_id": "c", "tool_name": "GuardianEvidenceRead", "status": "denied",
+                                                          "ok": False, "result": None, "error": "the bridge's own answer"}}}]
+
+    lists = dict(_OPEN_GATES, **{k: v for k, v in change.items() if k != "guardian_kill_switch"})
+    _install(monkeypatch, kill_switch=change.get("guardian_kill_switch", {"enabled": False}), extra_lists=lists,
+             command_handlers={"GuardianToolBridge": bridge})
+    state = {"session_id": "s1", "tool_catalog_json": json.dumps(_READER_CATALOG),
+             "evidence_index": [{"id": "E1", "file": "guardian-evidence-ip-c1.json", "file_id": "f1"}]}
+    tick.guardian_tick_remember_text(state, state["evidence_index"][0], '{"a": 1}')
+    result = tick.guardian_tick_dispatch_tool_call(_tool_call("c", "GuardianEvidenceRead", {"evidence": "E1"}), 1, "999", loop_state=state)
+    assert len(seen) == 1 and result["error"] == "the bridge's own answer"
+
+
+@pytest.mark.parametrize("bypass, from_memory", [(True, False), (False, True)])
+def test_an_unreadable_kill_switch_stops_a_read_from_memory_exactly_when_the_bridge_would_halt_it(monkeypatch, bypass, from_memory):
+    seen = []
+
+    def bridge(args):
+        seen.append(args)
+        return [{"Type": 1, "Contents": {"tool_result": {"tool_call_id": "c", "tool_name": "GuardianEvidenceRead", "status": "halted",
+                                                          "ok": False, "result": None, "error": "the bridge's own answer"}}}]
+
+    _install(monkeypatch, extra_lists=dict(_OPEN_GATES, guardian_kill_switch="not json"), command_handlers={
+        "GuardianToolBridge": bridge, "GuardianAuditWrite": lambda args: [{"Type": 1, "Contents": {}}]})
+    mode = {"guardianapprovalmode": "bypass"} if bypass else {}
+    monkeypatch.setattr(tick.demisto, "incident", lambda: {"id": "999", "CustomFields": mode})
+    state = {"session_id": "s1", "tool_catalog_json": json.dumps(_READER_CATALOG),
+             "evidence_index": [{"id": "E1", "file": "guardian-evidence-ip-c1.json", "file_id": "f1"}]}
+    tick.guardian_tick_remember_text(state, state["evidence_index"][0], '{"a": 1}')
+    result = tick.guardian_tick_dispatch_tool_call(_tool_call("c", "GuardianEvidenceRead", {"evidence": "E1"}), 1, "999", loop_state=state)
+    if from_memory:  # manual mode: the bridge fails open on an unreadable kill switch, and so does the read from memory
+        assert seen == [] and result["status"] == "ok"
+    else:
+        assert len(seen) == 1 and result["status"] == "halted" and result["error"] == "the bridge's own answer"
+
+
+def test_a_read_the_bridge_would_run_outright_is_answered_from_memory(monkeypatch):
     audits = []
-    _install(monkeypatch, kill_switch=lists.get("guardian_kill_switch", {"enabled": False}),
-             extra_lists={k: v for k, v in lists.items() if k != "guardian_kill_switch"},
-             command_handlers={"GuardianAuditWrite": lambda args: audits.append(args) or [{"Type": 1, "Contents": {}}]})
-    state = {"session_id": "s1", "tool_catalog_json": json.dumps(_READER_CATALOG)}
-    record = {"id": "E1", "file": "guardian-evidence-ip-c1.json", "file_id": "f1"}
-    result = tick.guardian_tick_read_in_run("c", json.dumps({"evidence": "E1"}), record, '{"a": 1}', 1, "999", state)
-    assert result["status"] == status and (result["result"] is None) == (status != "ok")
-    assert audits[-1]["action"] == "GuardianEvidenceRead" and audits[-1]["status"] == status
+    _install(monkeypatch, extra_lists=_OPEN_GATES, command_handlers={
+        "GuardianAuditWrite": lambda args: audits.append(args) or [{"Type": 1, "Contents": {}}]})
+    state = {"session_id": "s1", "tool_catalog_json": json.dumps(_READER_CATALOG),
+             "evidence_index": [{"id": "E1", "file": "guardian-evidence-ip-c1.json", "file_id": "f1"}]}
+    tick.guardian_tick_remember_text(state, state["evidence_index"][0], '{"a": 1}')
+    result = tick.guardian_tick_dispatch_tool_call(_tool_call("c", "GuardianEvidenceRead", {"evidence": "E1"}), 1, "999", loop_state=state)
+    assert result["status"] == "ok" and result["result"]["json"] is True and audits[-1]["status"] == "ok"
+
+
+def test_a_file_named_like_a_stored_result_in_another_tools_answer_is_never_posted(monkeypatch):
+    look_alike = {"Type": 3, "Contents": "", "File": "guardian-evidence-ip-call_1.json", "FileID": "x9"}
+    result = {"tool_call_id": "c", "tool_name": "getEntries", "status": "ok", "ok": True, "result": ["mail"], "error": None}
+
+    def bridge(args):
+        return [look_alike, {"Type": 1, "Contents": {"tool_result": result}}]
+
+    _install(monkeypatch, command_handlers={"GuardianToolBridge": bridge})
+    posted = []
+    monkeypatch.setattr(tick.demisto, "results", posted.append)
+    state = {}
+    answer = tick.guardian_tick_dispatch_tool_call(_tool_call("c", "getEntries", {"id": "999"}), 1, "999", loop_state=state)
+    assert posted == [] and answer["result"] == ["mail"] and "evidence_index" not in state and "Tags" not in look_alike
+
+
+def test_a_cut_dispatch_answer_never_takes_the_id_of_a_result_the_specialist_stored(monkeypatch, stored_files):
+    specialist = {"id": "E2", "file": "guardian-evidence-subagent-url-c1.json", "file_id": "f-sub", "kind": "result",
+                  "origin": "subagent", "bytes": 10, "shape": "x"}
+    full_answer = {"summary": "s" * 5000, "stored": [specialist]}
+
+    def bridge(args):
+        result = {"tool_call_id": "c", "tool_name": "GuardianSubagentDispatch", "status": "ok", "ok": True, "result": "head...tail",
+                  "error": None, "truncated": True, "truncation_note": "cut."}
+        return [{"Type": 1, "Contents": {"tool_result": result, "full_payload": full_answer}}]
+
+    _install(monkeypatch, command_handlers={"GuardianToolBridge": bridge})
+    state = {"evidence_index": [{"id": "E1", "file": "guardian-evidence-ip-c0.json", "kind": "result"}]}
+    result = tick.guardian_tick_dispatch_tool_call(
+        _tool_call("c", "GuardianSubagentDispatch", {"specialist": "phishing-analyst", "task": "t"}), 2, "999", loop_state=state)
+
+    by_id = {record["id"]: record for record in state["evidence_index"]}
+    assert by_id["E2"]["file"] == "guardian-evidence-subagent-url-c1.json" and by_id["E2"]["origin"] == "subagent"
+    assert result["evidence"]["id"] == "E3" and by_id["E3"]["file"] == "guardian-evidence-GuardianSubagentDispatch-c.json"
+    # a read of E2 opens the specialist's own file; E3 holds the dispatch's whole answer
+    resolved, error = tick.guardian_tick_resolve_evidence_read({"evidence": "E2"}, state, {})
+    assert error is None and json.loads(resolved)["file"] == "guardian-evidence-subagent-url-c1.json" and json.loads(resolved)["file_id"] == "f-sub"
+    assert [json.loads(f["data"]) for f in stored_files if f["name"] == by_id["E3"]["file"]] == [full_answer]

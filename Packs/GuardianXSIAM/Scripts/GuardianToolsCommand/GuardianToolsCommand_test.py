@@ -319,7 +319,7 @@ def test_render_says_what_the_commands_in_neither_number_are_so_that_the_numbers
     data = {"list_name": "guardian_tool_allowlist", "count": 21, "commands": ["ip"],
             "on_box": {"total_commands": 712, "brand_count": 40, "allowlisted_present": 21, "not_allowlisted": 631, "brands": []}}
     text = tools.guardian_tools_render(data)
-    assert "712 command(s) on 40 brand(s)" in text and "21 are on the allowlist and present" in text and "**631** are not offered" in text
+    assert "712 command(s) on 40 brand(s)" in text and "21 are on the allowlist (or built in, like the reader of stored results) and present" in text and "**631** are not offered" in text
     assert "and 60 are not in the table because the agent never gets them" in text
     assert "operator-only commands" in text and "denylist (21 + 631 + 60 = 712)" in text
 

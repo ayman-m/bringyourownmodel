@@ -18,8 +18,8 @@ autonomous intake, approving actions, toggling autonomy, and the emergency kill-
 > and the model reads any part of it with this tool. The catalogue offers it outside the tool budget and the bridge allows it
 > even when the allowlist in force does not name it. That is safe because it opens nothing new: it reads only the files this
 > incident's Guardian sessions stored, which are the redacted results of calls the allowlist already let through. The kill
-> switch, the denylist (deny it there and it is gone, and the model is told that a stored result cannot be read) and the
-> audit apply to it as to any call.
+> switch, the denylist (deny it there and it is gone, and the model is told that a stored result cannot be read), the policy,
+> the approval and the audit apply to it as to any call, also when a read is answered from memory.
 
 ---
 

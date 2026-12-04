@@ -727,6 +727,8 @@ def guardian_turn_publish(incident_id):
     if stored.get("status") not in GUARDIAN_TURN_FINAL_STATUSES:
         stored["status"] = "error"
         stored["stall_reason"] = "the loop ended while the session was running"
+        # an ended session writes its history buffer out, as every other final status does (this runs in the session's incident)
+        guardian_tick_flush_history(stored)
         kept = {key: value for key, value in (record or {}).items() if key in GUARDIAN_LOOPSTATE_HEADER_KEYS and key != "inflight"}
         written = guardian_loopstate_write_fenced(incident_id, guardian_loopstate_pack(stored, kept), (record or {}).get("token"))
         if written == "superseded":
@@ -779,6 +781,7 @@ def guardian_turn_publish_scheduled():
         return "Nothing to publish: the scheduled session left no state.", True, None
     if state["status"] not in GUARDIAN_TURN_FINAL_STATUSES:
         state = dict(state, status="error", stall_reason="the scheduled chain ended before the session finished")
+        guardian_tick_flush_history(state)
         _GUARDIAN_TURN_TICK_WRITE(GUARDIAN_LOOP_CONTEXT_KEY, state)
     return "The scheduled session ended with status {}.".format(state["status"]), True, state
 

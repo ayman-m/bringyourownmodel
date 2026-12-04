@@ -3331,8 +3331,9 @@ GUARDIAN_EVIDENCE_ARGS_MAX_CHARS = 160
 
 
 def guardian_evidence_file_ok(name):
-    """Whether ``name`` is the name of a file Guardian stores (and so one GuardianEvidenceRead may read)."""
-    return isinstance(name, str) and bool(re.match(GUARDIAN_EVIDENCE_FILE_PATTERN_STR, name))
+    """Whether ``name`` is the name of a file Guardian stores (and so one GuardianEvidenceRead may read). The whole name must
+    match: `$` alone would also accept a name that ends in a newline."""
+    return isinstance(name, str) and bool(re.fullmatch(GUARDIAN_EVIDENCE_FILE_PATTERN_STR, name))
 
 
 def guardian_evidence_text(payload):
@@ -3799,52 +3800,39 @@ def guardian_evidence_answer(args, evidence, name, text):
     return guardian_evread_fit(answer, limit)
 
 
-# --- The live gates of an answer given without the bridge -------------------------------------------------------------------
-#: A GuardianEvidenceRead call that the reasoning loop or a sub-agent dispatch answers from memory (a result it stored in this
-#: run) does not pass GuardianToolBridge, so it applies the bridge's two gates that can stop the reader first, in the same
-#: order and with the same failure modes as the bridge in its default (manual) approval mode: the kill switch (on: halted; an
-#: unreadable kill switch does not stop it) and the denylist (the reader denied, or the denylist unreadable: denied).
-GUARDIAN_EVIDENCE_KILL_SWITCH_LIST = "guardian_kill_switch"
-GUARDIAN_EVIDENCE_DENYLIST_LIST = "guardian_tool_denylist"
+#: The one tool whose stored-result files are passed on to the War Room: the sub-agent dispatch posts the results its
+#: specialist could not see whole, and a script's entries come back to the script that ran it, not to the War Room.
+GUARDIAN_EVIDENCE_SUBAGENT_TOOL = "GuardianSubagentDispatch"
 
 
-def _guardian_evidence_list_json(name):
-    """``(data, error)`` of one List read with `getList`: the parsed JSON, or ``None`` and the reason it could not be read."""
-    result = guardian_execute("getList", {"listName": name})
-    if not result["ok"]:
-        return None, result["error"]
-    contents = None
-    for entry in result["data"] or []:
-        if isinstance(entry, dict) and entry.get("Contents") is not None:
-            contents = entry["Contents"]
-    if isinstance(contents, str):
-        try:
-            contents = json.loads(contents)
-        except ValueError:
-            return None, "not valid JSON"
-    return contents, None
+def guardian_evidence_stored_records(value):
+    """The `stored` records of a sub-agent dispatch's answer: ``value`` is that answer (a dict), or a list of entry contents
+    that holds it. ``[]`` when there are none."""
+    if isinstance(value, list):
+        value = next((item for item in reversed(value) if isinstance(item, dict) and isinstance(item.get("stored"), list)), None)
+    records = value.get("stored") if isinstance(value, dict) else None
+    return [record for record in records if isinstance(record, dict)] if isinstance(records, list) else []
 
 
-def guardian_evidence_read_gate():
-    """``(status, error)`` for an answer given without the bridge: ``("ok", None)``, ``("halted", reason)`` or
-    ``("denied", reason)``."""
-    switch, error = _guardian_evidence_list_json(GUARDIAN_EVIDENCE_KILL_SWITCH_LIST)
-    if error is None and isinstance(switch, dict) and switch.get("enabled") is True:
-        return "halted", "kill switch active -- tool call blocked before dispatch"
-    denylist, error = _guardian_evidence_list_json(GUARDIAN_EVIDENCE_DENYLIST_LIST)
-    if error is not None or not isinstance(denylist, dict) or not isinstance(denylist.get("denied"), list):
-        return "denied", "{} could not be read ({}) -- denied (fail-closed)".format(
-            GUARDIAN_EVIDENCE_DENYLIST_LIST, error or "unexpected shape")
-    if GUARDIAN_EVIDENCE_READER in {str(entry).strip() for entry in denylist["denied"] if ":" not in str(entry)}:
-        return "denied", "'{}' is on the bare {}".format(GUARDIAN_EVIDENCE_READER, GUARDIAN_EVIDENCE_DENYLIST_LIST)
-    return "ok", None
+def guardian_evidence_named_entries(entries, records):
+    """``(named, others)``: the file entries that a stored record names by file name AND file id, and every other entry,
+    unchanged and in order."""
+    wanted = {(str(record.get("file") or ""), str(record.get("file_id") or "")) for record in records
+              if guardian_evidence_file_ok(record.get("file"))}
+    named, others = [], []
+    for entry in entries or []:
+        key = (str(entry.get("File") or ""), str(entry.get("FileID") or "")) if isinstance(entry, dict) else None
+        (named if key in wanted else others).append(entry)
+    return named, others
 
 
 def guardian_evidence_flush_history(state):
     """Write a session's history buffer (`history_buffer`: the messages its clearings removed, held under one history id) out as
     that id's War Room file, and register the file. The buffer is kept when the post fails, so a later write can try again.
-    Returns the text written, or ``None``. Called by the reasoning loop at a threshold, at a wait and when it ends a session,
-    and by anything else that ends a session (GuardianStop, GuardianHousekeeping)."""
+    Returns the text written, or ``None``. Called by the reasoning loop at a threshold, at a wait and when it ends a session
+    (its kill-switch and JobGuard exits included), and by GuardianStop, which runs in the session's own incident. Never called
+    from another incident (a Job's, for example): the file would land there, so a session closed from elsewhere keeps its
+    buffer in its state, where a read is answered from it."""
     buffer = state.get("history_buffer") if isinstance(state, dict) else None
     if not isinstance(buffer, dict):
         return None
@@ -3864,6 +3852,892 @@ def guardian_evidence_flush_history(state):
     record.pop("pending", None)
     state.pop("history_buffer", None)
     return text
+
+
+# --- GuardianToolBridge's gates, shared ---------------------------------------------------------------------------------
+# The checks GuardianToolBridge runs before it executes a call (its Steps 1 to 4). They live here so that a GuardianEvidenceRead
+# call answered without the bridge (from what the reasoning loop or a sub-agent dispatch stored in this run) is allowed by the same
+# code, in the same order: see guardian_bridge_reader_allowed below. The bridge itself calls them unchanged.
+
+#: The runtime-mutable kill-switch List (createList-bootstrapped by
+#: GuardianBootstrap, never pack-seeded, so it stays writable). Shape:
+#: `{"enabled": bool}`.
+GUARDIAN_KILL_SWITCH_LIST_NAME = "guardian_kill_switch"
+
+#: The pack-seeded, read-only anti-self-escape denylist. Shape:
+#: `{"_comment", "protected_lists": [...], "denied": [...]}`.
+GUARDIAN_DENYLIST_LIST_NAME = "guardian_tool_denylist"
+
+#: The pack-seeded, read-only approval-gate policy. Shape: a flat
+#: `{command_name: tier}` map (plus a few `_comment*`/`_note*` metadata keys
+#: that never collide with a real command name).
+GUARDIAN_POLICY_LIST_NAME = "guardian_policy"
+
+#: The pack-seeded baseline remains available only until the first Guardian
+#: bootstrap / SOC Agent refresh creates the editable runtime selection.
+#: Runtime List read failures are fail-closed; only a definitive not-found
+#: response falls back to the pack List.
+GUARDIAN_STATIC_ALLOWLIST_LIST_NAME = "guardian_tool_allowlist"
+GUARDIAN_RUNTIME_ALLOWLIST_LIST_NAME = "guardian_tool_allowlist_runtime"
+GUARDIAN_ALLOWLIST_LIST_NAME = GUARDIAN_STATIC_ALLOWLIST_LIST_NAME  # legacy/test compatibility
+GUARDIAN_LIST_NOT_FOUND_HINT = "item not found"
+
+# These runtime Lists are operator/control-plane state even though Cortex platform must
+# create them at runtime to keep them editable. Merge them into the pack
+# denylist's protected-list set in code so an agent can never use generic
+# setList/addToList/createList/deleteList to widen its own callable surface or
+# forge the discovery view. The dedicated SOC Agent refresh automation writes
+# them directly, outside the LLM bridge.
+GUARDIAN_RUNTIME_PROTECTED_LISTS = frozenset(
+    ("guardian_tool_allowlist_runtime", "guardian_tool_available")
+)
+
+#: The one name the default-deny gate allows when the allowlist in force does not name it: GuardianEvidenceRead, the reader of
+#: stored results. It is safe because it opens nothing new: it reads only files this incident's Guardian sessions stored, which
+#: are the redacted results of calls the allowlist had already let through (and history of the same session). Everything
+#: else still applies to it, in the same order: the kill switch, the denylist (an operator who denies it gets it denied), the
+#: operator-only set, an unreadable allowlist, the policy tiers, and the audit row. No other name may be added here.
+GUARDIAN_BRIDGE_ALWAYS_ALLOWED = frozenset({"GuardianEvidenceRead"})
+
+# Keep this exact operator-control boundary in code as well as the editable
+# Lists. It is intentionally duplicated in GuardianToolCatalogBuilder so a
+# user-selected runtime command is neither shown to the model nor callable
+# through a forged/off-catalogue tool call.
+GUARDIAN_OPERATOR_ONLY_COMMANDS = frozenset(
+    (
+        "guardian-approve",
+        "guardian-deny",
+        "guardian-killswitch",
+        "guardian-stop",
+        "guardian-approvals",
+        "guardian-ledger",
+        "guardian-trace",
+        "guardian-tools",
+        "guardian-model",
+        "guardian-cost",
+        "guardian-help",
+        "guardian-compact",
+        "guardian-plan",
+        "guardian-probe-model",
+        "GuardianBootstrap",
+        "GuardianAuditWrite",
+        "GuardianContentBackup",
+        "GuardianCostLedger",
+        "GuardianEval",
+        "GuardianHousekeeping",
+        "GuardianIntakeHygiene",
+        "GuardianJobGuard",
+        "GuardianSeedContent",
+        "GuardianSimulateIncidents",
+        "GuardianToolCatalogBuilder",
+        "GuardianToolBridge",
+        "GuardianToolRegistryRefresh",
+        "GuardianReasoningTick",
+        # Incident-layout action buttons (operator clicks, never a model tool call).
+        "GuardianButtonApprove",
+        "GuardianButtonApproveCredential",
+        "GuardianButtonDeny",
+        "GuardianButtonReply",
+        "GuardianButtonCompact",
+        "GuardianButtonPause",
+        "GuardianButtonResume",
+    )
+)
+
+#: The pack-seeded, read-only runtime settings List -- this bridge reads an optional explicit
+#: `evidence_truncate_bytes` / `evidence_head_tail_bytes` from it (through the shared limit derivation).
+GUARDIAN_SETTINGS_LIST_NAME = "guardian_settings"
+
+#: The pack-seeded, read-only pre-approved-containment allow-map -- see the
+#: module docstring's "PRE-APPROVED AUTONOMOUS CONTAINMENT" section. Shape:
+#: `{"_comment", "classes": [{"command", "arg_constraints", "description"},
+#: ...]}`. Never mutated at runtime (pack-seeded config Lists are read-only by
+#: construction).
+GUARDIAN_PREAPPROVED_LIST_NAME = "guardian_preapproved"
+
+#: `CustomFields` cliName for the incident field that selects manual vs.
+#: bypass autonomy mode (`IncidentFields/incidentfield-guardianapprovalmode.
+#: json`). This bridge reads it in `guardian_bridge_get_approval_mode`;
+#: GuardianPromptBuilder reads the same field.
+GUARDIAN_APPROVAL_MODE_FIELD = "guardianapprovalmode"
+GUARDIAN_APPROVAL_MODE_VALUES = ("manual", "bypass")
+GUARDIAN_APPROVAL_MODE_DEFAULT = "manual"
+
+#: The only tiers `guardian_policy` may map a command to. Anything else is a
+#: data-quality problem in the policy List itself and is treated as
+#: fail-closed deny, never guessed at.
+GUARDIAN_POLICY_VALID_TIERS = ("allow", "require_approval", "deny")
+
+#: Commands whose primary target is named by a `listName` argument -- the
+#: generic `protected_lists` cross-check (see module docstring's
+#: "SELF-ESCAPE PREVENTION" section) applies to these four; other commands
+#: aren't list-mutating and have no `listName` argument to check.
+#: `createList` is explicitly included even though its name suggests pure
+#: creation: Cortex platform's real `createList` command CREATES-OR-OVERWRITES --
+#: calling it against an EXISTING list name (e.g. `guardian_tool_denylist`)
+#: silently replaces that list's content, same as `setList` would. Without
+#: `createList` here, a bare `createList {listName:"guardian_tool_denylist",
+#: listData:"{\"denied\":[]}"}` call would sail past the bare-name denylist
+#: check (it's not `setList`/`addToList`) and the arg-level
+#: `command:targetList` rules (none spelled out for `createList`), reaching
+#: this `protected_lists` cross-check as the last line of defense --
+#: overwriting the fail-closed denylist with valid-but-empty content would
+#: disarm this entire security boundary in one call if this cross-check
+#: didn't also cover `createList`/`deleteList`. `guardian_policy` also tiers
+#: both `require_approval` as a second, independent layer, and the
+#: default-deny allowlist gate (see the module docstring's "DEFAULT-DENY
+#: ALLOWLIST ENFORCEMENT" section) denies any command that is neither
+#: allowlisted nor policy-classified. `deleteList` is included for the same
+#: reason from the other direction: deleting a protected list out from under
+#: the bridge is just as much a self-escape as overwriting it.
+GUARDIAN_LIST_MUTATING_COMMANDS = ("setList", "addToList", "createList", "deleteList")
+
+#: Risk-tier ceremony: commands whose real-world blast radius is
+#: destructive/hard-to-reverse get a louder War Room card. This is
+#: purely a PRESENTATION classification -- whether a command needs approval
+#: AT ALL is still decided exclusively by `guardian_policy`'s tier; a command
+#: absent from this set (and not credential-flavored, see
+#: `GUARDIAN_RISK_TIER_CREDENTIAL_SUBSTRINGS` below) defaults to the least-
+#: alarming "soft" tier, which is safe precisely because it never affects
+#: whether/how the gate itself is enforced, only how the ask is worded.
+GUARDIAN_RISK_TIER_DESTRUCTIVE_COMMANDS = frozenset(
+    (
+        "closeInvestigation",
+        "deleteList",
+        "GuardianJobsDelete",
+        "xdr-isolate-endpoint",
+        "xdr-endpoint-isolate",
+        "xdr-unisolate-endpoint",
+        "xdr-blocklist-files",
+        "xdr-file-quarantine",
+        "xdr-quarantine-files",
+        "xdr-endpoint-scan-execute",
+        "xdr-run-script",
+        "xdr-kill-process-script-execute",
+        "xdr-file-delete-script-execute",
+        "xdr-delete-endpoints",
+        "xdr-set-user-role",
+        "ews-delete-items",
+        "ews-move-item",
+        "ews-mark-item-as-junk",
+        # Cortex XSIAM native response, endpoint-action and tenant-write commands (core-*/xdr-*). Anything that is not
+        # a read (get/list/search/query) is held at the destructive tier; the allowlist and policy still decide whether it
+        # can run at all. Endpoint TAG commands are deliberately left out: a tag is a reversible label, and
+        # xdr-endpoint-tag-add is the one command blessed for pre-approved autonomy (soft tier, as on Cortex platform).
+        "core-add-assessment-profile",
+        "core-add-exclusion",
+        "core-add-indicator-rule",
+        "core-allowlist-files",
+        "core-api-delete",
+        "core-api-download",
+        "core-api-file-attachment-delete",
+        "core-api-file-check",
+        "core-api-file-delete",
+        "core-api-file-upload",
+        "core-api-get",
+        "core-api-install-packs",
+        "core-api-multipart",
+        "core-api-post",
+        "core-api-put",
+        "core-appsec-remediate-issue",
+        "core-block-ip",
+        "core-blocklist-files",
+        "core-create-appsec-policy",
+        "core-create-distribution",
+        "core-create-endpoint-policy",
+        "core-create-windows-exploit-profile",
+        "core-create-windows-malware-profile",
+        "core-delete-endpoint-policy",
+        "core-delete-endpoints",
+        "core-delete-exclusion",
+        "core-delete-incidents",
+        "core-delete-profile",
+        "core-enable-scanners",
+        "core-endpoint-alias-change",
+        "core-endpoint-scan",
+        "core-endpoint-scan-abort",
+        "core-endpoint-scan-quick-action",
+        "core-execute-command",
+        "core-iocs-create-sync-file",
+        "core-iocs-disable",
+        "core-iocs-enable",
+        "core-iocs-push",
+        "core-iocs-set-sync-time",
+        "core-iocs-sync",
+        "core-isolate-endpoint",
+        "core-isolate-endpoint-quick-action",
+        "core-quarantine-files",
+        "core-quarantine-files-quick-action",
+        "core-remove-allowlist-files",
+        "core-remove-blocklist-files",
+        "core-report-incorrect-wildfire",
+        "core-restore-file",
+        "core-restore-file-quick-action",
+        "core-retrieve-files",
+        "core-retrieve-files-quick-action",
+        "core-run-playbook",
+        "core-run-script",
+        "core-run-script-agentix",
+        "core-run-script-delete-file",
+        "core-run-script-execute-commands",
+        "core-run-script-file-exists",
+        "core-run-script-kill-process",
+        "core-run-snippet-code-script",
+        "core-script-run",
+        "core-script-run-quick-action",
+        "core-send-endpoint-heartbeat",
+        "core-terminate-causality",
+        "core-terminate-causality-quick-action",
+        "core-terminate-process",
+        "core-unisolate-endpoint",
+        "core-update-case",
+        "core-update-endpoint-version",
+        "core-update-issue",
+        "core-update-windows-exploit-profile",
+        "core-update-windows-malware-profile",
+        "xdr-allowlist-files",
+        "xdr-blacklist-files",
+        "xdr-create-distribution",
+        "xdr-endpoint-alias-change",
+        "xdr-endpoint-scan",
+        "xdr-endpoint-scan-abort",
+        "xdr-endpoint-unisolate",
+        "xdr-file-exist-script-execute",
+        "xdr-file-restore",
+        "xdr-file-retrieve",
+        "xdr-insert-cef-alerts",
+        "xdr-insert-parsed-alert",
+        "xdr-remove-allowlist-files",
+        "xdr-remove-blocklist-files",
+        "xdr-remove-user-role",
+        "xdr-replace-featured-field",
+        "xdr-restore-file",
+        "xdr-retrieve-files",
+        "xdr-run-script-delete-file",
+        "xdr-run-script-execute-commands",
+        "xdr-run-script-file-exists",
+        "xdr-run-script-kill-process",
+        "xdr-run-snippet-code-script",
+        "xdr-script-commands-execute",
+        "xdr-script-run",
+        "xdr-snippet-code-script-execute",
+        "xdr-update-alert",
+        "xdr-update-incident",
+        "xdr-whitelist-files",
+        "xdr-xql-add-dataset",
+        "xdr-xql-delete-dataset",
+        "xdr-xql-lookup-add-data",
+        "xdr-xql-lookup-get-data",
+        "xdr-xql-lookup-remove-data",
+    )
+)
+
+#: Substrings (case-insensitive) of a command NAME that mark it credential-
+#: class regardless of whether it's individually enumerated -- like
+#: `GUARDIAN_SENSITIVE_KEY_SUBSTRINGS`, it errs toward over-classification
+#: (silent under-classification is the worse failure mode). Every
+#: credential-touching command in the catalogue (`GuardianApiKeysCreate`/
+#: `Rotate`/`Revoke`, `createAPIKey`, ...) is outright denylisted (see
+#: `guardian_tool_denylist`), never merely `require_approval`-tiered, so this
+#: classification covers a future `guardian_policy` entry that DOES
+#: `require_approval` something credential-shaped: it gets the typed-CONFIRM
+#: ceremony automatically. See :func:`guardian_bridge_risk_tier` for the
+#: other reachable path: `GuardianSkillsCRUD` reuses this same tier -- by
+#: ARGUMENT, not name -- for its `op=delete`.
+GUARDIAN_RISK_TIER_CREDENTIAL_SUBSTRINGS = ("apikey", "api_key", "credential", "secret")
+
+#: Commands whose arguments carry a Splunk SPL query that Splunk runs as-is.
+#: `splunk-search` is on the curated read-only allowlist, but SPL itself is
+#: not read-only -- so for these commands (and only these) the risk tier also
+#: looks at argument VALUES, see :func:`guardian_bridge_spl_write_commands`.
+GUARDIAN_SPL_QUERY_COMMANDS = frozenset(("splunk-search", "splunk-job-create"))
+
+#: SPL commands that write events, lookups, models or summaries, send mail or
+#: alert actions (`sendalert` also creates ES notables/risk events), delete
+#: events, or run a search/script/SQL statement this bridge cannot see
+#: (`map`, `savedsearch`, `script`/`run`, `dbxquery`). Any of them in a
+#: Splunk query promotes the call to the "destructive" tier, which holds it
+#: for human approval in every mode (see `guardian_tool_bridge_run`).
+#: Deliberately over-inclusive: a false positive costs one approval, a miss
+#: lets the agent change Splunk unattended. Not a complete boundary -- a
+#: macro (backtick) expands server-side where this scan cannot follow, and
+#: apps add their own custom commands -- so the Splunk account behind the
+#: SplunkPy instance must itself be read-only (see OPERATOR_RUNBOOK.md).
+GUARDIAN_SPL_WRITE_COMMANDS = frozenset(
+    (
+        "collect",
+        "summaryindex",
+        "tscollect",
+        "mcollect",
+        "meventcollect",
+        "outputlookup",
+        "outputcsv",
+        "outputtext",
+        "delete",
+        "sendemail",
+        "sendalert",
+        "fit",
+        "map",
+        "savedsearch",
+        "script",
+        "run",
+        "dbxquery",
+        "dbxoutput",
+    )
+)
+
+#: An SPL command name is the first word of a query or the first word after a
+#: pipe or a subsearch's opening bracket. Case-insensitive, like SPL itself.
+#: Quoted strings are NOT stripped: a pipe inside quotes over-matches (safe
+#: direction), and it keeps `map search="... | outputlookup ..."` visible.
+_GUARDIAN_SPL_COMMAND_PATTERN_STR = r"(?:^|[|\[])\s*([A-Za-z_]\w*)"
+
+#: `GuardianSkillsCRUD` is an agent self-modification surface (the agent
+#: editing its own skill instructions) whose `delete` op is destructive
+#: (a skill's live List is removed, though soft-deleted/restorable), so it
+#: gets the stronger typed-CONFIRM ceremony. Risk
+#: tier is otherwise classified purely by COMMAND NAME (see
+#: `guardian_bridge_risk_tier`), which cannot distinguish `op=delete` from
+#: `op=create`/`update`/`toggle` within the SAME command -- so this ONE
+#: command+arg pair is special-cased to the `"credential"` tier (the only
+#: typed-CONFIRM lane this codebase has) rather than inventing a second
+#: ceremony. The resulting War Room note's "CREDENTIAL-CLASS ACTION" heading
+#: is a known, accepted cosmetic mismatch for a skill-delete -- the human
+#: approver still sees the full tool name, args, and risk tier line, so the
+#: request is never misleading about WHAT is being asked for.
+GUARDIAN_RISK_TIER_TYPED_CONFIRM_COMMAND = "GuardianSkillsCRUD"
+GUARDIAN_RISK_TIER_TYPED_CONFIRM_OP_VALUE = "delete"
+
+
+def guardian_bridge_spl_write_commands(tool_name, parsed_args):
+    """Return the write-capable SPL commands in a Splunk query call.
+
+    Scans every top-level string argument of a :data:`GUARDIAN_SPL_QUERY_COMMANDS`
+    call (not only ``query``, so a renamed argument can't slip past) for a
+    command in :data:`GUARDIAN_SPL_WRITE_COMMANDS`, including inside
+    subsearches. The values are matched, never logged.
+
+    :return: The matched command names, lower-cased and sorted; ``[]`` for any
+        other command or a query with no write-capable command.
+    :rtype: ``list`` of ``str``
+    """
+    if tool_name not in GUARDIAN_SPL_QUERY_COMMANDS or not isinstance(parsed_args, dict):
+        return []
+    found = set()
+    for value in parsed_args.values():
+        if isinstance(value, str):
+            found.update(name.lower() for name in re.findall(_GUARDIAN_SPL_COMMAND_PATTERN_STR, value))
+    return sorted(found & GUARDIAN_SPL_WRITE_COMMANDS)
+
+
+def guardian_bridge_risk_tier(tool_name, parsed_args=None):
+    """Classify `tool_name` and argument *names* into a risk tier.
+
+    A command's name is not the whole security boundary: a nominally read-only
+    command carrying an API key, password, bearer token, or similar credential
+    can disclose a secret or make an otherwise harmless-looking request
+    privileged. The classifier therefore inspects only top-level argument
+    names using the same sensitive-key vocabulary as redaction; it never reads
+    or logs the argument values while making this decision.
+
+    The one exception is a Splunk query command: SPL can write, send and
+    delete, so a query containing a write-capable command is "destructive"
+    even though `splunk-search` itself is allowlisted as read-only -- see
+    :func:`guardian_bridge_spl_write_commands`.
+
+    KNOWN LIMITATION: a secret nested one level down (``{"lookup":
+    {"api_key": ...}}``) or under a key that avoids every substring in
+    ``GUARDIAN_SENSITIVE_KEY_SUBSTRINGS`` (e.g. ``"cred"``, which doesn't
+    contain "credential") is invisible to this check -- the same miss that
+    ``guardian_redact`` accepts (silent under-classification over over-eager
+    masking of legitimate fields). Beyond being unmasked in a log, such a call
+    is also not promoted to the credential tier. Deepening the scan
+    (recursing into nested values, widening the vocabulary) is a real design
+    trade-off against false positives and cost.
+
+    :param tool_name: The command name (already `.strip()`-ped by the
+        caller).
+    :type tool_name: ``str``
+    :param parsed_args: The parsed tool-call arguments, if any. Sensitive
+        top-level key names promote the call to ``credential``; the existing
+        ``GuardianSkillsCRUD op=delete`` rule remains a separate typed-
+        operation rule.
+    :type parsed_args: ``dict`` or ``None``
+    :return: ``"credential"``, ``"destructive"``, or ``"soft"``.
+    :rtype: ``str``
+    """
+    lowered = (tool_name or "").lower()
+    if any(sub in lowered for sub in GUARDIAN_RISK_TIER_CREDENTIAL_SUBSTRINGS):
+        return "credential"
+    sensitive_key_names = tuple(s.lower() for s in GUARDIAN_SENSITIVE_KEY_SUBSTRINGS)
+    if isinstance(parsed_args, dict) and any(
+        _guardian_is_sensitive_key(key, sensitive_key_names) for key in parsed_args
+    ):
+        return "credential"
+    if (
+        tool_name == GUARDIAN_RISK_TIER_TYPED_CONFIRM_COMMAND
+        and isinstance(parsed_args, dict)
+        and parsed_args.get("op") == GUARDIAN_RISK_TIER_TYPED_CONFIRM_OP_VALUE
+    ):
+        return "credential"
+    if tool_name in GUARDIAN_RISK_TIER_DESTRUCTIVE_COMMANDS:
+        return "destructive"
+    if guardian_bridge_spl_write_commands(tool_name, parsed_args):
+        return "destructive"
+    return "soft"
+
+
+def guardian_bridge_get_approval_mode():
+    """Read the current incident's ``guardianapprovalmode`` CustomField,
+    FRESH, on every call -- never cached across ticks or even across two calls
+    within the same tick. GuardianPromptBuilder reads the same field.
+
+    ``demisto.incident()`` returns ``{}`` in the Playground (no incident
+    context there) -- expected, not an error; that (and any other
+    unrecognized value) resolves to the ``"manual"`` default, which is the
+    SAFER of the two values (this function never defaults to ``"bypass"``).
+
+    :return: ``"manual"`` or ``"bypass"``.
+    :rtype: ``str``
+    """
+    try:
+        incident = demisto.incident() or {}
+    except Exception:
+        incident = {}
+    custom_fields = incident.get("CustomFields") if isinstance(incident, dict) else None
+    mode = custom_fields.get(GUARDIAN_APPROVAL_MODE_FIELD) if isinstance(custom_fields, dict) else None
+    if mode not in GUARDIAN_APPROVAL_MODE_VALUES:
+        return GUARDIAN_APPROVAL_MODE_DEFAULT
+    return mode
+
+
+def _guardian_bridge_shape_repr(value):
+    """Short, safe-to-log description of an unexpected value's shape."""
+    if isinstance(value, dict):
+        return "dict with keys {}".format(sorted(str(k) for k in value.keys()))
+    return "{} ({!r})".format(type(value).__name__, value)[:200]
+
+
+def guardian_bridge_load_list_json(list_name):
+    """Read + JSON-parse one Guardian config List's `data` payload via
+    `guardian_execute('getList', ...)`.
+
+    Every gate this bridge consults (`guardian_kill_switch`,
+    `guardian_tool_denylist`, `guardian_policy`, `guardian_settings`) is a
+    List read of this exact shape, so this is the single reducer all four
+    call.
+
+    :param list_name: The Cortex platform List name.
+    :type list_name: ``str``
+    :return: A :func:`guardian_envelope`; ``data`` is the parsed JSON value
+        (dict or list) on success.
+    :rtype: ``dict``
+    """
+    result = guardian_execute("getList", {"listName": list_name})
+    if not result["ok"]:
+        return guardian_envelope(
+            False,
+            error="failed to read '{}': {}".format(list_name, result["error"]),
+            retryable=result["retryable"],
+            is_auth_error=result["is_auth_error"],
+        )
+
+    contents = None
+    for entry in result["data"] or []:
+        if isinstance(entry, dict) and entry.get("Contents") is not None:
+            contents = entry["Contents"]
+
+    if contents is None:
+        return guardian_envelope(False, error="getList '{}' returned no Contents".format(list_name))
+
+    if isinstance(contents, str):
+        text = contents.strip()
+        if not text:
+            return guardian_envelope(False, error="getList '{}' returned blank Contents".format(list_name))
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            return guardian_envelope(
+                False,
+                error="NEEDS_CONTEXT: '{}' Contents is a string but not valid JSON: {}".format(list_name, exc),
+            )
+    elif isinstance(contents, (dict, list)):
+        parsed = contents
+    else:
+        return guardian_envelope(
+            False,
+            error="NEEDS_CONTEXT: '{}' Contents has unexpected type {}".format(
+                list_name, _guardian_bridge_shape_repr(contents)
+            ),
+        )
+
+    return guardian_envelope(True, data=parsed)
+
+
+def guardian_bridge_check_kill_switch():
+    """Step 1: read `guardian_kill_switch`. See the module docstring's
+    "FAIL-OPEN VS FAIL-CLOSED" section -- this is the ONE fail-open gate in
+    the whole bridge, by design, but ONLY in `manual` mode (the default).
+
+    SECURITY-CRITICAL: when `guardian_bridge_get_approval_mode()` reports
+    `"bypass"` for this incident (pre-approved autonomous containment is
+    active -- see the module docstring), a degraded (unreadable/malformed) read
+    instead fails CLOSED (halted). An unreadable kill switch in `bypass`
+    mode could otherwise silently mask a genuine operator halt request for
+    as long as the List stays unreadable, exactly while auto-execution
+    keeps running with no human in the loop -- the one scenario the kill
+    switch exists to guard against. The approval mode is read ONLY on this
+    already-degraded path (`demisto.incident()` is never consulted on the
+    common, healthy-List path below), so the clean case pays no extra cost.
+
+    :return: ``{"halted": bool, "note": str or None}``. ``note`` is set on
+        the degraded (unreadable/malformed) path, describing what happened
+        (also logged via ``demisto.error``) -- ``None`` on the clean path.
+    :rtype: ``dict``
+    """
+    load_result = guardian_bridge_load_list_json(GUARDIAN_KILL_SWITCH_LIST_NAME)
+    if not load_result["ok"]:
+        if guardian_bridge_get_approval_mode() == "bypass":
+            note = (
+                "guardian_kill_switch unreadable ({}) -- autonomous bypass mode is ACTIVE for this "
+                "incident, so this degraded read fails CLOSED (halted) instead of open: an unreadable "
+                "kill switch must never silently mask a halt request while pre-approved auto-execution "
+                "keeps running unattended.".format(load_result["error"])
+            )
+            demisto.error("GuardianToolBridge: {}".format(note))
+            return {"halted": True, "note": note}
+        note = (
+            "guardian_kill_switch unreadable ({}) -- manual mode treats an unreadable kill switch as "
+            "NOT halted (a deliberate fail-OPEN for this one gate only in manual mode; the denylist "
+            "and policy gates below are always fail-CLOSED, and this same gate fails CLOSED instead "
+            "when the incident is in bypass mode).".format(load_result["error"])
+        )
+        demisto.error("GuardianToolBridge: {}".format(note))
+        return {"halted": False, "note": note}
+
+    data = load_result["data"]
+    if not isinstance(data, dict):
+        if guardian_bridge_get_approval_mode() == "bypass":
+            note = (
+                "guardian_kill_switch content has unexpected shape ({}) -- autonomous bypass mode is "
+                "ACTIVE for this incident, so this fails CLOSED (halted) instead of open.".format(
+                    _guardian_bridge_shape_repr(data)
+                )
+            )
+            demisto.error("GuardianToolBridge: {}".format(note))
+            return {"halted": True, "note": note}
+        note = "guardian_kill_switch content has unexpected shape ({}) -- treated as NOT halted.".format(
+            _guardian_bridge_shape_repr(data)
+        )
+        demisto.error("GuardianToolBridge: {}".format(note))
+        return {"halted": False, "note": note}
+
+    return {"halted": data.get("enabled") is True, "note": None}
+
+
+def guardian_bridge_split_denylist_entries(denied):
+    """Split `guardian_tool_denylist`'s `denied` array into bare command
+    names (full exclusion) and `command:targetList` argument-level rules.
+
+    The arg-level rules are returned as `(command, target)` TUPLES, for exact
+    dispatch-time matching against a real call's arguments (GuardianToolCatalogBuilder
+    keeps the raw `"command:target"` strings, since it only reports them).
+
+    :param denied: The denylist's `denied` array.
+    :type denied: ``list``
+    :return: ``(bare_names: set, arg_rules: set of (str, str) tuples)``
+    :rtype: ``tuple(set, set)``
+    """
+    bare_names = set()
+    arg_rules = set()
+    for entry in denied or []:
+        if not isinstance(entry, str) or not entry:
+            continue
+        if ":" in entry:
+            command, _, target = entry.partition(":")
+            if command and target:
+                arg_rules.add((command, target))
+        else:
+            bare_names.add(entry)
+    return bare_names, arg_rules
+
+
+def guardian_bridge_check_denylist(tool_name, parsed_args):
+    """Step 2: the security boundary. Enforces both the bare denylist and
+    the arg-level self-escape rule (see the module docstring's "SELF-ESCAPE
+    PREVENTION" section for the two-part enforcement).
+
+    Fail-closed: an unreadable/malformed `guardian_tool_denylist` denies the
+    call rather than allowing it through.
+
+    :param tool_name: The command the model wants to call.
+    :type tool_name: ``str``
+    :param parsed_args: The parsed tool-call arguments (used to read the
+        `listName` argument for the arg-level check).
+    :type parsed_args: ``dict``
+    :return: A :func:`guardian_envelope`; ``ok=True`` means "not denied,
+        proceed to the policy check"; ``ok=False`` means denied, with
+        ``error`` explaining why.
+    :rtype: ``dict``
+    """
+    load_result = guardian_bridge_load_list_json(GUARDIAN_DENYLIST_LIST_NAME)
+    if not load_result["ok"]:
+        return guardian_envelope(
+            False,
+            error="guardian_tool_denylist unreadable -- fail-closed deny: {}".format(load_result["error"]),
+        )
+
+    data = load_result["data"]
+    if not isinstance(data, dict) or not isinstance(data.get("denied"), list):
+        return guardian_envelope(
+            False,
+            error="NEEDS_CONTEXT: guardian_tool_denylist shape unexpected (missing/invalid 'denied' "
+            "array, got {}) -- fail-closed deny.".format(_guardian_bridge_shape_repr(data)),
+        )
+
+    bare_names, arg_rules = guardian_bridge_split_denylist_entries(data["denied"])
+
+    if tool_name in bare_names:
+        return guardian_envelope(False, error="'{}' is on the bare guardian_tool_denylist".format(tool_name))
+
+    protected_lists = data.get("protected_lists")
+    protected_lists = set(protected_lists) if isinstance(protected_lists, list) else set()
+    protected_lists.update(GUARDIAN_RUNTIME_PROTECTED_LISTS)
+    target_list_name = parsed_args.get("listName") if isinstance(parsed_args, dict) else None
+    if isinstance(target_list_name, str):
+        # Whitespace-normalize ONLY -- NOT lowercased. Cortex platform list names are
+        # case-SENSITIVE server-side, so lowercasing here would silently
+        # treat two distinct real Lists (e.g. "Guardian_Policy" vs.
+        # "guardian_policy") as the same one, which could deny a legitimate
+        # call against an unrelated, differently-cased list. A leading/
+        # trailing space, on the other hand, has no such legitimate use --
+        # Cortex platform resolves the list server-side by exact name, so " guardian_
+        # policy " and "guardian_policy" already name the SAME real list;
+        # stripping here just closes a whitespace-padding dodge of this
+        # in-memory comparison, it doesn't change what the server resolves.
+        target_list_name = target_list_name.strip()
+
+    if target_list_name:
+        if (tool_name, target_list_name) in arg_rules:
+            return guardian_envelope(
+                False,
+                error="'{}' targeting protected list '{}' is denied by denylist rule '{}:{}'".format(
+                    tool_name, target_list_name, tool_name, target_list_name
+                ),
+            )
+        if tool_name in GUARDIAN_LIST_MUTATING_COMMANDS and target_list_name in protected_lists:
+            return guardian_envelope(
+                False,
+                error="'{}' targeting '{}' is denied -- '{}' is a protected_list in "
+                "guardian_tool_denylist (self-escape prevention)".format(
+                    tool_name, target_list_name, target_list_name
+                ),
+            )
+
+    return guardian_envelope(True)
+
+
+def guardian_bridge_validate_allowlist_payload(data, list_name):
+    """Normalize an allowlist payload to its valid command-name set."""
+    if isinstance(data, dict) and isinstance(data.get("commands"), list):
+        commands = data["commands"]
+    elif isinstance(data, list):
+        commands = data
+    else:
+        return guardian_envelope(
+            False,
+            error="NEEDS_CONTEXT: {} shape unexpected (expected a dict with a 'commands' array, or a bare "
+            "array, got {}) -- fail-closed deny.".format(list_name, _guardian_bridge_shape_repr(data)),
+        )
+    return guardian_envelope(True, data={name for name in commands if isinstance(name, str) and name})
+
+
+def guardian_bridge_load_effective_allowlist():
+    """Load the operator-managed allowlist, falling back only before bootstrap."""
+    runtime = guardian_bridge_load_list_json(GUARDIAN_RUNTIME_ALLOWLIST_LIST_NAME)
+    if runtime["ok"]:
+        checked = guardian_bridge_validate_allowlist_payload(runtime["data"], GUARDIAN_RUNTIME_ALLOWLIST_LIST_NAME)
+        if not checked["ok"]:
+            return checked
+        return guardian_envelope(True, data={"commands": checked["data"], "source": "runtime"})
+    if GUARDIAN_LIST_NOT_FOUND_HINT not in (runtime["error"] or "").lower():
+        return guardian_envelope(
+            False,
+            error="guardian_tool_allowlist_runtime unreadable -- fail-closed deny: {}".format(runtime["error"]),
+            retryable=runtime["retryable"],
+            is_auth_error=runtime["is_auth_error"],
+        )
+
+    baseline = guardian_bridge_load_list_json(GUARDIAN_STATIC_ALLOWLIST_LIST_NAME)
+    if not baseline["ok"]:
+        return guardian_envelope(
+            False,
+            error="guardian_tool_allowlist unreadable -- fail-closed deny: {}".format(baseline["error"]),
+            retryable=baseline["retryable"],
+            is_auth_error=baseline["is_auth_error"],
+        )
+    checked = guardian_bridge_validate_allowlist_payload(baseline["data"], GUARDIAN_STATIC_ALLOWLIST_LIST_NAME)
+    if not checked["ok"]:
+        return checked
+    return guardian_envelope(True, data={"commands": checked["data"], "source": "baseline_fallback"})
+
+
+def guardian_bridge_check_allowlist(tool_name):
+    """Step 3: the default-deny permitted-set gate. See the module
+    docstring's "DEFAULT-DENY ALLOWLIST ENFORCEMENT" section for the
+    vulnerability this closes: without this gate, ANY command that is neither
+    on the bare `guardian_tool_denylist` NOR present in `guardian_policy` would
+    execute ungated -- e.g. a model-emitted, off-catalogue
+    `demisto-api-post {uri, body}` call reaching Cortex platform's entire REST API.
+
+    This function only answers "is `tool_name` on the read-only curated
+    allowlist?" -- the OTHER half of the permitted-set OR ("present in
+    `guardian_policy`") is answered by `guardian_bridge_check_policy`'s own
+    `in_policy` field; `guardian_tool_bridge_run` combines both.
+
+    Fail-closed, the SAME way `guardian_bridge_check_denylist` is: an
+    unreadable/malformed `guardian_tool_allowlist` denies the call
+    OUTRIGHT (``ok=False``) -- regardless of what `guardian_policy` would
+    otherwise say -- for the same "can't confirm the negative, so fail
+    closed" reason as the denylist. This bridge cannot safely
+    compute the permitted-command set without being able to read this
+    List, and the safer failure mode is denying every call while the List
+    is unreadable, not silently falling back to "policy alone decides."
+
+    The editable runtime List wins after it is created. Before then, only a
+    conclusive "item not found" response falls back to the pack baseline.
+    Both sources accept either `{"commands": [...]}` or a bare array.
+
+    :param tool_name: The command the model wants to call (already
+        canonicalized -- stripped of leading/trailing whitespace -- by
+        `guardian_tool_bridge_run` before this is called).
+    :type tool_name: ``str``
+    :return: A :func:`guardian_envelope`; ``data`` is
+        ``{"on_allowlist": bool, "source": str}`` when ``ok=True``. ``ok=False`` means the
+        allowlist itself could not be read/parsed -- callers MUST treat
+        that as an outright deny, never as "not on allowlist, fall through
+        to policy."
+    :rtype: ``dict``
+    """
+    load_result = guardian_bridge_load_effective_allowlist()
+    if not load_result["ok"]:
+        return guardian_envelope(
+            False, error=load_result["error"], retryable=load_result["retryable"], is_auth_error=load_result["is_auth_error"]
+        )
+    return guardian_envelope(
+        True,
+        data={
+            "on_allowlist": tool_name in load_result["data"]["commands"],
+            "source": load_result["data"]["source"],
+        },
+    )
+
+
+def guardian_bridge_check_policy(tool_name):
+    """Step 4: the approval-gate policy tier check.
+
+    Fail-closed: an unreadable/malformed `guardian_policy` denies the call.
+    An unrecognized (non-`GUARDIAN_POLICY_VALID_TIERS`) tier value is a
+    data-quality problem in the policy List itself and is ALSO treated as
+    fail-closed deny, never guessed at.
+
+    `require_approval` is a REAL gate: see
+    `guardian_tool_bridge_run`'s own handling of `policy_check["decision"]
+    == "require_approval"` for the park/resolve/consume/re-dispatch flow --
+    this function itself only classifies the tier, it doesn't gate.
+
+    :param tool_name: The command the model wants to call.
+    :type tool_name: ``str``
+    :return: ``{"decision": "allow"|"deny"|"require_approval", "in_policy":
+        bool, "error": str or None}``. ``in_policy`` is ``True`` only when
+        `tool_name` is an explicit key in `guardian_policy` (i.e. a
+        deliberately-classified command) -- ``False`` when `guardian_policy`
+        itself was unreadable/malformed (nothing could be checked) AND when
+        it was readable but simply didn't mention `tool_name`. The
+        default-deny gate (`guardian_tool_bridge_run`) uses this to tell
+        "known-but-untiered" apart from "never classified at all" -- the
+        latter is the off-catalogue-command case, denied UNLESS the command
+        is separately on `guardian_tool_allowlist`.
+    :rtype: ``dict``
+    """
+    load_result = guardian_bridge_load_list_json(GUARDIAN_POLICY_LIST_NAME)
+    if not load_result["ok"]:
+        return {
+            "decision": "deny",
+            "in_policy": False,
+            "error": "guardian_policy unreadable -- fail-closed deny: {}".format(load_result["error"]),
+        }
+
+    data = load_result["data"]
+    if not isinstance(data, dict):
+        return {
+            "decision": "deny",
+            "in_policy": False,
+            "error": "NEEDS_CONTEXT: guardian_policy has unexpected shape ({}) -- fail-closed deny.".format(
+                _guardian_bridge_shape_repr(data)
+            ),
+        }
+
+    tier = data.get(tool_name)
+    in_policy = tier is not None
+
+    if tier is None:
+        # Absent from guardian_policy entirely: this alone does not mean
+        # "proceed" -- `in_policy=False` here signals
+        # `guardian_tool_bridge_run`'s default-deny gate to check whether
+        # `tool_name` is at least on `guardian_tool_allowlist` before
+        # trusting this "allow". A command that is on NEITHER List is
+        # denied by that gate before this "allow" decision is ever acted
+        # on.
+        return {"decision": "allow", "in_policy": False, "error": None}
+
+    if tier == "deny":
+        return {
+            "decision": "deny",
+            "in_policy": True,
+            "error": "'{}' is tier 'deny' in guardian_policy".format(tool_name),
+        }
+
+    if tier == "require_approval":
+        return {"decision": "require_approval", "in_policy": True, "error": None}
+
+    if tier == "allow":
+        return {"decision": "allow", "in_policy": True, "error": None}
+
+    return {
+        "decision": "deny",
+        "in_policy": in_policy,
+        "error": "NEEDS_CONTEXT: guardian_policy tier for '{}' is {!r}, not one of {} -- "
+        "fail-closed deny.".format(tool_name, tier, GUARDIAN_POLICY_VALID_TIERS),
+    }
+
+
+def guardian_bridge_reader_allowed(parsed_args):
+    """Whether GuardianToolBridge would run GuardianEvidenceRead with ``parsed_args`` outright: its Steps 1 to 4, in its order
+    and through the same functions (the kill switch with its bypass-mode rule, the denylist, the operator-only set, the
+    allowlist with the reader's standing, an unreadable allowlist or policy, the policy tier and the risk tier). Only then may
+    a read be answered without the bridge. Every other outcome (halted, denied, needs an approval) sends the call through the
+    bridge, which gives its own status and message and writes its own audit row. Never raises: an error answers False."""
+    tool_name = GUARDIAN_EVIDENCE_READER
+    parsed_args = parsed_args if isinstance(parsed_args, dict) else {}
+    try:
+        if guardian_bridge_check_kill_switch()["halted"]:
+            return False
+        if not guardian_bridge_check_denylist(tool_name, parsed_args)["ok"] or tool_name in GUARDIAN_OPERATOR_ONLY_COMMANDS:
+            return False
+        allowlist_check = guardian_bridge_check_allowlist(tool_name)
+        if not allowlist_check["ok"]:
+            return False
+        on_allowlist = allowlist_check["data"]["on_allowlist"] or tool_name in GUARDIAN_BRIDGE_ALWAYS_ALLOWED
+        policy_check = guardian_bridge_check_policy(tool_name)
+        if policy_check["decision"] == "deny" or (not on_allowlist and not policy_check["in_policy"]):
+            return False
+        if guardian_bridge_risk_tier(tool_name, parsed_args) in ("destructive", "credential"):
+            return False
+        return policy_check["decision"] == "allow"
+    except Exception as exc:
+        demisto.debug("Guardian: the reader's gate could not be checked: {}".format(exc))
+        return False
 
 
 # </GUARDIAN_COMMON>
@@ -6633,7 +7507,9 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
                     "error": unknown, "note": unknown}
         record = guardian_evidence_find(loop_state.get("evidence_index"), json.loads(arguments).get("evidence"))
         text = guardian_tick_stored_text(loop_state, record) if guardian_tick_offers_reader(loop_state) else None
-        if text is not None:
+        # Answered from this run's memory only when the bridge would run the reader outright; any other decision (halted,
+        # denied, needs an approval) is the bridge's to give, so the call goes to it.
+        if text is not None and guardian_bridge_reader_allowed(json.loads(arguments)):
             return guardian_tick_read_in_run(tool_call_id, arguments, record, text, tick, run_id, loop_state)
 
     violation = guardian_tick_scope_violation(tool_name, arguments, scope_incident)
@@ -6670,9 +7546,6 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
             "error": "GuardianToolBridge call failed: {}".format(result["error"]),
         }
 
-    # A stored-result file a script posted under the bridge (the sub-agent) reaches this script, not the War Room: this
-    # script runs at the top, so posting it here puts it where GuardianEvidenceRead finds it.
-    guardian_tick_post_passed_on_files(result["data"])
     # Pulled straight from the executeCommand response, NOT re-read via
     # Guardian.ToolResult in Context -- see the "Component callers" comment
     # block on same-execution Context staleness.
@@ -6695,10 +7568,18 @@ def guardian_tick_dispatch_tool_call(tool_call, tick, run_id, scope_incident=Non
     # (tool_result gets fully serialized into the model-facing message
     # below; embedding the full, by-definition-oversized payload there would
     # defeat the whole point of truncating it).
+    if tool_name == GUARDIAN_TICK_SUBAGENT_TOOL and tool_result.get("status") == "ok":
+        # The sub-agent's records first, read from its whole answer when the answer was cut, so that a cut answer is stored
+        # under the next free id and never under one the specialist already used. Then the files those records name: they
+        # reach this script, not the War Room, and this script runs at the top, so posting them here puts them where
+        # GuardianEvidenceRead finds them.
+        answer = contents.get("full_payload") if tool_result.get("truncated") and contents.get("full_payload") is not None \
+            else tool_result.get("result")
+        records = guardian_evidence_stored_records(answer)
+        guardian_tick_post_passed_on_files(result["data"], records)
+        guardian_tick_merge_subagent_records(loop_state, {"stored": records})
     if tool_result.get("truncated"):
         guardian_tick_attach_truncated_evidence(tool_result, contents.get("full_payload"), tool_call_id, loop_state, tick, arguments)
-    if tool_name == GUARDIAN_TICK_SUBAGENT_TOOL and tool_result.get("status") == "ok":
-        guardian_tick_merge_subagent_records(loop_state, tool_result.get("result"))
     # An ok-but-empty result (no data) otherwise triggers an empty-result retry loop -- tell the
     # model explicitly there is nothing to retrieve, so it stops re-issuing the same call.
     if tool_result.get("status") == "ok" and not tool_result.get("note") and guardian_tick_result_is_empty(
@@ -6829,11 +7710,8 @@ def guardian_tick_subagent_arguments(arguments, loop_state):
 def guardian_tick_merge_subagent_records(loop_state, result):
     """Add the records a sub-agent dispatch returns (`stored`) to the session's index, marked as coming from the sub-agent. A
     record whose id the session already holds, or whose file is not a stored file, is left out."""
-    if isinstance(result, list):
-        # the sub-agent's answer can come back as a list when other entries carried contents next to it
-        result = next((item for item in reversed(result) if isinstance(item, dict) and "stored" in item), None)
-    records = result.get("stored") if isinstance(result, dict) else None
-    if not isinstance(loop_state, dict) or not isinstance(records, list):
+    records = guardian_evidence_stored_records(result)
+    if not isinstance(loop_state, dict) or not records:
         return
     index = loop_state.setdefault("evidence_index", [])
     known = {str(record.get("id")).upper() for record in index if isinstance(record, dict)}
@@ -6847,14 +7725,15 @@ def guardian_tick_merge_subagent_records(loop_state, result):
         known.add(record_id)
 
 
-def guardian_tick_post_passed_on_files(entries):
-    """Post the stored-result file entries the bridge passed on (see GuardianToolBridge), so they reach the War Room."""
-    for entry in entries if isinstance(entries, list) else []:
-        if isinstance(entry, dict) and entry.get("File") and guardian_evidence_file_ok(entry.get("File")):
-            try:
-                demisto.results(dict(entry, Tags=[GUARDIAN_EVIDENCE_TAG]))
-            except Exception as exc:
-                demisto.error("GuardianReasoningTick: could not post the stored file {}: {}".format(entry.get("File"), exc))
+def guardian_tick_post_passed_on_files(entries, records):
+    """Post the stored-result file entries of a sub-agent dispatch that the bridge passed on: only those its `stored` records
+    name by file name and file id, so they reach the War Room. Every other entry is left alone."""
+    named, _others = guardian_evidence_named_entries(entries if isinstance(entries, list) else [], records)
+    for entry in named:
+        try:
+            demisto.results(dict(entry, Tags=[GUARDIAN_EVIDENCE_TAG]))
+        except Exception as exc:
+            demisto.error("GuardianReasoningTick: could not post the stored file {}: {}".format(entry.get("File"), exc))
 
 
 #: The smallest answer a GuardianEvidenceRead call is allowed, however many calls share the turn.
@@ -7141,6 +8020,17 @@ def guardian_tick_cacheable_result(tool_result):
     return kept
 
 
+def guardian_tick_note_stored_in_executed_calls(executed_calls, call_fp, tool_result):
+    """Carry the evidence object of a result guardian_tick_store_if_cut stored onto the `executed_calls` entry this same call
+    made (the store works on a copy), so that a repeat of the call is told the id it is stored under."""
+    evidence = tool_result.get("evidence") if isinstance(tool_result, dict) else None
+    entry = executed_calls.get(call_fp) if isinstance(executed_calls, dict) else None
+    kept = entry.get("last_result") if isinstance(entry, dict) else None
+    if isinstance(evidence, dict) and evidence.get("id") and isinstance(kept, dict) and not kept.get("evidence") \
+            and kept.get("tool_call_id") == tool_result.get("tool_call_id"):
+        entry["last_result"] = dict(kept, evidence=evidence)
+
+
 def guardian_tick_repeat_location(loop_state, messages, prior_result):
     """Where the original result of a repeated call is: stored whole under its evidence id, still in the conversation, or
     cleared into a history id (the reply is built from a shortened copy, so the model is told where the whole one is)."""
@@ -7404,14 +8294,14 @@ def guardian_tick_identical_fail_step(
     return stop, new_consec
 
 
-#: Nominal token cost reserved for the single drop-oldest breadcrumb the
-#: compaction paths splice in when they drop messages -- so a token-budget
-#: cut leaves headroom for the breadcrumb it is about to add, not just the
-#: kept messages. Deliberately generous/round: the breadcrumb is one short
-#: sentence (with the history id and the newest readable ids, see
-#: guardian_tick_history_note), and over-reserving here only ever drops one
-#: extra oldest message at the margin, never keeps the request over budget.
-GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE = 100
+#: Token cost reserved for the single drop-oldest breadcrumb the compaction
+#: paths splice in when they drop messages -- so a token-budget cut leaves
+#: headroom for the breadcrumb it is about to add, not just the kept messages.
+#: It is the least a clearing reserves: the clearing measures the breadcrumb it
+#: will really write (with the history id and the newest readable ids, see
+#: guardian_tick_history_note) and reserves that when it is larger, so it drops
+#: exactly as much more as the breadcrumb needs (guardian_tick_compact_messages).
+GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE = 60
 
 
 #: The tools the conclusion gate requires a scoped run to have used (the case note and the memory store). The gate only
@@ -7561,7 +8451,8 @@ def guardian_tick_fit_newest_results(prefix, rest, max_input_tokens, catalog_tok
     return rest[:start] + shrunk
 
 
-def _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens=0):
+def _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens=0,
+                                  breadcrumb_tokens=GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE):
     """Given a count-based `overflow` (how many oldest of `rest` to drop),
     grow it until the estimated tokens of `prefix` + one breadcrumb + the
     kept remainder (`rest[overflow:]`) + the tool catalogue sent alongside
@@ -7591,6 +8482,8 @@ def _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, cata
     :param catalog_tokens: Estimated tokens of the tool catalogue sent on the
         same turn, or 0 when none is sent.
     :type catalog_tokens: ``int``
+    :param breadcrumb_tokens: The tokens kept for the breadcrumb the cut adds.
+    :type breadcrumb_tokens: ``int``
     :return: The (possibly larger) overflow.
     :rtype: ``int``
     """
@@ -7598,7 +8491,7 @@ def _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, cata
         return overflow
     prefix_tokens = (
         sum(guardian_estimate_tokens(msg) for msg in prefix)
-        + GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE
+        + breadcrumb_tokens
         + (catalog_tokens or 0)
     )
     while overflow < len(rest):
@@ -7617,15 +8510,17 @@ def guardian_tick_newest_turn_start(rest):
     return len(rest)
 
 
-def guardian_tick_clearing_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens=0, clear_to_percent=None):
+def guardian_tick_clearing_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens=0, clear_to_percent=None,
+                                   breadcrumb_tokens=GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE):
     """How many of the oldest messages of ``rest`` a clearing removes: what the request needs to fit ``max_input_tokens``
     (:func:`_guardian_tick_token_overflow`, the behaviour at 100), or, with ``clear_to_percent`` under 100, enough to bring it
-    down to that share of the budget, never into the newest assistant turn and its results."""
-    needed = _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens)
+    down to that share of the budget, never into the newest assistant turn and its results. ``breadcrumb_tokens`` is the room
+    kept for the breadcrumb."""
+    needed = _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens, catalog_tokens, breadcrumb_tokens)
     percent = guardian_tick_clear_to_percent(clear_to_percent) if clear_to_percent is not None else GUARDIAN_DEFAULT_CLEAR_TO_PERCENT
     if not max_input_tokens or percent >= 100:
         return needed
-    low = _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens * percent // 100, catalog_tokens)
+    low = _guardian_tick_token_overflow(prefix, rest, overflow, max_input_tokens * percent // 100, catalog_tokens, breadcrumb_tokens)
     return max(needed, min(low, guardian_tick_newest_turn_start(rest)))
 
 
@@ -7661,6 +8556,15 @@ def guardian_tick_store_history(loop_state, removed):
     (`H<n>`, registered when the buffer opens), and write the buffer out as one file once it holds `history_file_min_bytes`.
     One history id may hold several clearings. Returns the record of the id that holds these messages, or ``None`` when there
     was nothing to keep."""
+    record = _guardian_tick_hold_history(loop_state, removed)
+    if record is not None and record["bytes"] >= _GUARDIAN_TICK_HISTORY["min_bytes"]:
+        guardian_tick_flush_history(loop_state)
+    return record
+
+
+def _guardian_tick_hold_history(loop_state, removed):
+    """The part of guardian_tick_store_history that only changes the session state: the messages join the history buffer and
+    the record of its id is brought up to date. Returns the record, or ``None``. Writes nothing out."""
     if not removed or not isinstance(loop_state, dict):
         return None
     index = loop_state.setdefault("evidence_index", [])
@@ -7683,8 +8587,6 @@ def guardian_tick_store_history(loop_state, removed):
         if last_turn >= first else "{} message(s)".format(len(buffer["messages"]))
     text = guardian_evidence_text(buffer["messages"])
     record.update(bytes=len(text.encode("utf-8", errors="replace")), lines=text.count("\n") + 1)
-    if record["bytes"] >= _GUARDIAN_TICK_HISTORY["min_bytes"]:
-        guardian_tick_flush_history(loop_state)
     return record
 
 
@@ -7727,20 +8629,19 @@ def guardian_tick_stored_text(loop_state, record):
 
 def guardian_tick_read_in_run(tool_call_id, arguments, record, text, tick, run_id, loop_state):
     """Answer a GuardianEvidenceRead call from the text this run holds, through the same code as the tool and shaped as the
-    bridge shapes the tool's answer (redacted). The call is audited with GuardianAuditWrite, as the bridge audits a call."""
+    bridge shapes the tool's answer (redacted). Only called when the bridge would allow the call outright
+    (guardian_bridge_reader_allowed). The call is audited with GuardianAuditWrite, as the bridge audits a call."""
     try:
         args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
     except ValueError:
         args = {}
     started = time.monotonic()
-    status, error = guardian_evidence_read_gate()
-    answer = None
-    if status == "ok":
-        try:
-            answer = guardian_redact(guardian_strip_issue_section_deep(guardian_evidence_answer(
-                args, str(args.get("evidence") or "").strip() or record["file"], record["file"], text)))
-        except GuardianEvidenceReadError as exc:
-            status, error = "error", "GuardianEvidenceRead: {}".format(exc)
+    status, error, answer = "ok", None, None
+    try:
+        answer = guardian_redact(guardian_strip_issue_section_deep(guardian_evidence_answer(
+            args, str(args.get("evidence") or "").strip() or record["file"], record["file"], text)))
+    except GuardianEvidenceReadError as exc:
+        status, error = "error", "GuardianEvidenceRead: {}".format(exc)
     audit = guardian_execute("GuardianAuditWrite", {
         "action": GUARDIAN_EVIDENCE_READER, "target": str(args.get("evidence") or record.get("id")), "status": status,
         "duration_ms": int((time.monotonic() - started) * 1000), "tick_id": str(tick), "run_id": run_id,
@@ -7904,34 +8805,66 @@ def guardian_tick_compact_messages(messages, batch_cap, loop_state, max_input_to
     # ceiling is in play (under batch_cap by count), `count_overflow` is 0 and
     # `_guardian_tick_token_overflow` grows it as needed.
     count_overflow = max(len(rest) - keep_budget, 0)
-    overflow = guardian_tick_clearing_overflow(prefix, rest, count_overflow, max_input_tokens, catalog_tokens, clear_to_percent)
-    if overflow <= 0:
-        return prefix + rest
+    # The room kept for the breadcrumb is at least GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE, and the breadcrumb this cut would
+    # really write (measured on a copy of the state) when that is larger; a larger room can drop more, which can change the
+    # breadcrumb, so it is measured again until the room holds it.
+    breadcrumb_tokens = GUARDIAN_TICK_BREADCRUMB_TOKEN_RESERVE
+    for _attempt in range(GUARDIAN_TICK_BREADCRUMB_MEASURES):
+        overflow = guardian_tick_clearing_overflow(prefix, rest, count_overflow, max_input_tokens, catalog_tokens, clear_to_percent,
+                                                   breadcrumb_tokens)
+        if overflow <= 0:
+            return prefix + rest
 
-    # Boundary-aware adjustment: if the naive cut would make the kept slice
-    # START with a `role:"tool"` message, its owning assistant message is
-    # already on the dropped side -- walk the boundary forward (dropping the
-    # orphan(s) too) until it lands on a clean point (system/user/assistant,
-    # with or without its own `tool_calls` -- an assistant message that OWNS
-    # tool_calls is always immediately followed by its own tool replies in
-    # this transcript's construction, so starting the kept slice there never
-    # splits anything). This can only shrink `kept` further below
-    # `keep_budget`, never grow it -- staying under budget was always just a
-    # target, never a hard requirement.
-    while overflow < len(rest) and isinstance(rest[overflow], dict) and rest[overflow].get("role") == "tool":
-        overflow += 1
+        # Boundary-aware adjustment: if the naive cut would make the kept slice
+        # START with a `role:"tool"` message, its owning assistant message is
+        # already on the dropped side -- walk the boundary forward (dropping the
+        # orphan(s) too) until it lands on a clean point (system/user/assistant,
+        # with or without its own `tool_calls` -- an assistant message that OWNS
+        # tool_calls is always immediately followed by its own tool replies in
+        # this transcript's construction, so starting the kept slice there never
+        # splits anything). This can only shrink `kept` further below
+        # `keep_budget`, never grow it -- staying under budget was always just a
+        # target, never a hard requirement.
+        while overflow < len(rest) and isinstance(rest[overflow], dict) and rest[overflow].get("role") == "tool":
+            overflow += 1
+
+        needed = guardian_tick_breadcrumb_tokens(loop_state, rest[:overflow])
+        if needed <= breadcrumb_tokens:
+            break
+        breadcrumb_tokens = needed
 
     dropped = rest[:overflow]
     kept = rest[overflow:]
 
     loop_state["dropped_count"] = loop_state.get("dropped_count", 0) + len(dropped)
     record = guardian_tick_store_history(loop_state, dropped)
-    breadcrumb = {
+    return prefix + [guardian_tick_breadcrumb(loop_state, record, len(dropped))] + kept
+
+
+#: How many times a clearing measures its breadcrumb (each measure can only make the room larger; two are almost always enough).
+GUARDIAN_TICK_BREADCRUMB_MEASURES = 6
+
+
+def guardian_tick_breadcrumb(loop_state, record, count):
+    """The message that replaces the ``count`` messages a clearing removed (``record``: the history id that holds them)."""
+    return {
         "role": "user",
         "content": "{}{} (Cleared so far this run: {} message(s).)".format(
-            GUARDIAN_BREADCRUMB_PREFIX, guardian_tick_history_note(loop_state, record, len(dropped)), loop_state["dropped_count"]),
+            GUARDIAN_BREADCRUMB_PREFIX, guardian_tick_history_note(loop_state, record, count), loop_state.get("dropped_count", 0)),
     }
-    return prefix + [breadcrumb] + kept
+
+
+def guardian_tick_breadcrumb_tokens(loop_state, dropped):
+    """The tokens of the breadcrumb a clearing that removes ``dropped`` writes, worked out on a copy of the state (nothing is
+    changed or written out)."""
+    state = dict(loop_state) if isinstance(loop_state, dict) else {}
+    state["evidence_index"] = [dict(record) if isinstance(record, dict) else record for record in state.get("evidence_index") or []]
+    buffer = state.get("history_buffer")
+    if isinstance(buffer, dict):
+        state["history_buffer"] = dict(buffer, messages=list(buffer.get("messages") or []))
+    state["dropped_count"] = state.get("dropped_count", 0) + len(dropped)
+    record = _guardian_tick_hold_history(state, dropped)
+    return guardian_estimate_tokens(guardian_tick_breadcrumb(state, record, len(dropped)))
 
 
 def guardian_tick_compact_for_persist(messages, settings, loop_state, catalog=None):
@@ -8485,6 +9418,10 @@ def guardian_tick_mark_status_only(status):
     if not isinstance(loop_state, dict):
         loop_state = {}
     loop_state["status"] = status
+    # The session ends here, in its own incident: its history buffer is written out as `_persist` writes it out for every other
+    # final status, so that the placeholder id it holds names a file.
+    if loop_state.get("history_buffer"):
+        guardian_tick_flush_history(loop_state)
     written = guardian_tick_persist(loop_state)
     if not (isinstance(written, dict) and written.get("via") == "superseded"):
         try:
@@ -10797,6 +11734,13 @@ def guardian_reasoning_tick_run(args):
             tool_names.append(tool_name or "?")
             tool_result = guardian_tick_store_if_cut(
                 tool_result, result_cap, loop_state, tick, (tool_call.get("function") or {}).get("arguments"))
+            guardian_tick_note_stored_in_executed_calls(executed_calls, call_fp, tool_result)
+            # The same for this turn's memo: an identical call later in the turn reuses the stored result (with its evidence)
+            # instead of storing the same result a second time.
+            remembered = memo.get(memo_key)
+            if isinstance(tool_result, dict) and tool_result.get("evidence") and isinstance(remembered, dict) \
+                    and not remembered.get("evidence") and remembered.get("tool_call_id") == tool_result.get("tool_call_id"):
+                memo[memo_key] = tool_result
             messages.append(guardian_tick_tool_message(tool_result, result_cap))
 
         if deferred_calls:

@@ -840,7 +840,8 @@ def test_a_specialist_reads_its_own_stored_result_inside_one_dispatch(monkeypatc
             audits.append(args)
             return {"ok": True, "error": None, "data": [{"Contents": "ok"}]}
         if command == "getList":
-            lists = {"guardian_kill_switch": {"enabled": False}, "guardian_tool_denylist": {"denied": [], "protected_lists": []}}
+            lists = {"guardian_kill_switch": {"enabled": False}, "guardian_tool_denylist": {"denied": [], "protected_lists": []},
+                     "guardian_tool_allowlist_runtime": {"commands": ["url"]}, "guardian_policy": {}}
             return {"ok": True, "error": None, "data": [{"Contents": json.dumps(lists[args["listName"]])}]}
         if args["tool_name"] == "GuardianEvidenceRead":
             raise AssertionError("the specialist's own stored result is read from memory, not through the tool")
@@ -860,6 +861,41 @@ def test_a_specialist_reads_its_own_stored_result_inside_one_dispatch(monkeypatc
 
     assert answer["status"] == "ok" and answer["result"]["found"] == [{"row": 8, "url": "http://example.org/7", "verdict": "bad"}]
     assert audits[-1]["action"] == "GuardianEvidenceRead" and audits[-1]["detail"]["answered_from"] == "this dispatch's memory"
+
+
+@pytest.mark.parametrize("policy", [{"GuardianEvidenceRead": "deny"}, {"GuardianEvidenceRead": "require_approval"}, "not json"])
+def test_a_specialist_read_the_bridge_would_not_run_outright_goes_to_the_bridge_not_to_the_dispatchs_memory(
+        monkeypatch, stored_files, policy):
+    payload = {"rows": [{"n": n} for n in range(40)]}
+    bridged = []
+
+    def execute(command, args):
+        if command == "GuardianAuditWrite":
+            return {"ok": True, "error": None, "data": [{"Contents": "ok"}]}
+        if command == "getList":
+            lists = {"guardian_kill_switch": {"enabled": False}, "guardian_tool_denylist": {"denied": [], "protected_lists": []},
+                     "guardian_tool_allowlist_runtime": {"commands": ["url"]}, "guardian_policy": policy}
+            value = lists[args["listName"]]
+            return {"ok": True, "error": None, "data": [{"Contents": value if isinstance(value, str) else json.dumps(value)}]}
+        if args["tool_name"] == "GuardianEvidenceRead":
+            bridged.append(args)
+            return {"ok": True, "error": None, "data": [{"Contents": {"tool_result": {
+                "tool_call_id": args["tool_call_id"], "tool_name": "GuardianEvidenceRead", "status": "denied", "ok": False,
+                "result": None, "error": "the bridge's own answer"}}}]}
+        return {"ok": True, "error": None, "data": [{"Contents": {"tool_result": {
+            "tool_call_id": args["tool_call_id"], "tool_name": "url", "status": "ok", "ok": True, "result": "head...tail",
+            "error": None, "truncated": True, "truncation_note": "cut."}, "full_payload": payload}}]}
+
+    monkeypatch.setattr(gsd, "guardian_execute", execute)
+    store = gsd.guardian_subagent_new_store(evidence_from=3, reader_limit=4000)
+    tools = ("url", "GuardianEvidenceRead")
+    gsd.guardian_subagent_dispatch_one_tool_call(
+        {"id": "c1", "type": "function", "function": {"name": "url", "arguments": "{}"}}, tools, "42", "subagent:x", store)
+    read = {"id": "c2", "type": "function", "function": {"name": "GuardianEvidenceRead", "arguments": json.dumps({"evidence": "E3"})}}
+
+    answer = gsd.guardian_subagent_dispatch_one_tool_call(read, tools, "42", "subagent:x", store)
+
+    assert len(bridged) == 1 and answer["status"] == "denied" and answer["error"] == "the bridge's own answer"
 
 
 def test_a_reader_the_denylist_removed_is_neither_offered_nor_answered_inside_a_dispatch(monkeypatch, stored_files):

@@ -724,3 +724,9 @@ def test_an_appended_section_never_carries_it_either(tenant):
     updated, report = ev.guardian_evidence_append(packet, context, ["Core.Issue"], {"max_input_tokens": 100000})
     assert report["added"] == ["Core.Issue"] and "Same rule." in updated["rendered"]
     assert ev.GUARDIAN_ISSUE_SECTION_MARKER not in updated["rendered"] and "Benign, confidence 90" not in updated["rendered"]
+
+
+def test_the_scripts_capped_text_does_not_hide_the_shared_stored_result_text():
+    # the shared block's guardian_evidence_text (one argument: the text a stored payload is kept as) stays the one in force
+    assert ev.guardian_evidence_text.__code__.co_argcount == 1 and isinstance(ev.guardian_evidence_text({"a": 1}), str)
+    assert len(ev.guardian_evidence_capped_text({"a": "x" * 500}, 50)) <= 60

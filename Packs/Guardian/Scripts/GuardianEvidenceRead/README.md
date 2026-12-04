@@ -31,17 +31,21 @@ reads only the files the session stored and changes nothing.
 ## Always available
 ---
 
-The agent always has this tool: the tool catalogue offers it after the tool budget is applied, outside that budget, and GuardianToolBridge allows it even when the allowlist in force does not name it (it is the one name with that standing). That is safe because it opens nothing new: it reads only files this incident's Guardian sessions stored, which are the redacted results of calls the allowlist had already let through, and history of the same session. The kill switch and the denylist still apply: an operator who denies it on `guardian_tool_denylist` removes it, and the model is then told that a stored result cannot be read from inside the session. Every call is audited.
+The agent always has this tool: the tool catalogue offers it after the tool budget is applied, outside that budget, and GuardianToolBridge allows it even when the allowlist in force does not name it (it is the one name with that standing). That is safe because it opens nothing new: it reads only files this incident's Guardian sessions stored, which are the redacted results of calls the allowlist had already let through, and history of the same session. Every other gate of the bridge still applies: the kill switch, the denylist (an operator who denies it on `guardian_tool_denylist` removes it, and the model is then told that a stored result cannot be read from inside the session), the operator-only set, an allowlist or policy that cannot be read, `guardian_policy` (a `deny` or `require_approval` tier for it) and the approval it asks for. Every call is audited.
 
-A result the reasoning loop (or a sub-agent dispatch) stored in the current run, and history still held in the session's buffer, is answered from memory by the same code, without running this script; that answer is audited too.
+A result the reasoning loop (or a sub-agent dispatch) stored in the current run, and history still held in the session's buffer, is answered from memory by the same code, without running this script, only when the bridge would run the call outright: the same gate code, in the same order, decides. Any other call goes through the bridge, which answers it as it answers any call. An answer from memory is audited too.
 
 ## What it may read
 ---
 
-Only a file whose name matches `guardian-evidence-<letters, digits, dot, colon, dash, underscore>.json`, found among the
-incident's entries tagged `guardian-evidence` (or, for a file an older version posted, among its attachments), picked by its
-file id. When the model asks for an id the session did not store, the reasoning loop answers with the ids that exist and does
-not run the tool.
+Only a file a record of the session's evidence index (in the session state of this incident) names, and whose whole name
+matches `guardian-evidence-<letters, digits, dot, colon, dash, underscore>.json`, found among the entries tagged
+`guardian-evidence` only (never among the other attachments). A record with a file id opens only the entry with that exact id;
+a record with no file id (the server gave none) opens the newest tagged entry with its name. A
+file or file id that no record names is refused, whoever asks (the reasoning loop through the bridge, an approved call, a
+person). When the session state cannot be read the tool refuses and says so: the files are still in the War Room. When the
+model asks for an id the session did not store, the reasoning loop answers with the ids that exist and does not run the
+tool.
 
 ## Outputs
 ---

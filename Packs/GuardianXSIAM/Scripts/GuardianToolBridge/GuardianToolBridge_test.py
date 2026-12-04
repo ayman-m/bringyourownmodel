@@ -4353,7 +4353,8 @@ def test_task_complete_is_not_denied_and_parks_for_approval_when_an_operator_all
 def test_a_stored_result_file_of_a_script_run_through_the_bridge_is_passed_on_and_left_out_of_the_result(monkeypatch):
     stored = {"Type": 3, "Contents": "", "File": "guardian-evidence-subagent-url-c1.json", "FileID": "f1", "Tags": ["guardian-evidence"]}
     other = {"Type": 3, "Contents": "", "File": "screenshot.png", "FileID": "f2"}
-    summary = {"Type": 1, "Contents": {"summary": "done", "stored": [{"id": "E3"}]}}
+    summary = {"Type": 1, "Contents": {"summary": "done", "stored": [
+        {"id": "E3", "file": "guardian-evidence-subagent-url-c1.json", "file_id": "f1"}]}}
     _install_gates(monkeypatch, allowlist={"commands": ["GuardianSubagentDispatch"]}, policy={},
                    command_handlers={"GuardianSubagentDispatch": lambda args: [stored, other, summary]})
     passed_on = []
@@ -4362,7 +4363,8 @@ def test_a_stored_result_file_of_a_script_run_through_the_bridge_is_passed_on_an
     result = gtb.guardian_tool_bridge_run("GuardianSubagentDispatch", {"specialist": "phishing-analyst", "task": "t"})
 
     assert passed_on == [stored]
-    assert result["data"]["tool_result"]["result"] == ["", {"summary": "done", "stored": [{"id": "E3"}]}]
+    assert result["data"]["tool_result"]["result"] == ["", {"summary": "done", "stored": [
+        {"id": "E3", "file": "guardian-evidence-subagent-url-c1.json", "file_id": "f1"}]}]
 
 
 # --- the reader of stored results is always allowed, and it is the only name that is ---------------------------------------
@@ -4405,3 +4407,110 @@ def test_no_other_name_has_the_readers_standing(monkeypatch):
         _install_gates(monkeypatch, allowlist={"commands": ["ip"]}, runtime_allowlist={"commands": ["ip"]}, policy={},
                        command_handlers={name: _ok_handler({"x": 1})})
         assert gtb.guardian_tool_bridge_run(name, {})["data"]["tool_result"]["status"] == "denied", name
+
+
+def test_a_file_named_like_a_stored_result_from_any_other_tool_is_left_exactly_as_it_was(monkeypatch):
+    look_alike = {"Type": 3, "Contents": "mail body", "File": "guardian-evidence-ip-call_1.json", "FileID": "x9"}
+    note = {"Type": 1, "Contents": "an analyst note"}
+    _install_gates(monkeypatch, allowlist={"commands": ["getEntries"]}, policy={},
+                   command_handlers={"getEntries": lambda args: [look_alike, note]})
+    passed_on = []
+    monkeypatch.setattr(gtb.demisto, "results", passed_on.append)
+    result = gtb.guardian_tool_bridge_run("getEntries", {"id": "77"})
+    assert passed_on == [] and result["data"]["tool_result"]["result"] == ["mail body", "an analyst note"]
+    assert "Tags" not in look_alike
+
+
+def test_a_dispatch_passes_on_only_the_files_its_records_name_by_name_and_id(monkeypatch):
+    mine = {"Type": 3, "Contents": "", "File": "guardian-evidence-subagent-url-c1.json", "FileID": "f1"}
+    other_id = {"Type": 3, "Contents": "", "File": "guardian-evidence-subagent-url-c1.json", "FileID": "f-other"}
+    unnamed = {"Type": 3, "Contents": "", "File": "guardian-evidence-history-77-1.json", "FileID": "f2"}
+    answer = {"Type": 1, "Contents": {"summary": "s", "stored": [{"id": "E3", "file": "guardian-evidence-subagent-url-c1.json", "file_id": "f1"}]}}
+    _install_gates(monkeypatch, allowlist={"commands": ["GuardianSubagentDispatch"]}, policy={},
+                   command_handlers={"GuardianSubagentDispatch": lambda args: [mine, other_id, unnamed, answer]})
+    passed_on = []
+    monkeypatch.setattr(gtb.demisto, "results", passed_on.append)
+    gtb.guardian_tool_bridge_run("GuardianSubagentDispatch", {"specialist": "phishing-analyst", "task": "t"})
+    assert passed_on == [dict(mine, Tags=["guardian-evidence"])]
+
+
+_READER_ARGS = {"evidence": "E1"}
+
+
+@pytest.mark.parametrize("gates, expected", [
+    (dict(), "ok"),
+    (dict(policy={"GuardianEvidenceRead": "deny"}), "denied"),
+    (dict(policy={"GuardianEvidenceRead": "require_approval"}), "pending_approval"),
+    (dict(list_errors={"guardian_tool_allowlist_runtime": "Internal Server Error (500)"}), "denied"),
+    (dict(list_errors={"guardian_policy": "Internal Server Error (500)"}), "denied"),
+    (dict(kill_switch={"enabled": True}), "halted"),
+    (dict(denylist={"denied": ["GuardianEvidenceRead"], "protected_lists": []}), "denied"),
+    (dict(list_errors={"guardian_kill_switch": "Internal Server Error (500)"}, bypass=True), "halted"),
+    (dict(list_errors={"guardian_kill_switch": "Internal Server Error (500)"}), "ok"),
+])
+def test_the_reader_gate_allows_exactly_what_the_bridge_runs_outright(monkeypatch, gates, expected):
+    bypass = gates.pop("bypass", False)
+    gates.setdefault("allowlist", {"commands": ["ip"]})
+    gates.setdefault("runtime_allowlist", {"commands": ["ip"]})
+    gates.setdefault("policy", {})
+    _install_gates(monkeypatch, command_handlers={"GuardianEvidenceRead": _ok_handler(_READER_ANSWER)}, **gates)
+    if bypass:
+        monkeypatch.setattr(gtb.demisto, "incident", lambda: {"id": "1", "CustomFields": {"guardianapprovalmode": "bypass"}})
+    allowed = gtb.guardian_bridge_reader_allowed(dict(_READER_ARGS))
+    status = gtb.guardian_tool_bridge_run("GuardianEvidenceRead", dict(_READER_ARGS))["data"]["tool_result"]["status"]
+    assert status == expected and allowed is (expected == "ok")
+
+
+def test_a_reader_call_with_a_credential_named_argument_is_not_allowed_outright(monkeypatch):
+    _install_gates(monkeypatch, allowlist={"commands": ["ip"]}, runtime_allowlist={"commands": ["ip"]}, policy={},
+                   command_handlers={"GuardianEvidenceRead": _ok_handler(_READER_ANSWER)})
+    args = {"evidence": "E1", "api_key": "x"}
+    assert gtb.guardian_bridge_reader_allowed(args) is False
+    assert gtb.guardian_tool_bridge_run("GuardianEvidenceRead", dict(args))["data"]["tool_result"]["status"] == "pending_approval"
+
+
+def test_across_every_gate_setting_the_reader_gate_says_yes_exactly_when_the_bridge_runs_the_reader_outright(monkeypatch):
+    import itertools
+
+    reader = "GuardianEvidenceRead"
+    kill_switches = {"off": dict(kill_switch={"enabled": False}), "on": dict(kill_switch={"enabled": True}),
+                     "unreadable": dict(list_errors={"guardian_kill_switch": "Internal Server Error (500)"})}
+    modes = {"manual": None, "bypass": {"id": "1", "CustomFields": {"guardianapprovalmode": "bypass"}}}
+    denylists = {"none": {"denied": [], "protected_lists": []}, "names the reader": {"denied": [reader], "protected_lists": []}}
+    operator_only = {"no": False, "yes": True}
+    allowlists = {"names it": {"commands": ["ip", reader]}, "omits it": {"commands": ["ip"]},
+                  "unreadable": "unreadable", "malformed": "not json"}
+    policies = {"missing": {}, "allow": {reader: "allow"}, "deny": {reader: "deny"}, "require_approval": {reader: "require_approval"},
+                "list not found": "not found", "unreadable": "unreadable"}
+    arguments = {"plain": {"evidence": "E1"}, "credential-named": {"evidence": "E1", "api_key": "x"}}
+    original_operator_only = gtb.GUARDIAN_OPERATOR_ONLY_COMMANDS
+    seen, mismatches = {}, []
+    for combo in itertools.product(kill_switches, modes, denylists, operator_only, allowlists, policies, arguments):
+        kill, mode, deny, operator, allow, policy, args = combo
+        gates = dict(kill_switches[kill])
+        errors = dict(gates.pop("list_errors", {}))
+        if allowlists[allow] == "unreadable":
+            errors["guardian_tool_allowlist_runtime"] = "Internal Server Error (500)"
+            gates["runtime_allowlist"] = {"commands": ["ip"]}
+        else:
+            gates["runtime_allowlist"] = allowlists[allow]
+        if policies[policy] in ("not found", "unreadable"):
+            errors["guardian_policy"] = "Item not found (8)" if policies[policy] == "not found" else "Internal Server Error (500)"
+            gates["policy"] = {}
+        else:
+            gates["policy"] = policies[policy]
+        ran = []
+        _install_gates(monkeypatch, denylist=denylists[deny], allowlist={"commands": ["ip"]}, incident=modes[mode],
+                       list_errors=errors, command_handlers={reader: lambda a: ran.append(a) or [{"Type": 1, "Contents": _READER_ANSWER}]},
+                       **gates)
+        monkeypatch.setattr(gtb, "GUARDIAN_OPERATOR_ONLY_COMMANDS",
+                            frozenset(original_operator_only) | {reader} if operator_only[operator] else original_operator_only)
+        allowed = gtb.guardian_bridge_reader_allowed(dict(arguments[args]))
+        status = gtb.guardian_tool_bridge_run(reader, dict(arguments[args]))["data"]["tool_result"]["status"]
+        outright = status == "ok" and bool(ran)
+        seen[status] = seen.get(status, 0) + 1
+        if allowed is not outright:
+            mismatches.append((combo, status, allowed))
+    assert mismatches == []
+    # the matrix reaches every outcome: run outright, halted, denied and parked for approval
+    assert {"ok", "halted", "denied", "pending_approval"} <= set(seen)

@@ -1,4 +1,5 @@
 import json
+import pathlib
 
 import pytest
 
@@ -1655,13 +1656,30 @@ def test_a_stalled_run_limit_under_twelve_minutes_is_raised_to_twelve(monkeypatc
     assert hk.guardian_hk_load_settings()["stalled_run_minutes"] == used
 
 
-def test_a_stalled_session_closed_here_writes_its_history_buffer_out(monkeypatch):
+def test_a_stalled_session_closed_here_keeps_its_history_buffer_in_its_own_state(monkeypatch):
+    # Housekeeping runs in its Job's incident: a file posted here would land in that incident, not the session's. The buffer
+    # stays in the session's state, where a hand-run reader and a resumed session answer from it.
     posted, written = [], []
     monkeypatch.setattr(hk, "fileResult", lambda name, data: posted.append((name, data)) or {"Type": 3, "File": name, "FileID": "fid-h"})
-    monkeypatch.setattr(hk.demisto, "results", lambda entry: None)
+    monkeypatch.setattr(hk.demisto, "results", lambda entry: posted.append(entry))
     monkeypatch.setattr(hk, "guardian_loopstate_write_fenced", lambda incident_id, value, token: written.append(value) or True)
-    state = dict({"status": "running", "tick": 4, "run_id": "77"}, **{"evidence_index": [{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history", "pending": True}],
-                "history_buffer": {"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]}})
+    buffer = {"id": "H1", "messages": [{"role": "tool", "content": "cleared"}]}
+    index = [{"id": "H1", "file": "guardian-evidence-history-77-1.json", "file_id": "", "kind": "history", "pending": True}]
+    state = {"status": "running", "tick": 4, "run_id": "77", "evidence_index": index, "history_buffer": buffer}
     assert hk.guardian_hk_close_loop_state("77", {"token": "t"}, state, "stalled") is True
     final = hk.guardian_loopstate_unpack(written[0])
-    assert final["status"] == "stopped" and "history_buffer" not in final and len(posted) == 1
+    assert final["status"] == "stopped" and final["history_buffer"] == buffer and posted == []
+    assert final["evidence_index"][0]["pending"] is True
+    # a later read of H1 (a person running the reader in the session's incident) is answered from that state
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "reader_after_housekeeping", pathlib.Path(__file__).resolve().parents[1] / "GuardianEvidenceRead" / "GuardianEvidenceRead.py")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    calls = []
+    monkeypatch.setattr(reader.demisto, "incident", lambda: {"id": "77"})
+    monkeypatch.setattr(reader.demisto, "context", lambda: {"Guardian": {"Loop": final}})
+    monkeypatch.setattr(reader.demisto, "executeCommand", lambda command, args: calls.append(command) or [
+        {"Type": 4, "Contents": "Item not found (8)"}])
+    answer = reader.guardian_evidence_read({"evidence": "H1", "mode": "search", "pattern": "cleared"})
+    assert answer["found"] and "getEntries" not in calls
